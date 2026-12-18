@@ -1,0 +1,539 @@
+import { useEffect, useState } from 'react'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
+import {
+  Activity,
+  Bell,
+  CalendarDays,
+  Check,
+  ChevronRight,
+  ChevronsUpDown,
+  CircleCheckBig,
+  CircleDashed,
+  ClipboardList,
+  Flag,
+  Inbox,
+  LayoutDashboard,
+  LogOut,
+  Mail,
+  PanelLeft,
+  Plus,
+  ReceiptText,
+  RefreshCw,
+  Search,
+  SquareCheckBig,
+  Users,
+  Wallet,
+  type LucideIcon,
+} from 'lucide-react'
+import { errorMessage, type Profile } from './auth'
+import { useMembers, useTasks } from './tasks'
+import { TaskEditor } from './TaskEditor'
+import { Button } from './components/ui/button'
+import { Modal } from './components/ui/dialog'
+import {
+  changeTask,
+  day,
+  dueLabel,
+  elapsed,
+  groups,
+  overview,
+  previewData,
+  taskKey,
+  type Activity as Event,
+  type Task,
+  type Workspace as Data,
+} from './workspace'
+
+const links: [string, string, LucideIcon][] = [
+  ['/', '工作台', LayoutDashboard],
+  ['/tasks', '我的任务', SquareCheckBig],
+  ['/expenses', '报销管理', ReceiptText],
+  ['/activity', '团队动态', Activity],
+  ['/inbox', '收件箱', Inbox],
+  ['/members', '战队成员', Users],
+]
+const storeKey = 'dt46.preview.v1'
+const empty: Data = { tasks: [], events: [], expenses: [] }
+
+function loadPreview() {
+  try {
+    const saved = localStorage.getItem(storeKey)
+    if (saved) return JSON.parse(saved) as Data
+  } catch {
+    /* Use a fresh workspace if storage is unavailable. */
+  }
+  return previewData()
+}
+
+function greeting() {
+  const hour = new Date().getHours()
+  if (hour < 6 || hour >= 18) return '晚上好'
+  if (hour < 12) return '早上好'
+  return '下午好'
+}
+
+function Avatar({ user }: { user: Profile }) {
+  const [failed, setFailed] = useState(false)
+  return user.avatar_url && !failed ? (
+    <img className="avatar" alt="" src={user.avatar_url} onError={() => setFailed(true)} />
+  ) : (
+    <span className="avatar">{user.name.slice(0, 1)}</span>
+  )
+}
+
+type Props = { user: Profile; preview: boolean; logout: () => void }
+type Dialog = 'profile' | 'search' | 'create' | Task | Event | null
+
+export function Workspace({ user, preview, logout }: Props) {
+  const { pathname } = useLocation()
+  const navigate = useNavigate()
+  const [params, setParams] = useSearchParams()
+  const [collapsed, setCollapsed] = useState(false)
+  const [dialog, setDialog] = useState<Dialog>(null)
+  const [query, setQuery] = useState('')
+  const [localData, setData] = useState(() => (preview ? loadPreview() : empty))
+  const { list, change, invalid } = useTasks(user.id, preview)
+  const captain = !preview && user.role === 'captain'
+  const { members, sync } = useMembers(user)
+  const roster = members.data ?? []
+  const data = preview ? localData : { ...empty, tasks: list.data ?? [] }
+  const taskError = invalid
+    ? '请检查任务名称、小组、优先级和截止日期。'
+    : change.error && errorMessage(change.error)
+  const [storageError, setStorageError] = useState(false)
+  const [now, setNow] = useState(() => new Date())
+  const active = links.find(([path]) => path === pathname) ?? links[0]
+  const home = active[0] === '/'
+  const group = params.get('group') || ''
+  const completed = params.get('status') === 'done'
+  const inbox = pathname === '/inbox'
+  const counts = overview(data)
+  const tasks = data.tasks.filter((t) => t.done === completed && (!group || t.group === group))
+  const events = inbox ? data.events.filter((e) => e.avatar !== 0) : data.events
+  const role = preview ? '本地预览' : captain ? '队长' : '战队成员'
+  const stats: [string, number, LucideIcon, string][] = [
+    ['待办任务', counts.todo, ClipboardList, '/tasks'],
+    ['已完成任务', counts.done, CircleCheckBig, '/tasks?status=done'],
+    ['待审核报销', counts.pending, Wallet, '/expenses?status=pending'],
+    ['未读消息', counts.unread, Mail, '/inbox'],
+  ]
+
+  useEffect(() => {
+    if (!preview) return
+    try {
+      localStorage.setItem(storeKey, JSON.stringify(localData))
+    } catch {
+      setStorageError(true)
+    }
+  }, [preview, localData])
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(new Date()), 60000)
+    function keydown(event: KeyboardEvent) {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setDialog((current) => current ?? 'search')
+      }
+    }
+    window.addEventListener('keydown', keydown)
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener('keydown', keydown)
+    }
+  }, [])
+
+  useEffect(() => {
+    window.scrollTo(0, 0)
+  }, [pathname])
+
+  function close() {
+    change.reset()
+    setDialog(null)
+    setQuery('')
+  }
+  function save(task: Task, remove = false) {
+    function onSuccess() {
+      if (dialog === 'create' && (!home || completed)) navigate('/tasks')
+      if (dialog) close()
+    }
+    if (preview) {
+      setData((current) => changeTask(current, task, user.name, remove))
+      onSuccess()
+    } else {
+      change.mutate({ task, remove }, { onSuccess })
+    }
+  }
+  function read(id?: string) {
+    setData((current) => ({
+      ...current,
+      events: current.events.map((item) => (!id || item.id === id ? { ...item, unread: false } : item)),
+    }))
+  }
+  function openEvent(event: Event) {
+    read(event.id)
+    setDialog(event)
+  }
+  function setFilter(key: string, value: string) {
+    const next = new URLSearchParams(params)
+    if (value) next.set(key, value)
+    else next.delete(key)
+    setParams(next)
+  }
+  const term = query.trim().toLowerCase()
+  const results = [
+    ...data.tasks.map((task) => ({ label: '任务', title: task.title, action: () => setDialog(task) })),
+    ...data.events.map((event) => ({
+      label: '动态',
+      title: event.name + ' · ' + event.title,
+      action: () => openEvent(event),
+    })),
+    ...data.expenses.map((item) => ({
+      label: '报销',
+      title: item.title,
+      action: () => {
+        close()
+        navigate('/expenses')
+      },
+    })),
+  ].filter((item) => item.title.toLowerCase().includes(term))
+
+  return (
+    <div className={'shell' + (collapsed ? ' compact' : '')}>
+      <aside>
+        <Link to="/" className="brand">
+          <img src="/mark.png" alt="" />
+          <span>DT46 Space</span>
+        </Link>
+        <nav aria-label="主要导航">
+          {links.filter(([path]) => captain || path !== '/members').map(([path, name, Icon]) => (
+            <Link
+              key={path}
+              to={path}
+              title={name}
+              aria-current={active[0] === path && !group ? 'page' : undefined}
+            >
+              <Icon size={20} />
+              <span>{name}</span>
+              {path === '/inbox' && counts.unread > 0 && <b>{counts.unread}</b>}
+            </Link>
+          ))}
+        </nav>
+        {preview && (
+          <div className="groups">
+            <h2>我的小组</h2>
+            {groups.map((name, i) => (
+              <Link key={name} to={'/tasks?group=' + name} aria-current={group === name ? 'page' : undefined}>
+                <i className={'color-' + i} />
+                {name}
+              </Link>
+            ))}
+          </div>
+        )}
+        <button className="profile" onClick={() => setDialog('profile')} aria-label="个人信息">
+          <Avatar user={user} />
+          <span>
+            <strong>{user.name}</strong>
+            <small>{role}</small>
+          </span>
+          <ChevronsUpDown size={16} />
+        </button>
+      </aside>
+      <div className="content">
+        <header>
+          <button className="sidebar-toggle" aria-label="切换侧边栏" onClick={() => setCollapsed(!collapsed)}>
+            <PanelLeft size={19} />
+          </button>
+          <button className="mobile-user" onClick={() => setDialog('profile')} aria-label="个人信息">
+            <Avatar user={user} />
+          </button>
+          <h1>{group || active[1]}</h1>
+          <button className="search" aria-label="搜索" onClick={() => setDialog('search')}>
+            <Search size={17} />
+            <span>搜索任务、动态…</span>
+            <kbd>{navigator.platform.includes('Mac') ? '⌘ K' : 'Ctrl K'}</kbd>
+          </button>
+          <button className="bell" aria-label="查看收件箱" onClick={() => navigate('/inbox')}>
+            <Bell size={20} />
+            {counts.unread > 0 && <i />}
+          </button>
+          <Button className="new-task" disabled={change.isPending} onClick={() => setDialog('create')}>
+            <Plus size={18} />
+            新建任务
+          </Button>
+        </header>
+        <main className="workspace">
+          {storageError && <p role="alert">浏览器无法保存预览数据，刷新后更改可能丢失。</p>}
+          {pathname === '/members' && (
+            <section className="panel listing">
+              {!captain ? (
+                <Empty text="仅队长可管理战队成员" />
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-3 py-5">
+                    <h2 className="text-lg font-semibold">成员名单
+                      <span className="ml-2 text-sm font-normal text-slate-500">{roster.length} 人</span>
+                    </h2>
+                    <Button disabled={sync.isPending || members.isLoading} onClick={() => sync.mutate()}>
+                      <RefreshCw size={16} className={sync.isPending ? 'animate-spin' : ''} />
+                      {sync.isPending ? '正在同步…' : '同步飞书成员'}
+                    </Button>
+                  </div>
+                  {(sync.error || members.error) && (
+                    <p role="alert" className="mb-3 text-sm text-red-700">{errorMessage(sync.error || members.error)}</p>
+                  )}
+                  {sync.isSuccess && <p role="status" className="mb-3 text-sm text-emerald-700">已同步 {roster.length} 名成员</p>}
+                  {members.isLoading && <Empty text="正在加载成员…" />}
+                  {members.isSuccess && !roster.length && <Empty text="点击「同步飞书成员」导入应用可见的战队成员。" />}
+                  {roster.map((member) => (
+                    <div key={member.id} className="flex items-center gap-3 border-t border-slate-100 py-4">
+                      <Avatar user={member} />
+                      <span className="min-w-0 truncate font-medium">{member.name}{member.id === user.id && '（我）'}</span>
+                      <span className="text-xs text-slate-500">#{member.id}</span>
+                      <span className={'ml-auto tag ' + (member.role === 'captain' ? 'color-0' : 'color-1')}>
+                        {member.role === 'captain' ? '队长' : '队员'}
+                      </span>
+                    </div>
+                  ))}
+                </>
+              )}
+            </section>
+          )}
+          {home && (
+            <>
+              <section className="banner">
+                <h2>
+                  {greeting()}，{user.name} <span>👋</span>
+                </h2>
+                <p>
+                  {now.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' })}
+                  <span>{now.toLocaleDateString('zh-CN', { weekday: 'long' })}</span>
+                </p>
+              </section>
+              <section className="stats" aria-label="工作概览">
+                {stats.map(([label, count, Icon, url], i) => (
+                  <Link className={'panel stat color-' + i} key={label} to={url}>
+                    <span className="stat-icon">
+                      <Icon size={23} />
+                    </span>
+                    <div>
+                      <span>{label}</span>
+                      <strong>{preview || (url.startsWith('/tasks') && list.data) ? count : '—'}</strong>
+                    </div>
+                    <ChevronRight size={16} className="stat-arrow" />
+                  </Link>
+                ))}
+              </section>
+            </>
+          )}
+          <div className={home ? 'columns' : ''}>
+            {(home || pathname === '/tasks') && (
+              <section className="panel listing task-list">
+                <div className="section-head">
+                  <h2>我的任务</h2>
+                  {home ? (
+                    <Link to="/tasks">
+                      查看全部 <ChevronRight size={15} />
+                    </Link>
+                  ) : (
+                    <select
+                      aria-label="筛选小组"
+                      value={group}
+                      onChange={(e) => setFilter('group', e.target.value)}
+                    >
+                      <option value="">全部小组</option>
+                      {groups.map((name) => (
+                        <option key={name}>{name}</option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                <div className="tabs">
+                  {['待完成', '已完成'].map((name, i) => (
+                    <button
+                      key={name}
+                      aria-pressed={completed === !!i}
+                      onClick={() => setFilter('status', i ? 'done' : '')}
+                    >
+                      {name}
+                    </button>
+                  ))}
+                </div>
+                {list.isError && (
+                  <p role="alert" className="my-4 text-sm text-red-700">
+                    {errorMessage(list.error)}
+                    <button className="ml-3 text-brand" onClick={() => list.refetch()}>重试</button>
+                  </p>
+                )}
+                {!dialog && taskError && <p role="alert" className="my-4 text-sm text-red-700">{taskError}</p>}
+                {tasks.slice(0, home ? 5 : undefined).map((task) => (
+                  <div className="task" key={taskKey(task)}>
+                    <input
+                      aria-label={(task.done ? '重新打开任务 ' : '标记完成 ') + task.title}
+                      type="checkbox"
+                      disabled={change.isPending}
+                      checked={task.done}
+                      onChange={() => save({ ...task, done: !task.done })}
+                    />
+                    <button className="task-main" disabled={change.isPending} onClick={() => setDialog(task)}>
+                      <span>
+                        <span className={task.done ? 'line-through text-slate-400' : ''}>{task.title}</span>
+                        {task.assigned_by && <small className="block truncate text-slate-500">来自 {task.assigned_by}</small>}
+                        {task.assignee_name && <small className="block truncate text-slate-500">负责人 {task.assignee_name}</small>}
+                      </span>
+                      <span className={'tag color-' + groups.indexOf(task.group)}>{task.group}</span>
+                      <Flag
+                        aria-label={task.priority + '优先级'}
+                        size={15}
+                        className={'flag priority-' + task.priority}
+                      />
+                      <time dateTime={task.due} title={task.due} className={!task.done && task.due <= day() ? 'urgent' : ''}>
+                        <CalendarDays size={14} />
+                        {dueLabel(task.due)}
+                      </time>
+                    </button>
+                  </div>
+                ))}
+                {!tasks.length && !list.isError && (
+                  <Empty text={list.isLoading ? '正在加载任务…' : '暂无' + (completed ? '已完成' : '待完成') + '任务'} />
+                )}
+              </section>
+            )}
+            {(home || inbox || pathname === '/activity') && (
+              <section className="panel listing feed">
+                <div className="section-head">
+                  <h2>{inbox ? '收件箱' : '团队动态'}</h2>
+                  {home && (
+                    <Link to="/activity">
+                      查看全部 <ChevronRight size={15} />
+                    </Link>
+                  )}
+                  {inbox && counts.unread > 0 && (
+                    <button onClick={() => read()}>
+                      <Check size={15} />
+                      全部已读
+                    </button>
+                  )}
+                </div>
+                {events.slice(0, home ? 5 : undefined).map((event) => (
+                  <button key={event.id} className="event" onClick={() => openEvent(event)}>
+                    <img src={'/member-' + event.avatar + '.webp'} alt="" />
+                    <div>
+                      <p>
+                        <strong>{event.name}</strong> {event.action}
+                      </p>
+                      <span>{event.title}</span>
+                    </div>
+                    <time>{elapsed(event.time)}</time>
+                    {inbox && event.unread && <i aria-label="未读" />}
+                  </button>
+                ))}
+                {!events.length && <Empty text={preview ? '暂无消息' : '动态服务尚未接入'} />}
+              </section>
+            )}
+            {pathname === '/expenses' && (
+              <section className="panel listing">
+                <div className="section-head">
+                  <h2>报销记录</h2>
+                  <select
+                    aria-label="审核状态"
+                    value={params.get('status') || ''}
+                    onChange={(e) => setFilter('status', e.target.value)}
+                  >
+                    <option value="">全部状态</option>
+                    <option value="pending">待审核</option>
+                    <option value="approved">已通过</option>
+                  </select>
+                </div>
+                {data.expenses
+                  .filter(
+                    (item) =>
+                      !params.get('status') ||
+                      item.status === (params.get('status') === 'pending' ? '待审核' : '已通过'),
+                  )
+                  .map((item) => (
+                    <div className="expense" key={item.title}>
+                      <span className="flex-1">{item.title}</span>
+                      <strong>¥{item.amount.toFixed(2)}</strong>
+                      <span className={'tag ' + (item.status === '待审核' ? 'color-2' : 'color-1')}>
+                        {item.status}
+                      </span>
+                    </div>
+                  ))}
+                {!data.expenses.length && <Empty text="报销服务尚未接入" />}
+              </section>
+            )}
+          </div>
+        </main>
+      </div>
+      {dialog === 'profile' && (
+        <Modal title="个人信息" close={close}>
+          <div className="mb-6 flex items-center gap-4">
+            <Avatar user={user} />
+            <div>
+              <strong>{user.name}</strong>
+              <p className="text-sm text-slate-500">{role}</p>
+            </div>
+          </div>
+          {preview && <p className="mb-5 text-sm text-slate-500">示例数据仅保存在当前浏览器中。</p>}
+          <Button variant="outline" className="w-full" onClick={logout}>
+            <LogOut size={16} />
+            {preview ? '退出预览，前往飞书登录' : '退出登录'}
+          </Button>
+        </Modal>
+      )}
+      {dialog === 'search' && (
+        <Modal title="搜索工作台" close={close}>
+          <input
+            autoFocus
+            type="search"
+            placeholder="搜索任务、动态、报销"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          <div className="mt-3 max-h-[48vh] overflow-auto">
+            {results.map((item, index) => (
+              <button className="result" key={index} onClick={item.action}>
+                <small>{item.label}</small>
+                {item.title}
+              </button>
+            ))}
+            {!results.length && <Empty text="没有匹配的内容" />}
+          </div>
+        </Modal>
+      )}
+      {(dialog === 'create' || (dialog && typeof dialog === 'object' && 'done' in dialog)) && (
+        <TaskEditor
+          task={dialog === 'create' ? undefined : dialog}
+          members={captain ? roster.filter((member) => member.id !== user.id) : undefined}
+          group={group}
+          busy={change.isPending}
+          error={taskError ?? undefined}
+          save={save}
+          close={close}
+        />
+      )}
+      {dialog && typeof dialog === 'object' && 'action' in dialog && (
+        <Modal title="动态详情" close={close}>
+          <div className="flex items-center gap-3">
+            <img className="avatar" src={'/member-' + dialog.avatar + '.webp'} alt="" />
+            <p>
+              {dialog.name} {dialog.action}
+              <br />
+              <small className="text-slate-500">{new Date(dialog.time).toLocaleString('zh-CN')}</small>
+            </p>
+          </div>
+          <p className="my-5 break-all rounded-lg bg-slate-50 p-4">{dialog.title}</p>
+        </Modal>
+      )}
+    </div>
+  )
+}
+
+function Empty({ text }: { text: string }) {
+  return (
+    <p className="grid justify-items-center gap-3 py-14 text-sm text-slate-500">
+      <CircleDashed size={26} />
+      {text}
+    </p>
+  )
+}

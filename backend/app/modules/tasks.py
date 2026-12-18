@@ -1,0 +1,185 @@
+from datetime import date
+from typing import Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from sqlalchemy import ForeignKey, UniqueConstraint, delete, or_, select, update
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.orm import Mapped, Session, aliased, mapped_column
+
+from app.core.database import Base
+from app.modules.users.models import DirectoryMember, User
+
+
+class Task(Base):
+    __tablename__ = "tasks"
+    __table_args__ = (UniqueConstraint("owner_id", "id"),)
+
+    sequence: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    id: Mapped[UUID]
+    title: Mapped[str]
+    group: Mapped[str]
+    priority: Mapped[str]
+    due: Mapped[date]
+    done: Mapped[bool]
+    version: Mapped[int] = mapped_column(default=1)
+
+
+class Assignment(Base):
+    __tablename__ = "task_assignments"
+    task_sequence: Mapped[int] = mapped_column(ForeignKey("tasks.sequence", ondelete="CASCADE"), primary_key=True)
+    assignee_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+
+
+class TaskFields(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    title: str = Field(min_length=1, max_length=80)
+    group: Literal["视觉组", "机械组", "电控组", "运营组", "算法组", "队长团"]
+    priority: Literal["高", "中", "低"]
+    due: date
+    done: StrictBool
+    assignee_id: int | None = Field(default=None, gt=0)
+
+
+class NewTask(TaskFields):
+    id: UUID = Field(default_factory=uuid4)
+    done: StrictBool = False
+
+
+class TaskEdit(TaskFields):
+    version: int = Field(ge=1)
+
+
+class TaskView(TaskEdit):
+    id: UUID
+    assignee_name: str | None = None
+    assigned_by: str | None = None
+    sender_id: int | None = None
+
+
+class StatusChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sender_id: int = Field(gt=0)
+    done: StrictBool
+    version: int = Field(ge=1)
+
+
+def visible_tasks(db, user, sequence=None):
+    sender = aliased(User)
+    assignee = aliased(User)
+    query = (
+        select(Task, sender.name, assignee.id, assignee.name)
+        .join(sender, sender.id == Task.owner_id)
+        .outerjoin(Assignment, Assignment.task_sequence == Task.sequence)
+        .outerjoin(assignee, assignee.id == Assignment.assignee_id)
+        .where(sender.tenant_key == user.tenant_key, or_(Task.owner_id == user.id, assignee.id == user.id))
+        .order_by(Task.sequence.desc())
+    )
+    if sequence is not None:
+        query = query.where(Task.sequence == sequence)
+    result = []
+    for task, sender_name, target_id, target_name in db.execute(query):
+        view = TaskView.model_validate(task, from_attributes=True)
+        if task.owner_id == user.id:
+            view.assignee_id = target_id
+            view.assignee_name = target_name
+        else:
+            view.sender_id = task.owner_id
+            view.assigned_by = sender_name
+        result.append(view)
+    return result
+
+
+def check_assignee(db, user, target):
+    if target is None:
+        return
+    if user.role != "captain":
+        raise HTTPException(403, "仅队长可分配任务")
+    eligible = select(User.id).join(DirectoryMember).where(
+        User.id == target, User.active, User.tenant_key == user.tenant_key
+    )
+    if db.scalar(eligible) is None:
+        raise HTTPException(404, "成员不可用，请重新同步飞书成员")
+
+
+def save_assignment(db, sequence, target):
+    if target is None:
+        db.execute(delete(Assignment).where(Assignment.task_sequence == sequence))
+    else:
+        db.execute(insert(Assignment).values(task_sequence=sequence, assignee_id=target)
+                   .on_conflict_do_update(index_elements=[Assignment.task_sequence], set_={"assignee_id": target}))
+
+
+def finish(db, user, sequence):
+    view, = visible_tasks(db, user, sequence)
+    db.commit()
+    return view
+
+
+def task_router(session, current_user):
+    router = APIRouter(prefix="/api/tasks")
+    conflict = "任务已在其他页面修改，请刷新任务列表后重试。"
+
+    @router.get("", response_model=list[TaskView], response_model_exclude_none=True)
+    def list_tasks(user: User = Depends(current_user), db: Session = Depends(session)):
+        return visible_tasks(db, user)
+
+    @router.post("", response_model=TaskView, status_code=201, response_model_exclude_none=True)
+    def create_task(body: NewTask, user: User = Depends(current_user), db: Session = Depends(session)):
+        # 客户端重试使用同一个 ID，避免网络超时后重复创建。
+        fields = body.model_dump(exclude={"assignee_id"})
+        statement = insert(Task).values(owner_id=user.id, **fields).on_conflict_do_nothing()
+        sequence = db.scalar(statement.returning(Task.sequence))
+        check_assignee(db, user, body.assignee_id)
+        if sequence is None:
+            sequence = db.scalar(select(Task.sequence).filter_by(owner_id=user.id, id=body.id))
+            existing, = visible_tasks(db, user, sequence)
+            if existing.model_dump(include=NewTask.model_fields.keys()) != body.model_dump():
+                raise HTTPException(409, conflict)
+            return existing
+        if body.assignee_id is not None:
+            save_assignment(db, sequence, body.assignee_id)
+        return finish(db, user, sequence)
+
+    def apply_change(db: Session, statement, owner_id: int, task_id: UUID, version: int, *constraints):
+        # 在同一条写语句中校验归属与版本，避免并发覆盖。
+        owned = (Task.owner_id == owner_id, Task.id == task_id, *constraints)
+        result = db.scalar(statement.where(*owned, Task.version == version).returning(Task.sequence))
+        if result is None:
+            if db.scalar(select(Task.id).where(*owned)) is None:
+                raise HTTPException(404, "任务不存在或已删除")
+            raise HTTPException(409, conflict)
+        return result
+
+    @router.put("/{task_id}", response_model=TaskView, response_model_exclude_none=True)
+    def update_task(
+        task_id: UUID, body: TaskEdit, user: User = Depends(current_user), db: Session = Depends(session)
+    ):
+        fields = body.model_dump(exclude={"version", "assignee_id"})
+        statement = update(Task).values(**fields, version=Task.version + 1)
+        sequence = apply_change(db, statement, user.id, task_id, body.version)
+        if "assignee_id" in body.model_fields_set:
+            check_assignee(db, user, body.assignee_id)
+            save_assignment(db, sequence, body.assignee_id)
+        return finish(db, user, sequence)
+
+    @router.patch("/{task_id}/status", response_model=TaskView, response_model_exclude_none=True)
+    def set_status(
+        task_id: UUID, body: StatusChange, user: User = Depends(current_user), db: Session = Depends(session)
+    ):
+        assigned = select(Assignment.task_sequence).where(Assignment.assignee_id == user.id)
+        statement = update(Task).values(done=body.done, version=Task.version + 1)
+        sequence = apply_change(db, statement, body.sender_id, task_id, body.version, Task.sequence.in_(assigned))
+        return finish(db, user, sequence)
+
+    @router.delete("/{task_id}", status_code=204)
+    def delete_task(
+        task_id: UUID, version: int = Query(ge=1),
+        user: User = Depends(current_user), db: Session = Depends(session),
+    ):
+        apply_change(db, delete(Task), user.id, task_id, version)
+        db.commit()
+
+    return router

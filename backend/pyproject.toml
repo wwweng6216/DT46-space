@@ -1,12 +1,13 @@
 [project]
-name = "bakend"
+name = "dt46-space-backend"
 version = "0.1.0"
-description = "Add your description here"
+description = "DT46-space FastAPI backend"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "apscheduler>=3.11.3",
     "fastapi>=0.168.1",
+    "httpx2>=2.18.1",
     "pydantic-settings>=2.16.4",
     "pyjwt>=2.15.1",
     "python-multipart>=0.0.34",

@@ -1,0 +1,35 @@
+import { expect, test } from 'vitest'
+import { previewData, changeTask, overview, updateTaskList } from './workspace'
+
+test('收到的任务与同 ID 的个人任务分别维护完成状态', () => {
+  const own = previewData().tasks[0]
+  const received = { ...own, sender_id: 42, assigned_by: '队长' }
+  const updated = updateTaskList([own, received], { ...received, done: true })
+  expect(updated[0]).toEqual(own)
+  expect(updated[1].done).toBe(true)
+  expect(updateTaskList(updated, own, true)).toEqual([updated[1]])
+})
+
+test('同一任务重试只显示一次，编辑保留顺序，删除同步更新统计', () => {
+  const data = previewData()
+  const task = { ...data.tasks[0], id: 'new', title: '新任务' }
+  const created = updateTaskList(data.tasks, task)
+  expect(created[0]).toEqual(task)
+  expect(updateTaskList(created, task)).toEqual(created)
+  const edited = updateTaskList(created, { ...created[1], done: true })
+  expect(edited[0]).toEqual(task)
+  expect(overview({ ...data, tasks: edited })).toMatchObject({ todo: 6, done: 5 })
+  const removed = updateTaskList(edited, task, true)
+  expect(removed.some((t) => t.id === task.id)).toBe(false)
+  expect(overview({ ...data, tasks: removed })).toMatchObject({ todo: 5, done: 5 })
+})
+
+test('任务勾选和撤销同时更新待办、完成数量以及动态，且不改变个人未读数', () => {
+  const data = previewData()
+  const task = data.tasks.find((item) => !item.done)!
+  const before = overview(data)
+  const updated = changeTask(data, { ...task, done: true }, '小林')
+  expect(overview(updated)).toEqual({ ...before, todo: before.todo - 1, done: before.done + 1 })
+  expect(updated.events[0].title).toBe(task.title)
+  expect(overview(changeTask(updated, task, '小林'))).toEqual(before)
+})

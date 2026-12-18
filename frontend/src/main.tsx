@@ -1,0 +1,145 @@
+import { createRoot } from 'react-dom/client'
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
+import { BrowserRouter, Link, Navigate, Route, Routes, useNavigate } from 'react-router-dom'
+import { useEffect, useState, type ReactNode } from 'react'
+import { ArrowRight, LoaderCircle } from 'lucide-react'
+import '@fontsource-variable/inter/wght.css'
+import './style.css'
+import { appId, errorMessage, exchangeCode, getProfile, previewAvailable, signIn, useAuth } from './auth'
+import { Button } from './components/ui/button'
+import { Workspace } from './Workspace'
+
+const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 60000 } } })
+
+function LoginFrame({ children }: { children: ReactNode }) {
+  return (
+    <main className="login-screen">
+      <section className="panel text-center">
+        <img width="54" className="mx-auto" src="/mark.png" alt="" />
+        <h1 className="mt-3 text-2xl font-bold">DT46 Space</h1>
+        <p className="mt-1 mb-8 text-sm text-slate-500">战队协作空间</p>
+        {children}
+      </section>
+    </main>
+  )
+}
+
+function Login() {
+  const navigate = useNavigate()
+  const setSession = useAuth((state) => state.setSession)
+  const [missing, setMissing] = useState(false)
+  return (
+    <LoginFrame>
+      <Button className="w-full h-11" onClick={() => (appId ? signIn() : setMissing(true))}>
+        使用飞书登录 <ArrowRight size={17} />
+      </Button>
+      {missing && (
+        <p role="alert" className="mt-4 text-sm text-slate-600">
+          尚未配置飞书应用，请联系战队管理员。
+        </p>
+      )}
+      {previewAvailable && (
+        <Button
+          className="mt-3 w-full"
+          variant="ghost"
+          onClick={() => {
+            setSession(null, true)
+            navigate('/', { replace: true })
+          }}
+        >
+          进入本地预览
+        </Button>
+      )}
+    </LoginFrame>
+  )
+}
+
+function Callback() {
+  const navigate = useNavigate()
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let active = true
+    exchangeCode()
+      .then((token) => {
+        if (!active) return
+        useAuth.getState().setSession(token)
+        navigate('/', { replace: true })
+      })
+      .catch((err) => {
+        if (active) setError(errorMessage(err))
+      })
+    return () => {
+      active = false
+    }
+  }, [navigate])
+  return (
+    <LoginFrame>
+      {error ? (
+        <>
+          <p role="alert">{error}</p>
+          <Link to="/login" className="mt-5 block text-brand">
+            返回登录
+          </Link>
+        </>
+      ) : (
+        '正在验证飞书账号…'
+      )}
+    </LoginFrame>
+  )
+}
+
+function Home() {
+  const { preview, token, setSession } = useAuth()
+  const navigate = useNavigate()
+  const profile = useQuery({
+    queryKey: ['profile', token],
+    queryFn: () => getProfile(token!),
+    enabled: !!token,
+  })
+  function logout() {
+    setSession(null)
+    client.clear()
+    navigate('/login', { replace: true })
+  }
+  if (preview)
+    return (
+      <Workspace
+        key="preview"
+        preview
+        user={{ id: 0, name: '林子墨', avatar_url: '/member-0.webp', role: 'member' }}
+        logout={logout}
+      />
+    )
+  if (!token) return <Navigate to="/login" replace />
+  if (profile.error)
+    return (
+      <LoginFrame>
+        <p role="alert">{errorMessage(profile.error)}</p>
+        <Button className="mt-5" onClick={() => profile.refetch()}>
+          重试
+        </Button>
+        <Button className="ml-3" variant="outline" onClick={logout}>
+          重新登录
+        </Button>
+      </LoginFrame>
+    )
+  if (!profile.data)
+    return (
+      <LoginFrame>
+        <LoaderCircle className="mx-auto animate-spin" aria-label="读取个人信息" />
+      </LoginFrame>
+    )
+  return <Workspace key={profile.data.id} preview={false} user={profile.data} logout={logout} />
+}
+
+createRoot(document.getElementById('root')!).render(
+  <QueryClientProvider client={client}>
+    <BrowserRouter>
+      <Routes>
+        <Route path="/login" element={<Login />} />
+        <Route path="/login/callback" element={<Callback />} />
+        <Route path="*" element={<Home />} />
+      </Routes>
+    </BrowserRouter>
+  </QueryClientProvider>,
+)
