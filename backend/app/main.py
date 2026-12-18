@@ -14,6 +14,7 @@ from app.core.security import issue_token, verify_token
 from app.integrations.feishu import exchange_code, fetch_members
 from app.modules.tasks import task_router
 from app.modules.users.models import DirectoryMember, User
+from app.scheduler import start_scheduler
 
 
 class LoginRequest(BaseModel):
@@ -33,12 +34,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        scheduler = None
         try:
             with engine.connect() as connection:
                 connection.exec_driver_sql("PRAGMA journal_mode=WAL")
             Base.metadata.create_all(engine)
+            if settings.FEISHU_NOTIFICATIONS_ENABLED:
+                scheduler = start_scheduler(engine, settings)
             yield
         finally:
+            if scheduler is not None:
+                scheduler.shutdown()
             engine.dispose()
 
     app = FastAPI(
@@ -119,5 +125,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db.commit()
         return members(user, db)
 
-    app.include_router(task_router(session, current_user))
+    app.include_router(task_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED))
     return app

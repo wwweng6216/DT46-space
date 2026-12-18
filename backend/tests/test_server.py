@@ -1,7 +1,9 @@
+import json
 import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs
@@ -202,6 +204,110 @@ class ServerTests(unittest.TestCase):
                 db.commit()
             self.assertEqual(len(self.sync_directory(client, captain).json()), 1)
             self.assertEqual(client.get("/api/tasks", headers=member).status_code, 403)
+
+    def notification_setup(self, client, *, fail_first=False):
+        from app.core.database import create_database
+        from app.scheduler import dispatch
+
+        captain = self.captain(client)
+        roster = self.sync_directory(client, captain).json()
+        target = next(m["id"] for m in roster if m["role"] == "member")
+        engine = create_database(self.settings.DATABASE_URL)
+        self.addCleanup(engine.dispose)
+        messages = []
+
+        def feishu(request):
+            if request.url.path.endswith("/tenant_access_token/internal"):
+                return httpx2.Response(200, json={"code": 0, "tenant_access_token": "test"})
+            self.assertEqual(request.headers["authorization"], "Bearer test")
+            self.assertEqual(request.url.path, "/open-apis/im/v1/messages")
+            self.assertEqual(request.url.params["receive_id_type"], "open_id")
+            payload = json.loads(request.content)
+            self.assertEqual(payload["receive_id"], "ou_456")
+            self.assertEqual(payload["msg_type"], "interactive")
+            messages.append(payload)
+            if fail_first and len(messages) == 1:
+                return httpx2.Response(200, json={"code": 99991400})
+            return httpx2.Response(200, json={"code": 0, "data": {"message_id": "msg"}})
+
+        def deliver():
+            upstream = httpx2.Client(transport=httpx2.MockTransport(feishu))
+            with patch("app.integrations.feishu.httpx2.Client", return_value=upstream):
+                dispatch(engine, self.settings)
+
+        client.headers.update(captain)
+        return engine, {**self.task, "assignee_id": target}, messages, deliver
+
+    def test_task_notifications_and_daily_deduplication(self):
+        from app.scheduler import enqueue_due
+
+        self.settings.FEISHU_NOTIFICATIONS_ENABLED = True
+        with patch("app.main.start_scheduler"), self.client() as client:
+            engine, task, messages, deliver = self.notification_setup(client)
+            for _ in range(2):
+                self.assertEqual(client.post("/api/tasks", json=task).status_code, 201)
+            path = "/api/tasks/" + task.pop("id")
+            updated = {**task, "version": 1, "done": False, "title": "更新后的任务"}
+            self.assertEqual(client.put(path, json=updated).status_code, 200)
+            deliver()
+            enqueue_due(engine, date(2027, 1, 8))
+            deliver()
+            self.assertEqual(len(messages), 1)
+            card = json.loads(messages[0]["content"])
+            self.assertIn(updated["title"], messages[0]["content"])
+            self.assertIn(task["due"], messages[0]["content"])
+            self.assertEqual(card["elements"][-1]["actions"][0]["url"],
+                             "http://127.0.0.1:5173/tasks?task=1/" + self.task["id"])
+            for _ in range(2):
+                enqueue_due(engine, date.fromisoformat(task["due"]))
+                deliver()
+            self.assertEqual(len(messages), 2)
+            self.assertIn("今日截止", messages[1]["content"])
+            self.assertNotEqual(messages[0]["uuid"], messages[1]["uuid"])
+
+    def test_task_notification_retry_and_ineligible_recipients(self):
+        from app.scheduler import enqueue_due
+
+        self.settings.FEISHU_NOTIFICATIONS_ENABLED = True
+        with patch("app.main.start_scheduler"), self.client() as client:
+            engine, task, messages, deliver = self.notification_setup(client, fail_first=True)
+            client.post("/api/tasks", json=task).raise_for_status()
+            with self.assertLogs("app.scheduler", level="WARNING"):
+                deliver()
+            deliver()
+            self.assertEqual(len(messages), 1)
+            with engine.begin() as db:
+                db.exec_driver_sql("UPDATE task_notices SET next_attempt=0")
+            deliver()
+            self.assertEqual(len(messages), 2)
+            self.assertEqual(messages[0]["uuid"], messages[1]["uuid"])
+            enqueue_due(engine, date.fromisoformat(task["due"]))
+            with engine.begin() as db:
+                db.exec_driver_sql("DELETE FROM directory_members")
+            deliver()
+            self.assertEqual(len(messages), 2)
+
+    def test_cancel_pending_task_notifications(self):
+        from app.scheduler import enqueue_due
+
+        self.settings.FEISHU_NOTIFICATIONS_ENABLED = True
+        with patch("app.main.start_scheduler"), self.client() as client:
+            engine, task, messages, deliver = self.notification_setup(client)
+            client.post("/api/tasks", json=task).raise_for_status()
+            path = "/api/tasks/" + task.pop("id")
+            enqueue_due(engine, date.fromisoformat(task["due"]))
+            edit = {**task, "done": False}
+            client.put(path, json={**edit, "version": 1, "assignee_id": None}).raise_for_status()
+            deliver()
+            client.put(path, json={**edit, "version": 2}).raise_for_status()
+            client.put(path, json={**edit, "version": 3, "done": True}).raise_for_status()
+            enqueue_due(engine, date.fromisoformat(task["due"]))
+            deliver()
+            self.assertEqual(messages, [])
+            client.put(path, json={**edit, "version": 4, "assignee_id": None}).raise_for_status()
+            client.put(path, json={**edit, "version": 5}).raise_for_status()
+            deliver()
+            self.assertEqual(len(messages), 1)
 
     def test_assignment_visibility_status_and_revocation(self):
         with self.client() as client:

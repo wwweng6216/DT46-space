@@ -1,5 +1,6 @@
+import json
 from itertools import batched
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 import httpx2
 from fastapi import HTTPException
@@ -60,15 +61,44 @@ def _visible_users(client):
         yield from items
 
 
+def authorize_app(client, settings: Settings):
+    response = client.post(
+        "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+        json={"app_id": settings.FEISHU_APP_ID, "app_secret": settings.FEISHU_APP_SECRET},
+    )
+    token = _contact_data(response)["tenant_access_token"]
+    client.headers["Authorization"] = f"Bearer {token}"
+
+
+def send_task_card(client, settings, *, recipient, title, due, task_key, heading, message_uuid):
+    url = urljoin(settings.FEISHU_REDIRECT_URI, "/tasks?task=" + task_key)
+    card = {
+        "header": {"template": "blue", "title": {"tag": "plain_text", "content": heading}},
+        "elements": [
+            {"tag": "div", "text": {"tag": "plain_text", "content": f"{title}\n截止日期　{due}"}},
+            {"tag": "action", "actions": [{
+                "tag": "button", "type": "primary", "url": url,
+                "text": {"tag": "plain_text", "content": "查看任务"},
+            }]},
+        ],
+    }
+    response = client.post(
+        "https://open.feishu.cn/open-apis/im/v1/messages",
+        params={"receive_id_type": "open_id"},
+        json={"receive_id": recipient, "msg_type": "interactive",
+              "content": json.dumps(card, ensure_ascii=False), "uuid": str(message_uuid)},
+    )
+    response.raise_for_status()
+    result = response.json()
+    if result["code"] != 0 or not result["data"]["message_id"]:
+        raise ValueError("Feishu rejected the task card")
+    return result["data"]["message_id"]
+
+
 def fetch_members(settings: Settings) -> list[FeishuUser]:
     try:
         with httpx2.Client(timeout=8) as client:
-            response = client.post(
-                "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
-                json={"app_id": settings.FEISHU_APP_ID, "app_secret": settings.FEISHU_APP_SECRET},
-            )
-            token = _contact_data(response)["tenant_access_token"]
-            client.headers["Authorization"] = f"Bearer {token}"
+            authorize_app(client, settings)
             return [
                 FeishuUser(
                     tenant_key=settings.FEISHU_TENANT_KEY, open_id=item["open_id"], name=item["name"],

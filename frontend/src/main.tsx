@@ -1,11 +1,11 @@
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
-import { BrowserRouter, Link, Navigate, Route, Routes, useNavigate } from 'react-router-dom'
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useEffect, useState, type ReactNode } from 'react'
 import { ArrowRight, LoaderCircle } from 'lucide-react'
 import '@fontsource-variable/inter/wght.css'
 import './style.css'
-import { appId, errorMessage, exchangeCode, getProfile, previewAvailable, signIn, useAuth } from './auth'
+import { appId, errorMessage, exchangeCode, getProfile, pendingTask, previewAvailable, signIn, taskDestination, useAuth } from './auth'
 import { Button } from './components/ui/button'
 import { Workspace } from './Workspace'
 import { ThemePicker } from './ThemePicker'
@@ -27,13 +27,18 @@ function LoginFrame({ children }: { children: ReactNode }) {
   )
 }
 
+function loginPath(task: string | null) {
+  return taskDestination(task) === '/' ? '/login' : '/login?task=' + task
+}
+
 function Login() {
+  const [params] = useSearchParams()
   const navigate = useNavigate()
   const setSession = useAuth((state) => state.setSession)
   const [missing, setMissing] = useState(false)
   return (
     <LoginFrame>
-      <Button className="login-button w-full" onClick={() => (appId ? signIn() : setMissing(true))}>
+      <Button className="login-button w-full" onClick={() => (appId ? signIn(params.get('task')) : setMissing(true))}>
         使用飞书登录 <ArrowRight size={17} />
       </Button>
       {missing && (
@@ -63,10 +68,10 @@ function Callback() {
   useEffect(() => {
     let active = true
     exchangeCode()
-      .then((token) => {
+      .then(({ token, destination }) => {
         if (!active) return
         useAuth.getState().setSession(token)
-        navigate('/', { replace: true })
+        navigate(destination, { replace: true })
       })
       .catch((err) => {
         if (active) setError(errorMessage(err))
@@ -80,7 +85,7 @@ function Callback() {
       {error ? (
         <>
           <p role="alert">{error}</p>
-          <Link to="/login" className="mt-5 block text-brand">
+          <Link to={loginPath(pendingTask())} className="mt-5 block text-brand">
             返回登录
           </Link>
         </>
@@ -93,6 +98,8 @@ function Callback() {
 
 function Home() {
   const { preview, token, setSession } = useAuth()
+  const { pathname, search } = useLocation()
+  const login = loginPath(pathname === '/tasks' ? new URLSearchParams(search).get('task') : null)
   const navigate = useNavigate()
   const profile = useQuery({
     queryKey: ['profile', token],
@@ -102,7 +109,7 @@ function Home() {
   function logout() {
     setSession(null)
     client.clear()
-    navigate('/login', { replace: true })
+    navigate(login, { replace: true })
   }
   if (preview)
     return (
@@ -113,7 +120,7 @@ function Home() {
         logout={logout}
       />
     )
-  if (!token) return <Navigate to="/login" replace />
+  if (!token) return <Navigate to={login} replace />
   if (profile.error)
     return (
       <LoginFrame>

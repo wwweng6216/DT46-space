@@ -1,5 +1,15 @@
 import { expect, test } from 'vitest'
-import { authorizationUrl, callbackCode } from './auth'
+import { authorizationUrl, callbackCode, taskDestination } from './auth'
+
+test('卡片登录后仅返回站内指定任务', () => {
+  const id = 'e68ef947-8c55-40f6-a4c7-4297cb4508ff'
+  for (const owner of ['me', '1']) {
+    expect(taskDestination(owner + '/' + id)).toBe('/tasks?task=' + owner + '/' + id)
+  }
+  for (const invalid of [null, '//example.com', '1/' + id + '&other=1', 'me/invalid']) {
+    expect(taskDestination(invalid)).toBe('/')
+  }
+})
 
 test('飞书授权绑定发起登录的站点、应用和一次性 state', () => {
   const url = authorizationUrl('cli_demo', 'http://127.0.0.1:5173', 'secure-random')

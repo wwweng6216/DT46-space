@@ -25,3 +25,9 @@ uv run --locked python main.py
 ```bash
 uv run --locked python -m unittest discover -s tests -v
 ```
+
+## 飞书任务通知
+
+默认关闭。发布飞书应用的机器人能力并开通应用身份权限 `im:message:send_as_bot`，确认 `FEISHU_REDIRECT_URI` 指向正式站点。将 Compose 项目根目录的 `.env` 设为 `FEISHU_NOTIFICATIONS_ENABLED=true`，运行 `docker compose up -d`。本地直接运行时使用 `backend/.env`。
+
+分配给其他成员的新任务由后台每 10 秒检查一次。每天北京时间 09:00 扫描当天截止、已分配且未完成的任务。发送前校验负责人和通讯录，失败后使用同一消息 UUID 在 30 分钟内重试。服务启动时只处理有效期内的待发记录。

@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     FEISHU_APP_ID: str = ""          # ! 该应用的账号
     FEISHU_APP_SECRET: str = Field(default="", repr=False)
     FEISHU_TENANT_KEY: str = ""
+    FEISHU_NOTIFICATIONS_ENABLED: bool = False
     FEISHU_REDIRECT_URI: str = "http://127.0.0.1:5173/login/callback"   # * 表示用户跳转到的页面地址（即注册的域名）
 
     @model_validator(mode="after")

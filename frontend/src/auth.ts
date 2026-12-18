@@ -6,6 +6,7 @@ export const appId = import.meta.env.VITE_FEISHU_APP_ID?.trim()
 export const previewAvailable = import.meta.env.DEV
 const tokenKey = 'dt46.session'
 const stateKey = 'dt46.oauth'
+const taskKey = 'dt46.oauth.task'
 export const api = axios.create({ baseURL: '/api', timeout: 20000 })
 
 export function authorizationUrl(id: string, origin: string, state: string) {
@@ -19,10 +20,21 @@ export function authorizationUrl(id: string, origin: string, state: string) {
   return url
 }
 
-export function signIn() {
+export function taskDestination(task: string | null) {
+  const valid = /^(me|[1-9]\d*)\/[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/
+  return task && valid.test(task) ? '/tasks?task=' + task : '/'
+}
+
+export function signIn(task: string | null) {
   const state = crypto.randomUUID()
+  if (task) sessionStorage.setItem(taskKey, task)
+  else sessionStorage.removeItem(taskKey)
   sessionStorage.setItem(stateKey, state)
   location.assign(authorizationUrl(appId, location.origin, state))
+}
+
+export function pendingTask() {
+  return sessionStorage.getItem(taskKey)
 }
 
 export function callbackCode(params: URLSearchParams, state: string | null) {
@@ -40,7 +52,9 @@ export async function exchangeCode() {
   const code = callbackCode(params, state)
   const { data } = await api.post<{ access_token: string }>('/auth/feishu', { code })
   if (!data.access_token) throw new Error('登录凭证无效，请重新登录。')
-  return data.access_token
+  const destination = taskDestination(pendingTask())
+  sessionStorage.removeItem(taskKey)
+  return { token: data.access_token, destination }
 }
 
 export async function getProfile(token: string) {

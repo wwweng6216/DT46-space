@@ -1,4 +1,5 @@
 from datetime import date
+from time import time
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -31,6 +32,19 @@ class Assignment(Base):
     __tablename__ = "task_assignments"
     task_sequence: Mapped[int] = mapped_column(ForeignKey("tasks.sequence", ondelete="CASCADE"), primary_key=True)
     assignee_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+
+
+class TaskNotice(Base):
+    __tablename__ = "task_notices"
+    # 分配事件允许多次发生，截止提醒按任务、负责人和日期去重。
+    __table_args__ = (UniqueConstraint("task_sequence", "assignee_id", "reminder_date"),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    task_sequence: Mapped[int] = mapped_column(ForeignKey("tasks.sequence", ondelete="CASCADE"))
+    assignee_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    reminder_date: Mapped[date | None]
+    created_at: Mapped[float] = mapped_column(default=time)
+    next_attempt: Mapped[float | None] = mapped_column(default=time, index=True)
 
 
 class TaskFields(BaseModel):
@@ -104,21 +118,37 @@ def check_assignee(db, user, target):
         raise HTTPException(404, "成员不可用，请重新同步飞书成员")
 
 
-def save_assignment(db, sequence, target):
+def cancel_notices(db, sequence):
+    db.execute(update(TaskNotice).where(
+        TaskNotice.task_sequence == sequence, TaskNotice.next_attempt.is_not(None)
+    ).values(next_attempt=None))
+
+
+def save_assignment(db, sequence, user, body, notifications_enabled):
+    target = body.assignee_id
+    previous = db.scalar(select(Assignment.assignee_id).filter_by(task_sequence=sequence))
+    if previous == target:
+        return
+    if previous is not None:
+        cancel_notices(db, sequence)
     if target is None:
         db.execute(delete(Assignment).where(Assignment.task_sequence == sequence))
     else:
         db.execute(insert(Assignment).values(task_sequence=sequence, assignee_id=target)
                    .on_conflict_do_update(index_elements=[Assignment.task_sequence], set_={"assignee_id": target}))
+        if notifications_enabled and not body.done and target != user.id:
+            db.add(TaskNotice(task_sequence=sequence, assignee_id=target))
 
 
 def finish(db, user, sequence):
     view, = visible_tasks(db, user, sequence)
+    if view.done:
+        cancel_notices(db, sequence)
     db.commit()
     return view
 
 
-def task_router(session, current_user):
+def task_router(session, current_user, notifications_enabled=False):
     router = APIRouter(prefix="/api/tasks")
     conflict = "任务已在其他页面修改，请刷新任务列表后重试。"
 
@@ -140,7 +170,7 @@ def task_router(session, current_user):
                 raise HTTPException(409, conflict)
             return existing
         if body.assignee_id is not None:
-            save_assignment(db, sequence, body.assignee_id)
+            save_assignment(db, sequence, user, body, notifications_enabled)
         return finish(db, user, sequence)
 
     def apply_change(db: Session, statement, owner_id: int, task_id: UUID, version: int, *constraints):
@@ -162,7 +192,7 @@ def task_router(session, current_user):
         sequence = apply_change(db, statement, user.id, task_id, body.version)
         if "assignee_id" in body.model_fields_set:
             check_assignee(db, user, body.assignee_id)
-            save_assignment(db, sequence, body.assignee_id)
+            save_assignment(db, sequence, user, body, notifications_enabled)
         return finish(db, user, sequence)
 
     @router.patch("/{task_id}/status", response_model=TaskView, response_model_exclude_none=True)

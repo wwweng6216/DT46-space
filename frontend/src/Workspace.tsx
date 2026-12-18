@@ -98,6 +98,7 @@ export function Workspace({ user, preview, logout }: Props) {
   const [params, setParams] = useSearchParams()
   const [collapsed, setCollapsed] = useState(false)
   const [dialog, setDialog] = useState<Dialog>(null)
+  const [missingTask, setMissingTask] = useState(false)
   const [query, setQuery] = useState('')
   const [localData, setData] = useState(() => (preview ? loadPreview() : empty))
   const { list, change, invalid } = useTasks(user.id, preview)
@@ -153,7 +154,17 @@ export function Workspace({ user, preview, logout }: Props) {
 
   useEffect(() => {
     window.scrollTo(0, 0)
+    setMissingTask(false)
   }, [pathname])
+
+  const linkedTask = pathname === '/tasks' && params.get('task')
+  useEffect(() => {
+    if (!linkedTask || !list.isSuccess || list.isFetching) return
+    const task = list.data.find((item) => taskKey(item) === linkedTask)
+    if (task) setDialog(task)
+    setMissingTask(!task)
+    navigate('/tasks', { replace: true })
+  }, [linkedTask, list.data, list.isSuccess, list.isFetching, navigate])
 
   function close() {
     change.reset()
@@ -366,6 +377,7 @@ export function Workspace({ user, preview, logout }: Props) {
                     </button>
                   ))}
                 </div>
+                {missingTask && <p role="alert" className="my-4 text-sm">该任务已撤回、已删除或当前账号无权查看。</p>}
                 {list.isError && (
                   <p role="alert" className="my-4 text-sm text-red-700">
                     {errorMessage(list.error)}
