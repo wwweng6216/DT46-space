@@ -1,5 +1,6 @@
 import axios from 'axios'
 import { create } from 'zustand'
+import type { Group } from './groups'
 
 export type Profile = {
   id: number
@@ -7,6 +8,8 @@ export type Profile = {
   avatar_url: string
   role: string
   departments?: string[]
+  department_ids?: string[]
+  group_tree?: Group[]
   groups?: string[]
 }
 export const appId = import.meta.env.VITE_FEISHU_APP_ID?.trim()

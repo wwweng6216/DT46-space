@@ -1,5 +1,22 @@
 import { expect, test } from 'vitest'
+import { flattenGroups, filterRoster, taskGroupScope } from './groups'
 import { previewData, changeTask, overview, updateTaskList, filterTasks, taskGroups, taskStage, workflowActions } from './workspace'
+
+test('父组包含所有下级，多组成员只计一次，同名组按 ID 区分', () => {
+  const rows = flattenGroups([
+    { id: 'a', name: '算法', parent: null },
+    { id: 'b', name: '视觉', parent: 'a' },
+    { id: 'c', name: '识别', parent: 'b' },
+    { id: 'd', name: '视觉', parent: 'outside' },
+  ])
+  expect(rows.map(g => g.depth)).toEqual([0, 1, 2, 0])
+  const roster = [['a', 'b'], ['c'], ['d'], []].map(department_ids => ({ department_ids }))
+  expect(filterRoster(roster, rows, 'a')).toEqual(roster.slice(0, 2))
+  expect(filterRoster(roster, rows, 'd')).toEqual([roster[2]])
+  expect(filterRoster(roster, rows, 'none')).toEqual([roster[3]])
+  expect(filterRoster(roster, rows, 'gone')).toEqual(roster)
+  expect([...taskGroupScope(rows, '算法')]).toEqual(['算法', '视觉', '识别'])
+})
 
 test('历史任务状态兼容，提交与验收分属负责人和分配人', () => {
   const task = previewData().tasks[0]

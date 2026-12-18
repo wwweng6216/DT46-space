@@ -8,6 +8,7 @@ import {
   Check,
   ChevronRight,
   ChevronsUpDown,
+  ChevronDown,
   CircleAlert,
   CircleCheckBig,
   CircleDashed,
@@ -23,12 +24,15 @@ import {
   RefreshCw,
   Search,
   SquareCheckBig,
+  Trash2,
+  Undo2,
   Users,
   type LucideIcon,
 } from 'lucide-react'
 import { errorMessage, type Profile } from './auth'
 import { useMembers, useTasks } from './tasks'
-import { useInbox } from './inbox'
+import { useInbox, type ActivityAction } from './inbox'
+import { filterRoster, flattenGroups, taskGroupScope, type GroupRow } from './groups'
 import { TaskEditor } from './TaskEditor'
 import { TaskBoard } from './TaskBoard'
 import { ThemePicker } from './ThemePicker'
@@ -119,6 +123,7 @@ export function Workspace({ user, preview, logout }: Props) {
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const [collapsed, setCollapsed] = useState(false)
+  const [confirmEvent, setConfirmEvent] = useState<{ event: Event; action: 'remove' | 'purge' } | null>(null)
   const [dialog, setDialog] = useState<Dialog>(null)
   const [missingTask, setMissingTask] = useState(false)
   const [query, setQuery] = useState('')
@@ -128,8 +133,10 @@ export function Workspace({ user, preview, logout }: Props) {
   const { members, sync } = useMembers(user)
   const roster = members.data ?? []
   const inbox = pathname === '/inbox'
+  const trash = pathname === '/activity' && params.get('view') === 'trash'
+  const onRoster = pathname === '/members' && captain
   const board = !preview && pathname === '/tasks' && params.get('view') === 'board'
-  const { feed, events: remoteEvents, unread, mark, details } = useInbox(user.id, preview, inbox)
+  const { feed, events: remoteEvents, unread, mark, details, manage } = useInbox(user.id, preview, inbox, trash)
   const data = preview ? localData : { ...empty, tasks: list.data ?? [], events: remoteEvents }
   const taskError = invalid
     ? '请检查任务名称、小组、优先级和截止日期。'
@@ -139,13 +146,23 @@ export function Workspace({ user, preview, logout }: Props) {
   const active = links.find(([path]) => path === pathname) ?? links[0]
   const home = active[0] === '/'
   const { available, filters: groups } = taskGroups(user.groups, data.tasks)
+  const tree = user.group_tree ?? []
+  const directory = flattenGroups(tree)
+  const extra = groups.filter(name => !tree.some(g => g.name === name))
+  const taskRows = flattenGroups([...tree, ...extra.map(name => ({
+    id: name, name, parent: preview && name === '视觉组' ? '算法组' : null,
+  }))])
+  const department = params.get('department') || ''
+  const selected = department === 'none' || directory.some(g => g.id === department) ? department : ''
+  const filteredRoster = filterRoster(roster, directory, selected)
   const requestedGroup = params.get('group') || ''
   const group = groups.includes(requestedGroup) ? requestedGroup : ''
   const filter = taskFilters.find((item) => item.value === params.get('status')) ?? taskFilters[0]
   const counts = overview(data)
   const unreadCount = preview ? counts.unread : unread
-  const tasks = filterTasks(data.tasks, filter.value, group)
-  const events = inbox && preview ? data.events.filter((e) => e.avatar !== 0) : data.events
+  const scope = taskGroupScope(taskRows, group)
+  const tasks = filterTasks(data.tasks, filter.value, scope)
+  const events = preview ? data.events.filter(e => inbox ? e.avatar !== 0 : !e.inboxOnly && !!e.trashed === trash) : data.events
   const role = preview ? '本地预览' : captain ? '队长' : '战队成员'
   const showProgress = home && !preview && data.tasks.length > 0
   const stats = {
@@ -208,7 +225,7 @@ export function Workspace({ user, preview, logout }: Props) {
   }
   function save(task: Task, remove = false) {
     function onSuccess() {
-      if (dialog === 'create' && board && group && task.group !== group) setFilter('group', '')
+      if (dialog === 'create' && board && group && !scope.has(task.group)) setFilter('group', '')
       if (dialog === 'create' && !board && (!home || filter.value || group)) navigate('/tasks')
       if (dialog) close()
     }
@@ -236,6 +253,21 @@ export function Workspace({ user, preview, logout }: Props) {
     setDialog(event)
     if (event.linked) details.mutate(event.id, { onSuccess: (task) => setDialog(task) })
   }
+  function changeEvent(event: Event, action: ActivityAction) {
+    if (preview) {
+      setData(current => ({
+        ...current,
+        events: current.events.flatMap(item => {
+          if (item.id !== event.id) return [item]
+          if (action === 'purge') return item.avatar === 0 ? [] : [{ ...item, inboxOnly: true }]
+          return [{ ...item, trashed: action === 'remove' }]
+        }),
+      }))
+      setConfirmEvent(null)
+      return
+    }
+    manage.mutate({ id: event.id, action }, { onSuccess: () => setConfirmEvent(null) })
+  }
   function setFilter(key: string, value: string) {
     const next = new URLSearchParams(params)
     if (value) next.set(key, value)
@@ -245,7 +277,7 @@ export function Workspace({ user, preview, logout }: Props) {
   const term = query.trim().toLowerCase()
   const results = [
     ...data.tasks.map((task) => ({ label: '任务', title: task.title, action: () => setDialog(task) })),
-    ...data.events.map((event) => ({
+    ...(trash ? [] : events).map((event) => ({
       label: '动态',
       title: event.name + ' · ' + event.title,
       action: () => openEvent(event),
@@ -281,15 +313,8 @@ export function Workspace({ user, preview, logout }: Props) {
             </Link>
           ))}
         </nav>
-        <div className="groups">
-          <h2>按小组查看</h2>
-          {groups.map((name, i) => (
-            <Link key={name} to={(board ? '/tasks?view=board&group=' : '/tasks?group=') + encodeURIComponent(name)} aria-current={group === name ? 'page' : undefined}>
-              <i className={'color-' + (i % 6)} />
-              <span className="truncate" title={name}>{name}</span>
-            </Link>
-          ))}
-        </div>
+        <GroupMenu rows={onRoster ? directory : taskRows} groups={groups} roster={onRoster} board={board}
+          selected={onRoster ? selected : group} />
         <button className="profile" onClick={() => setDialog('profile')} aria-label="个人信息">
           <Avatar user={user} />
           <span>
@@ -334,12 +359,22 @@ export function Workspace({ user, preview, logout }: Props) {
                 <>
                   <div className="flex flex-wrap items-center justify-between gap-3 py-5">
                     <h2 className="text-lg font-semibold">成员名单
-                      <span className="ml-2 text-sm font-normal text-slate-500">{roster.length} 人</span>
+                      <span className="ml-2 text-sm font-normal text-slate-500" role="status">
+                        {selected ? filteredRoster.length + ' / ' : ''}{roster.length} 人
+                      </span>
                     </h2>
                     <Button disabled={sync.isPending || members.isLoading} onClick={() => sync.mutate()}>
                       <RefreshCw size={16} className={sync.isPending ? 'animate-spin' : ''} />
                       {sync.isPending ? '正在同步…' : '同步飞书成员'}
                     </Button>
+                  </div>
+                  <div className="roster-filter">
+                    <select aria-label="按小组筛选成员" value={selected} onChange={e => setFilter('department', e.target.value)}>
+                      <option value="">全部小组</option>
+                      {directory.map(row => <option key={row.id} value={row.id}>{row.path}</option>)}
+                      <option value="none">未分配部门</option>
+                    </select>
+                    {directory.some(g => g.id === selected && g.hasChildren) && <span>包含下级小组</span>}
                   </div>
                   {(sync.error || members.error) && (
                     <p role="alert" className="mb-3 text-sm text-red-700">{errorMessage(sync.error || members.error)}</p>
@@ -347,7 +382,8 @@ export function Workspace({ user, preview, logout }: Props) {
                   {sync.isSuccess && <p role="status" className="mb-3 text-sm text-emerald-700">已同步 {roster.length} 名成员</p>}
                   {members.isLoading && <Empty text="正在加载成员…" />}
                   {members.isSuccess && !roster.length && <Empty text="点击「同步飞书成员」导入应用可见的战队成员。" />}
-                  {roster.map((member) => (
+                  {roster.length > 0 && !filteredRoster.length && <Empty text="该分组暂无成员" />}
+                  {filteredRoster.map((member) => (
                     <div key={member.id} className="flex items-center gap-3 border-t border-slate-100 py-4">
                       <Avatar user={member} />
                       <div className="min-w-0 break-words">
@@ -393,7 +429,7 @@ export function Workspace({ user, preview, logout }: Props) {
           )}
           <div className={home ? 'columns' : ''}>
             {board && (
-              <TaskBoard userId={user.id} refresh={async () => (await list.refetch()).data} groups={groups} group={group}
+              <TaskBoard userId={user.id} refresh={async () => (await list.refetch()).data} groups={taskRows} group={group}
                 select={(value) => setFilter('group', value)} showList={() => setFilter('view', '')} open={setDialog} />
             )}
             {(home || (pathname === '/tasks' && !board)) && (
@@ -416,8 +452,8 @@ export function Workspace({ user, preview, logout }: Props) {
                       onChange={(e) => setFilter('group', e.target.value)}
                     >
                       <option value="">全部小组</option>
-                      {groups.map((name) => (
-                        <option key={name}>{name}</option>
+                      {taskRows.map(row => (
+                        <option key={row.id} value={row.name}>{row.path}</option>
                       ))}
                     </select>
                   )}
@@ -494,7 +530,7 @@ export function Workspace({ user, preview, logout }: Props) {
                 <section className="panel listing feed">
                   <div className="section-head">
                     <h2>
-                      {inbox ? '收件箱' : '团队动态'}
+                      {inbox ? '收件箱' : trash ? '动态回收站' : '团队动态'}
                       {inbox && unreadCount > 0 && <span className="feed-count">{unreadCount} 条未读</span>}
                     </h2>
                     {home && (
@@ -502,6 +538,11 @@ export function Workspace({ user, preview, logout }: Props) {
                         查看全部 <ChevronRight size={15} />
                       </Link>
                     )}
+                    {pathname === '/activity' && (trash ? (
+                      <Link to="/activity"><Undo2 size={15} />返回团队动态</Link>
+                    ) : (
+                      <Link to="/activity?view=trash"><Trash2 size={15} />回收站</Link>
+                    ))}
                     {inbox && unreadCount > 0 && (
                       <button disabled={mark.isPending} onClick={() => read()}>
                         <Check size={15} />
@@ -509,18 +550,35 @@ export function Workspace({ user, preview, logout }: Props) {
                       </button>
                     )}
                   </div>
-                  {events.slice(0, home ? 5 : undefined).map((event) => (
-                    <button key={event.id} className="event" onClick={() => openEvent(event)}>
-                      <EventAvatar event={event} />
-                      <div>
-                        <p>
-                          <strong>{event.name}</strong> {event.action}
-                        </p>
-                        <span>{event.title}</span>
-                      </div>
-                      <EventTime time={event.time} compact={home} />
-                      {inbox && event.unread && <i aria-label="未读" />}
-                    </button>
+                  {manage.isError && !confirmEvent && <p role="alert">{errorMessage(manage.error)}</p>}
+                  {events.slice(0, home ? 5 : undefined).map(event => (
+                    <div className="event-row" key={event.id}>
+                      <button className="event" disabled={trash} onClick={() => openEvent(event)}>
+                        <EventAvatar event={event} />
+                        <div>
+                          <p><strong>{event.name}</strong> {event.action}</p>
+                          <span title={event.title}>{event.title}</span>
+                        </div>
+                        <EventTime time={event.time} compact={home} />
+                        {inbox && event.unread && <i aria-label="未读" />}
+                      </button>
+                      {trash && (
+                        <button className="event-restore" disabled={manage.isPending} onClick={() => changeEvent(event, 'restore')}>
+                          <Undo2 size={15} />恢复
+                        </button>
+                      )}
+                      {!inbox && (preview || event.can_delete) && (
+                        <button className="event-remove" disabled={manage.isPending}
+                          aria-label={(trash ? '彻底删除 ' : '删除动态 ') + event.title}
+                          title={trash ? '彻底删除' : '移入回收站'}
+                          onClick={() => {
+                            manage.reset()
+                            setConfirmEvent({ event, action: trash ? 'purge' : 'remove' })
+                          }}>
+                          <Trash2 size={16} />{trash && '彻底删除'}
+                        </button>
+                      )}
+                    </div>
                   ))}
                   {feed.isError && (
                     <div role="alert" className="flex items-center justify-between gap-2 py-4 text-sm">
@@ -529,7 +587,7 @@ export function Workspace({ user, preview, logout }: Props) {
                     </div>
                   )}
                   {!events.length && !feed.isError && (
-                    <Empty text={feed.isLoading ? '正在加载…' : inbox ? '暂无消息' : '暂无动态'} />
+                    <Empty text={feed.isLoading ? '正在加载…' : inbox ? '暂无消息' : trash ? '回收站为空' : '暂无动态'} />
                   )}
                   {!home && feed.hasNextPage && (
                     <Button variant="ghost" className="w-full" disabled={feed.isFetching} onClick={() => feed.fetchNextPage()}>
@@ -575,6 +633,26 @@ export function Workspace({ user, preview, logout }: Props) {
           </div>
         </main>
       </div>
+      {confirmEvent && (
+        <Modal title={confirmEvent.action === 'purge' ? '彻底删除这条动态？' : '将这条动态移入回收站？'}
+          close={() => { if (!manage.isPending) setConfirmEvent(null) }}>
+          <p className="mb-4 break-all rounded-lg bg-slate-50 p-4">
+            {confirmEvent.event.name} {confirmEvent.event.action} · {confirmEvent.event.title}
+          </p>
+          <p className="text-sm text-slate-500">
+            {confirmEvent.action === 'purge' ? '彻底删除后无法恢复。' : '所有人的团队动态都会移除这条记录，可在回收站恢复。'}
+            关联任务和已送达的收件箱消息将保留。
+          </p>
+          {manage.isError && <p role="alert" className="mt-3 text-red-700">{errorMessage(manage.error)}</p>}
+          <div className="mt-6 flex justify-end gap-3">
+            <Button variant="outline" disabled={manage.isPending} onClick={() => setConfirmEvent(null)}>取消</Button>
+            <Button className="bg-red-600 hover:bg-red-700" disabled={manage.isPending}
+              onClick={() => changeEvent(confirmEvent.event, confirmEvent.action)}>
+              {confirmEvent.action === 'purge' ? '确认彻底删除' : '移入回收站'}
+            </Button>
+          </div>
+        </Modal>
+      )}
       {dialog === 'profile' && (
         <Modal title="个人信息" close={close}>
           <div className="mb-6 flex items-center gap-4">
@@ -645,6 +723,37 @@ export function Workspace({ user, preview, logout }: Props) {
           )}
         </Modal>
       )}
+    </div>
+  )
+}
+
+function GroupMenu({ rows, groups, roster, board, selected }: {
+  rows: GroupRow[]; groups: string[]; roster: boolean; board: boolean; selected: string
+}) {
+  const [folded, setFolded] = useState<string[]>([])
+  const prefix = roster ? '/members?department=' : board ? '/tasks?view=board&group=' : '/tasks?group='
+  return (
+    <div className="groups">
+      <h2>{roster ? '按小组查看成员' : '按小组查看'}</h2>
+      {rows.map(row => {
+        if (row.ancestors.some(id => folded.includes(id))) return null
+        const closed = folded.includes(row.id)
+        const value = roster ? row.id : row.name
+        return (
+          <div className="group-row" key={row.id} style={{ paddingLeft: Math.min(row.depth, 4) * 16 }}>
+            <Link to={prefix + encodeURIComponent(value)} aria-current={selected === value ? 'page' : undefined}>
+              <i className={'color-' + (groups.indexOf(row.name) % 6)} />
+              <span className="truncate" title={row.path}>{row.name}</span>
+            </Link>
+            {row.hasChildren && (
+              <button aria-expanded={!closed} aria-label={(closed ? '展开' : '折叠') + row.name}
+                onClick={() => setFolded(closed ? folded.filter(id => id !== row.id) : [...folded, row.id])}>
+                {closed ? <ChevronRight size={16} /> : <ChevronDown size={16} />}
+              </button>
+            )}
+          </div>
+        )
+      })}
     </div>
   )
 }

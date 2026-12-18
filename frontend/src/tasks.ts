@@ -24,6 +24,7 @@ export function useMembers(user: Profile) {
       void client.invalidateQueries({ queryKey: ['profile'] })
       void client.invalidateQueries({ queryKey: ['tasks', user.id] })
       void client.invalidateQueries({ queryKey: ['feed', user.id] })
+      void client.invalidateQueries({ queryKey: ['board', user.id] })
     },
   })
   return { members, sync }

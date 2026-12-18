@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.integrations.feishu import fetch_directory
-from app.modules.users.models import Department, DepartmentMember, DirectoryMember, User
+from app.modules.users.models import Department, DepartmentMember, DepartmentParent, DirectoryMember, User
 
 _sync_lock = Lock()
 
@@ -38,12 +38,16 @@ def sync_directory(db: Session, settings: Settings, captain_id: int | None = Non
             ).returning(User.id))
             user_ids[item.open_id] = user_id
             db.add(DirectoryMember(user_id=user_id))
+        department_ids = {}
         for dept, name in directory.departments.items():
             department_id = db.scalar(insert(Department).values(
                 tenant_key=tenant, open_department_id=dept, name=name,
             ).returning(Department.id))
+            department_ids[dept] = department_id
             for uid in directory.members[dept] & user_ids.keys():
                 db.add(DepartmentMember(user_id=user_ids[uid], department_id=department_id))
+        for child, parent in directory.parents.items():
+            db.add(DepartmentParent(child_id=department_ids[child], parent_id=department_ids[parent]))
         db.commit()
     finally:
         _sync_lock.release()

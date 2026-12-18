@@ -118,7 +118,12 @@ nav b {
 }
 .groups { margin: 22px 0; border-top: 1px solid var(--line); padding-top: 24px; }
 .groups h2 { margin: 0 0 12px 16px; font-size: 12px; color: var(--muted); font-weight: 500; }
-.groups a { height: 36px; font-weight: 400; }
+.group-row { display: flex; align-items: center; margin-bottom: 4px; }
+.groups a { min-width: 0; flex: 1; margin: 0; height: 36px; font-weight: 400; }
+.group-row button { padding: 9px; border-radius: 9px; color: var(--muted); }
+.group-row button:hover { background: var(--selected); color: var(--focus); }
+.roster-filter { display: flex; align-items: center; gap: 12px; padding-bottom: 16px; color: var(--muted); font-size: 13px; }
+.roster-filter select { margin: 0; width: min(240px, 65%); color: var(--ink); padding: 8px 12px; }
 .groups i { width: 8px; height: 8px; background: var(--accent); border-radius: 50%; margin: 0 5.5px; }
 .profile { margin-top: auto; border-top: 1px solid var(--line); padding: 20px 10px; gap: 12px; text-align: left; }
 .avatar, .event img { width: 36px; height: 36px; object-fit: cover; border-radius: 100%; flex-shrink: 0; }
@@ -298,7 +303,7 @@ kbd { margin-left: auto; background: var(--subtle); padding: 2px 6px; border-rad
 .tabs button[aria-pressed=true] { font-weight: 600; }
 .tabs button[aria-pressed=true]::after { content: ''; position: absolute; height: 3px; inset: auto 0 -1px; background: var(--focus); border-radius: 3px; }
 .task, .expense { min-height: 65px; gap: 13px; }
-.task + .task, .event + .event, .expense, .group-progress + .group-progress { border-top: 1px solid var(--line); }
+.task + .task, .event-row + .event-row, .expense, .group-progress + .group-progress { border-top: 1px solid var(--line); }
 .task input {
   appearance: none;
   width: 19px;
@@ -322,7 +327,14 @@ kbd { margin-left: auto; background: var(--subtle); padding: 2px 6px; border-rad
 time { font-size: 12px; color: var(--muted); white-space: nowrap; font-weight: 400; }
 .task time { gap: 6px; min-width: 78px; justify-content: flex-end; }
 time.urgent { color: var(--danger); }
-.event { width: 100%; text-align: left; min-height: 73px; gap: 13px; position: relative; }
+.event-row { display: flex; align-items: center; gap: 6px; }
+.event { min-width: 0; flex: 1; text-align: left; min-height: 73px; gap: 13px; position: relative; }
+.event:disabled { cursor: default; background: transparent; }
+.event-restore, .event-remove { display: flex; align-items: center; gap: 5px; padding: 9px; border-radius: 9px; font-size: 13px; color: var(--muted); }
+.event-restore { color: var(--focus); }
+.event-restore:hover { background: var(--selected); }
+.event-restore + .event-remove, .event-remove:hover { color: var(--danger); }
+.event-remove:hover { background: var(--color-red-50); }
 .event div { min-width: 0; flex: 1; }
 .event p { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .event strong { font-size: 14px; color: var(--ink); font-weight: 600; margin-right: 4px; }
@@ -542,6 +554,8 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 6px; }
   .tag { padding: 1px 6px; font-size: 11px; }
   .event img { width: 32px; height: 32px; }
   .event time { font-size: 11px; }
+  .event-row:has(.event-restore) { flex-wrap: wrap; justify-content: flex-end; gap: 0; padding-bottom: 6px; }
+  .event-row .event:disabled { flex-basis: 100%; }
   .modal input, .modal select { font-size: 16px; }
 }
 @media (max-width: 600px) {

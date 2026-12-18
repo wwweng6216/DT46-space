@@ -16,7 +16,7 @@ from app.modules.collaboration import collaboration_router
 from app.modules.inbox import inbox_router, record_task_changes
 from app.modules.tasks import task_router
 from app.modules.users.directory import sync_directory
-from app.modules.users.models import DirectoryMember, User, group_names
+from app.modules.users.models import Department, DepartmentParent, DirectoryMember, User
 from app.scheduler import start_scheduler
 
 
@@ -30,15 +30,24 @@ class Profile(BaseModel):
     avatar_url: str
     role: str
     departments: list[str]
+    department_ids: list[str]
+
+
+class Group(BaseModel):
+    id: str
+    name: str
+    parent: str | None
 
 
 class MyProfile(Profile):
     groups: list[str]
+    group_tree: list[Group]
 
 
 def profile(user):
     return Profile(id=user.id, name=user.name, avatar_url=user.avatar_url, role=user.role,
-                   departments=[department.name for department in user.departments])
+                   departments=[department.name for department in user.departments],
+                   department_ids=[department.public_id for department in user.departments])
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -106,7 +115,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/users/me", response_model=MyProfile)
     def me(user: User = Depends(current_user), db: Session = Depends(session)):
-        return MyProfile(**profile(user).model_dump(), groups=group_names(db, user.tenant_key))
+        rows = db.execute(
+            select(Department, DepartmentParent.parent_id)
+            .outerjoin(DepartmentParent, DepartmentParent.child_id == Department.id)
+            .where(Department.tenant_key == user.tenant_key).order_by(Department.name, Department.open_department_id)
+        ).all()
+        ids = {dept.id: dept.public_id for dept, _ in rows}
+        tree = [Group(id=ids[dept.id], name=dept.name, parent=ids.get(parent)) for dept, parent in rows]
+        return MyProfile(**profile(user).model_dump(), groups=list(dict.fromkeys(g.name for g in tree)), group_tree=tree)
 
     def captain(user: User = Depends(current_user)):
         if user.role != "captain":

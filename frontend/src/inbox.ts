@@ -6,12 +6,14 @@ import type { Activity, Task } from './workspace'
 type FeedPage = { items: Activity[]; unread: number; has_more: boolean }
 type ReadRequest = { id: string } | { through: string }
 
-export function useInbox(userId: number, preview: boolean, inbox: boolean) {
+export type ActivityAction = 'remove' | 'restore' | 'purge'
+
+export function useInbox(userId: number, preview: boolean, inbox: boolean, trash: boolean) {
   const token = useAuth((state) => state.token)
   const client = useQueryClient()
   const headers = { Authorization: 'Bearer ' + token }
   const key = ['feed', userId]
-  const source = inbox ? '/inbox' : '/activity'
+  const source = inbox ? '/inbox' : trash ? '/activity/trash' : '/activity'
   const feed = useInfiniteQuery({
     queryKey: [...key, source],
     enabled: !preview && !!token,
@@ -26,12 +28,20 @@ export function useInbox(userId: number, preview: boolean, inbox: boolean) {
   const newest = feed.data?.pages[0].items[0]?.id
   const lastSeen = useRef<string | undefined>(undefined)
   useEffect(() => {
-    if (!feed.isSuccess) return
+    if (!feed.isSuccess || trash) return
     if (lastSeen.current !== undefined && newest && Number(newest) > Number(lastSeen.current)) {
       void client.invalidateQueries({ queryKey: ['tasks', userId] })
     }
     lastSeen.current = newest ?? '0'
-  }, [client, userId, newest, feed.isSuccess])
+  }, [client, userId, newest, feed.isSuccess, trash])
+  const manage = useMutation({
+    mutationFn: async ({ id, action }: { id: string; action: ActivityAction }) => {
+      const url = '/activity/' + id
+      if (action === 'restore') await api.put(url + '/restore', null, { headers })
+      else await api.delete(action === 'purge' ? url + '/purge' : url, { headers })
+    },
+    onSettled: () => client.invalidateQueries({ queryKey: key }),
+  })
   const mark = useMutation({
     mutationFn: async (request: ReadRequest) => {
       if ('id' in request) {
@@ -50,7 +60,7 @@ export function useInbox(userId: number, preview: boolean, inbox: boolean) {
     },
   })
   return {
-    feed, mark, details,
+    feed, mark, details, manage,
     events: feed.data?.pages.flatMap((page) => page.items) ?? [],
     unread: feed.data?.pages[0].unread ?? 0,
   }

@@ -170,7 +170,9 @@ class ServerTests(unittest.TestCase):
                 if request.url.params.get("page_token") == "page2":
                     data = {"department_ids": ["od_1"], "has_more": False}
             elif path.endswith("/children"):
-                data = {"items": [{"open_department_id": "od_2"}], "has_more": False}
+                self.assertEqual(request.url.params["fetch_child"], "false")
+                child = path.endswith("/od_1/children")
+                data = {"items": [{"open_department_id": "od_2"}] if child else [], "has_more": False}
             elif path.endswith("/departments/batch"):
                 self.assertEqual(set(request.url.params.get_list("department_ids")), {"od_1", "od_2"})
                 items = [{"open_department_id": "od_1", "name": "算法组"}]
@@ -223,6 +225,10 @@ class ServerTests(unittest.TestCase):
             self.sync_directory(client, captain).raise_for_status()
             profile = client.get("/api/users/me", headers=member).json()
             self.assertCountEqual(profile["departments"], ["算法组", "导航组"])
+            groups = {g["name"]: g for g in profile["group_tree"]}
+            self.assertIsNone(groups["算法组"]["parent"])
+            self.assertEqual(groups["导航组"]["parent"], groups["算法组"]["id"])
+            self.assertCountEqual(profile["department_ids"], [g["id"] for g in groups.values()])
             task = {**self.task, "group": "导航组", "assignee_id": profile["id"]}
             client.post("/api/tasks", headers=captain, json=task).raise_for_status()
             for missing in ("department", "employee"):
@@ -233,6 +239,7 @@ class ServerTests(unittest.TestCase):
             self.login(client, open_id="ou_456", name="旧昵称").raise_for_status()
             current = client.get("/api/users/me", headers=member).json()
             self.assertEqual(current["name"], "林同学")
+            self.assertEqual(current["department_ids"], [groups["导航组"]["id"]])
             self.assertCountEqual(current["groups"], ["硬件组", "算法组"])
             existing, = client.get("/api/tasks", headers=captain).json()
             self.assertEqual(existing["assignee_name"], "林同学")
@@ -356,6 +363,55 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(client.get(board, headers=other).json()["cards"], [])
             self.assertEqual(client.get(board, headers=captain).json()["summary"], [])
 
+    def test_activity_trash_permissions_restore_and_permanent_removal(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            member = self.auth(client, "ou_456")
+            roster = self.sync_directory(client, captain).json()
+            target = next(m["id"] for m in roster if m["role"] == "member")
+            client.post("/api/tasks", headers=captain, json={**self.task, "assignee_id": target}).raise_for_status()
+            first, = client.get("/api/activity", headers=member).json()["items"]
+            self.assertFalse(first["can_delete"])
+            path = "/api/activity/" + first["id"]
+            trash = "/api/activity/trash"
+            self.assertEqual(client.delete(path, headers=member).status_code, 404)
+            self.assertEqual(client.delete(path + "/purge", headers=captain).status_code, 404)
+            client.delete(path, headers=captain).raise_for_status()
+            self.assertEqual(client.get("/api/activity", headers=member).json()["items"], [])
+            self.assertEqual(client.get(trash, headers=member).json()["items"], [])
+            self.assertEqual(client.put(path + "/restore", headers=member).status_code, 404)
+            self.assertEqual(client.delete(path + "/purge", headers=member).status_code, 404)
+            self.assertEqual(client.get(trash, headers=captain).json()["items"][0]["id"], first["id"])
+            client.put(path + "/restore", headers=captain).raise_for_status()
+            self.assertEqual(client.get("/api/activity", headers=member).json()["items"], [first])
+            client.delete(path, headers=captain).raise_for_status()
+            client.delete(path + "/purge", headers=captain).raise_for_status()
+            self.assertEqual(client.put(path + "/restore", headers=captain).status_code, 404)
+            self.assertEqual(client.get(trash, headers=captain).json()["items"], [])
+            self.assertEqual(client.get("/api/inbox", headers=member).json()["unread"], 1)
+            client.get(path + "/task", headers=member).raise_for_status()
+            self.assertEqual(client.get(path + "/task", headers=captain).status_code, 404)
+            self.assertEqual(len(client.get("/api/tasks", headers=captain).json()), 1)
+
+    def test_private_activity_purge_erases_snapshot_without_reusing_links(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            member = self.auth(client, "ou_456")
+            client.post("/api/tasks", headers=member, json=self.task).raise_for_status()
+            first, = client.get("/api/activity", headers=member).json()["items"]
+            self.assertTrue(first["can_delete"])
+            path = "/api/activity/" + first["id"]
+            self.assertEqual(client.delete(path, headers=captain).status_code, 404)
+            client.delete(path, headers=member).raise_for_status()
+            self.assertEqual(client.get("/api/activity/trash", headers=captain).json()["items"], [])
+            client.delete(path + "/purge", headers=member).raise_for_status()
+            with closing(sqlite3.connect(self.db)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM activity_logs").fetchone(), (0,))
+            client.post("/api/tasks", headers=member, json={**self.task, "id": str(uuid4())}).raise_for_status()
+            latest, = client.get("/api/activity", headers=member).json()["items"]
+            self.assertGreater(int(latest["id"]), int(first["id"]))
+            self.assertEqual(client.delete(path, headers=member).status_code, 404)
+
     def test_inbox_assignment_completion_and_read_scope(self):
         with self.client() as client:
             captain = self.captain(client)
@@ -390,6 +446,10 @@ class ServerTests(unittest.TestCase):
             feedback = client.get("/api/inbox", headers=captain).json()["items"][0]
             self.assertEqual(feedback["action"], "提交了验收")
             self.assertEqual(feedback["title"], task["title"])
+            feedback_path = "/api/activity/" + feedback["id"]
+            client.delete(feedback_path, headers=captain).raise_for_status()
+            self.assertEqual(client.get("/api/activity/trash", headers=member).json()["items"][0]["id"], feedback["id"])
+            client.put(feedback_path + "/restore", headers=member).raise_for_status()
             self.entry(client, captain, owner, "approve", 3).raise_for_status()
             self.assertEqual(client.get("/api/inbox", headers=member).json()["items"][0]["action"], "验收通过")
             with closing(sqlite3.connect(self.db)) as db:

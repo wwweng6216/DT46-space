@@ -1,3 +1,5 @@
+from hashlib import sha256
+
 from sqlalchemy import ForeignKey, UniqueConstraint, select
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -33,6 +35,18 @@ class Department(Base):
     tenant_key: Mapped[str]
     open_department_id: Mapped[str]
     name: Mapped[str]
+
+    @property
+    def public_id(self):
+        # 同步会重建部门，前端筛选使用跨同步稳定的标识。
+        return sha256(self.open_department_id.encode()).hexdigest()[:20]
+
+
+class DepartmentParent(Base):
+    __tablename__ = "department_parents"
+
+    child_id: Mapped[int] = mapped_column(ForeignKey("departments.id", ondelete="CASCADE"), primary_key=True)
+    parent_id: Mapped[int] = mapped_column(ForeignKey("departments.id", ondelete="CASCADE"))
 
 
 class DepartmentMember(Base):

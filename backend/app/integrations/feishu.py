@@ -22,6 +22,7 @@ class FeishuDirectory:
     users: list[FeishuUser]
     departments: dict[str, str]
     members: dict[str, set[str]]
+    parents: dict[str, str]
 
 
 def _contact_data(response):
@@ -71,10 +72,26 @@ def _directory(client, tenant_key):
     for page in _pages(client, "scopes", **params):
         users.update(page.get("user_ids") or [])
         departments.update(page.get("department_ids") or [])
-    for root in list(departments):
+    # 批量部门详情可能不返回 parent_department_id，按直属子部门建立关系。
+    parents = {}
+    pending = list(departments)
+    while pending:
+        root = pending.pop()
         path = f"departments/{quote(root, safe='')}/children"
-        for page in _pages(client, path, fetch_child="true", department_id_type="open_department_id"):
-            departments.update(item["open_department_id"] for item in page.get("items") or [])
+        for page in _pages(client, path, fetch_child="false", department_id_type="open_department_id"):
+            for item in page.get("items") or []:
+                child = item["open_department_id"]
+                if child not in departments:
+                    pending.append(child)
+                    departments.add(child)
+                if root != "0":
+                    if parents.setdefault(child, root) != root:
+                        raise ValueError("Conflicting department parents")
+                    ancestor = root
+                    while ancestor in parents:
+                        if ancestor == child:
+                            raise ValueError("Department cycle")
+                        ancestor = parents[ancestor]
     members = {}
     for dept in departments:
         members[dept] = set()
@@ -107,7 +124,7 @@ def _directory(client, tenant_key):
                 tenant_key=tenant_key, open_id=item["open_id"], name=names[item["open_id"]],
                 avatar_url=(item.get("avatar") or {}).get("avatar_72") or "",
             ))
-    return FeishuDirectory(profiles, department_names, members)
+    return FeishuDirectory(profiles, department_names, members, parents)
 
 
 def authorize_app(client, settings: Settings):

@@ -42,6 +42,9 @@ export type Activity = {
   avatar?: number
   avatar_url?: string
   linked?: boolean
+  can_delete?: boolean
+  trashed?: boolean
+  inboxOnly?: boolean
   action: string
   title: string
   time: number
@@ -67,9 +70,10 @@ export function dueLabel(date: string) {
   return d.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
 }
 
-export function filterTasks(tasks: Task[], status: string, group: string, today = day()) {
+export function filterTasks(tasks: Task[], status: string, group: string | Set<string>, today = day()) {
+  const scope = typeof group === 'string' ? new Set(group ? [group] : []) : group
   return tasks.filter((task) => {
-    if (group && task.group !== group) return false
+    if (scope.size && !scope.has(task.group)) return false
     if (status === 'done') return task.done
     if (task.done) return false
     if (status === 'today') return task.due === today

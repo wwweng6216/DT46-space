@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { CalendarDays, Flag, List, Users } from 'lucide-react'
 import { useState } from 'react'
 import { api, errorMessage, useAuth } from './auth'
+import { taskGroupScope, type GroupRow } from './groups'
 import { stages, type Stage, type Task } from './workspace'
 
 type Card = Pick<Task, 'id' | 'title' | 'group' | 'priority' | 'due'> & {
@@ -18,7 +19,7 @@ type Board = { cards: Card[]; summary?: Summary[] }
 type Props = {
   userId: number
   refresh: () => Promise<Task[] | undefined>
-  groups: string[]
+  groups: GroupRow[]
   group: string
   select: (group: string) => void
   showList: () => void
@@ -37,7 +38,8 @@ export function TaskBoard({ userId, refresh, groups, group, select, showList, op
       headers: { Authorization: 'Bearer ' + token }, signal,
     })).data,
   })
-  const cards = board.data?.cards.filter((card) => (!group || card.group === group) && (!overdue || card.overdue)) ?? []
+  const scope = taskGroupScope(groups, group)
+  const cards = board.data?.cards.filter((card) => (!group || scope.has(card.group)) && (!overdue || card.overdue)) ?? []
   const summary = board.data?.summary
   async function openCard(card: Card) {
     const tasks = await refresh()
@@ -55,7 +57,7 @@ export function TaskBoard({ userId, refresh, groups, group, select, showList, op
           <button className="overdue-filter" aria-pressed={overdue} onClick={() => setOverdue(!overdue)}>仅逾期</button>
           <select aria-label="看板小组" value={group} onChange={(event) => select(event.target.value)}>
             <option value="">全部小组</option>
-            {groups.map((name) => <option key={name}>{name}</option>)}
+            {groups.map(row => <option key={row.id} value={row.name}>{row.path}</option>)}
           </select>
         </div>
       </div>
