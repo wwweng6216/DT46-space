@@ -1,0 +1,12 @@
+[Unit]
+Description=Back up and verify DT46 Space SQLite database
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 /usr/local/sbin/dt46-backup.py
+TimeoutStartSec=10min
+Restart=on-failure
+RestartSec=15min
