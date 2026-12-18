@@ -126,7 +126,10 @@ export function Workspace({ user, preview, logout }: Props) {
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const [collapsed, setCollapsed] = useState(false)
-  const [confirmEvent, setConfirmEvent] = useState<{ event: Event; action: 'remove' | 'purge' } | null>(null)
+  const [confirmEvent, setConfirmEvent] = useState<{ items: Event[]; action: 'remove' | 'purge' } | null>(null)
+  const [checkedIds, setCheckedIds] = useState<string[]>([])
+  const [clearRequest, setClearRequest] = useState<{ through: string; count: number } | null>(null)
+  const [clearedCount, setClearedCount] = useState<number | null>(null)
   const [dialog, setDialog] = useState<Dialog>(null)
   const [missingTask, setMissingTask] = useState(false)
   const [query, setQuery] = useState('')
@@ -139,7 +142,8 @@ export function Workspace({ user, preview, logout }: Props) {
   const trash = pathname === '/activity' && params.get('view') === 'trash'
   const onRoster = pathname === '/members' && captain
   const board = !preview && pathname === '/tasks' && params.get('view') === 'board'
-  const { feed, events: remoteEvents, unread, mark, details, manage } = useInbox(user.id, preview, inbox, trash)
+  const { feed, events: remoteEvents, unread, mark, details, manage, complete, clear, completedCount } =
+    useInbox(user.id, preview, inbox, trash)
   const data = preview ? localData : { ...empty, tasks: list.data ?? [], events: remoteEvents }
   const taskError = invalid
     ? '请检查任务名称、小组、优先级和截止日期。'
@@ -167,10 +171,13 @@ export function Workspace({ user, preview, logout }: Props) {
   const tasks = filterTasks(data.tasks, filter.value, scope)
   let events = data.events
   if (preview) {
-    if (inbox) events = data.events.filter(e => e.avatar !== 0)
+    if (inbox) events = data.events.filter(e => e.avatar !== 0 && !e.cleared)
     else if (trash) events = data.events.filter(e => e.trashed && !e.inboxOnly)
     else events = previewFeed(data.events)
   }
+  const checked = trash ? events.filter(item => checkedIds.includes(item.id)) : []
+  const allChecked = checked.length > 0 && checked.length === events.length
+  const readyToClear = preview ? events.filter(item => item.completed).length : completedCount
   const role = preview ? '本地预览' : captain ? '队长' : '战队成员'
   const showProgress = home && !preview && data.tasks.length > 0
   const stats = {
@@ -207,7 +214,11 @@ export function Workspace({ user, preview, logout }: Props) {
   useEffect(() => {
     window.scrollTo(0, 0)
     setMissingTask(false)
-  }, [pathname])
+    setCheckedIds([])
+    setClearedCount(null)
+    setClearRequest(null)
+    setConfirmEvent(null)
+  }, [pathname, trash])
 
   const linkedTask = pathname === '/tasks' && params.get('task')
   useEffect(() => {
@@ -263,26 +274,56 @@ export function Workspace({ user, preview, logout }: Props) {
   }
   function confirmRemoval(event: Event) {
     manage.reset()
-    setConfirmEvent({ event, action: trash ? 'purge' : 'remove' })
+    setConfirmEvent({ items: [event], action: trash ? 'purge' : 'remove' })
   }
-  function changeEvent(event: Event, action: ActivityAction) {
+  function changeEvents(items: Event[], action: ActivityAction) {
+    const ids = items.map(item => item.id)
+    function onSuccess() {
+      setConfirmEvent(null)
+      setCheckedIds([])
+      if (action === 'remove') close()
+    }
     if (preview) {
       setData(current => ({
         ...current,
         events: current.events.flatMap(item => {
-          if (item.id !== event.id) return [item]
+          if (!ids.includes(item.id)) return [item]
           if (action === 'purge') return item.avatar === 0 ? [] : [{ ...item, inboxOnly: true }]
           return [{ ...item, trashed: action === 'remove' }]
         }),
       }))
-      setConfirmEvent(null)
-      if (action === 'remove') close()
+      onSuccess()
       return
     }
-    manage.mutate({ id: event.id, action }, { onSuccess: () => {
-      setConfirmEvent(null)
-      if (action === 'remove') close()
-    } })
+    manage.mutate({ ids, action }, { onSuccess })
+  }
+  function toggleCompleted(event: Event) {
+    setClearedCount(null)
+    const completed = !event.completed
+    if (!preview) {
+      complete.mutate({ id: event.id, completed })
+      return
+    }
+    setData(current => ({
+      ...current,
+      events: current.events.map(item => item.id === event.id ? { ...item, completed, unread: false } : item),
+    }))
+  }
+  function clearCompleted() {
+    if (!clearRequest) return
+    function onSuccess(count: number) {
+      setClearedCount(count)
+      setClearRequest(null)
+    }
+    if (!preview) {
+      clear.mutate(clearRequest.through, { onSuccess })
+      return
+    }
+    setData(current => ({
+      ...current,
+      events: current.events.map(item => item.completed ? { ...item, cleared: true, unread: false } : item),
+    }))
+    onSuccess(clearRequest.count)
   }
   function setFilter(key: string, value: string) {
     const next = new URLSearchParams(params)
@@ -559,16 +600,59 @@ export function Workspace({ user, preview, logout }: Props) {
                     ) : (
                       <Link to="/activity?view=trash"><Trash2 size={15} />回收站</Link>
                     ))}
-                    {inbox && unreadCount > 0 && (
-                      <button disabled={mark.isPending} onClick={() => read()}>
-                        <Check size={15} />
-                        全部已读
-                      </button>
+                    {inbox && events.length > 0 && (
+                      <div className="inbox-actions">
+                        {unreadCount > 0 && (
+                          <button disabled={mark.isPending} onClick={() => read()}>
+                            <Check size={15} />全部已读
+                          </button>
+                        )}
+                        <button disabled={!readyToClear || complete.isPending || clear.isPending} onClick={() => {
+                          clear.reset()
+                          setClearRequest({ through: events[0].id, count: readyToClear })
+                        }}>
+                          <Trash2 size={15} />清除已完成{readyToClear > 0 && ' (' + readyToClear + ')'}
+                        </button>
+                      </div>
                     )}
                   </div>
+                  {inbox && complete.isError && <p role="alert">{errorMessage(complete.error)}</p>}
+                  {inbox && clearedCount !== null && (
+                    <p role="status" className="mb-2 text-sm text-slate-500">已清除 {clearedCount} 条已完成消息</p>
+                  )}
+                  {trash && events.length > 0 && (
+                    <div className="trash-toolbar">
+                      <label>
+                        <input type="checkbox" checked={allChecked} disabled={manage.isPending}
+                          ref={node => { if (node) node.indeterminate = checked.length > 0 && !allChecked }}
+                          onChange={() => setCheckedIds(allChecked ? [] : events.map(item => item.id))} />
+                        {feed.hasNextPage ? '全选已加载' : '全选'}
+                      </label>
+                      {checked.length > 0 && (
+                        <>
+                          <span role="status">已选 {checked.length} 条</span>
+                          <div className="ml-auto flex">
+                            <button className="event-restore" disabled={manage.isPending}
+                              onClick={() => changeEvents(checked, 'restore')}><Undo2 size={15} />批量恢复</button>
+                            <button className="event-remove" disabled={manage.isPending} onClick={() => {
+                              manage.reset()
+                              setConfirmEvent({ items: checked, action: 'purge' })
+                            }}><Trash2 size={15} />彻底删除</button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
                   {manage.isError && !confirmEvent && <p role="alert">{errorMessage(manage.error)}</p>}
                   {events.slice(0, home ? 5 : undefined).map(event => (
-                    <div className="event-row" key={event.thread_id ?? event.id}>
+                    <div className="event-row" key={event.thread_id ?? event.id}
+                      data-selected={trash && checkedIds.includes(event.id)}>
+                      {trash && (
+                        <input type="checkbox" aria-label={'选择 ' + event.name + ' ' + event.action + ' ' + event.title}
+                          checked={checkedIds.includes(event.id)} disabled={manage.isPending}
+                          onChange={e => setCheckedIds(e.target.checked
+                            ? [...checkedIds, event.id] : checkedIds.filter(id => id !== event.id))} />
+                      )}
                       <button className="event" disabled={trash} onClick={() => openEvent(event)}>
                         <EventAvatar event={event} />
                         <div>
@@ -581,12 +665,20 @@ export function Workspace({ user, preview, logout }: Props) {
                         </span>
                         {inbox && event.unread && <i aria-label="未读" />}
                       </button>
-                      {trash && (
-                        <button className="event-restore" disabled={manage.isPending} onClick={() => changeEvent(event, 'restore')}>
+                      {inbox && (event.task_done ? (
+                        <span className="inbox-done"><CircleCheckBig size={15} />已完成</span>
+                      ) : (
+                        <button className="inbox-complete" disabled={complete.isPending || clear.isPending}
+                          onClick={() => toggleCompleted(event)}>
+                          {event.completed ? <><Undo2 size={15} />撤销完成</> : <><Check size={15} />完成</>}
+                        </button>
+                      ))}
+                      {trash && !checked.length && (
+                        <button className="event-restore" disabled={manage.isPending} onClick={() => changeEvents([event], 'restore')}>
                           <Undo2 size={15} />恢复
                         </button>
                       )}
-                      {!inbox && (preview || event.can_delete) && (
+                      {!inbox && !checked.length && (preview || event.can_delete) && (
                         <button className="event-remove" disabled={manage.isPending}
                           aria-label={(trash ? '彻底删除 ' : '删除动态 ') + event.title}
                           title={trash ? '彻底删除' : '将最新一条记录移入回收站'}
@@ -649,12 +741,23 @@ export function Workspace({ user, preview, logout }: Props) {
           </div>
         </main>
       </div>
+      {clearRequest && (
+        <Modal title="清除已完成消息？" close={() => { if (!clear.isPending) setClearRequest(null) }}>
+          <p>将从你的收件箱清除 {clearRequest.count} 条消息，包括手动标为完成的消息和已完成任务的消息。</p>
+          <p className="mt-2 text-sm text-slate-500">清除后无法恢复。任务和团队动态将保留。</p>
+          {clear.isError && <p role="alert">{errorMessage(clear.error)}</p>}
+          <div className="mt-6 flex justify-end gap-3">
+            <Button variant="outline" disabled={clear.isPending} onClick={() => setClearRequest(null)}>取消</Button>
+            <Button disabled={clear.isPending} onClick={clearCompleted}>确认清除</Button>
+          </div>
+        </Modal>
+      )}
       {confirmEvent && (
-        <Modal title={confirmEvent.action === 'purge' ? '彻底删除这条动态？' : '将这条动态移入回收站？'}
+        <Modal title={confirmEvent.action === 'purge' ? '彻底删除 ' + confirmEvent.items.length + ' 条动态？' : '将这条动态移入回收站？'}
           close={() => { if (!manage.isPending) setConfirmEvent(null) }}>
-          <p className="mb-4 break-all rounded-lg bg-slate-50 p-4">
-            {confirmEvent.event.name} {confirmEvent.event.action} · {confirmEvent.event.title}
-          </p>
+          <ul className="mb-4 max-h-[36dvh] space-y-2 overflow-auto break-all rounded-lg bg-slate-50 p-4">
+            {confirmEvent.items.map(item => <li key={item.id}>{item.name} {item.action} · {item.title}</li>)}
+          </ul>
           <p className="text-sm text-slate-500">
             {confirmEvent.action === 'purge' ? '彻底删除后无法恢复。' : '仅移除这一次操作，其他记录仍可查看。可在回收站恢复。'}
             关联任务和已送达的收件箱消息将保留。
@@ -663,7 +766,7 @@ export function Workspace({ user, preview, logout }: Props) {
           <div className="mt-6 flex justify-end gap-3">
             <Button variant="outline" disabled={manage.isPending} onClick={() => setConfirmEvent(null)}>取消</Button>
             <Button className="bg-red-600 hover:bg-red-700" disabled={manage.isPending}
-              onClick={() => changeEvent(confirmEvent.event, confirmEvent.action)}>
+              onClick={() => changeEvents(confirmEvent.items, confirmEvent.action)}>
               {confirmEvent.action === 'purge' ? '确认彻底删除' : '移入回收站'}
             </Button>
           </div>

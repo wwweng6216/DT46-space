@@ -3,7 +3,7 @@ import { useEffect, useRef } from 'react'
 import { api, useAuth } from './auth'
 import type { Activity, Task } from './workspace'
 
-type FeedPage = { items: Activity[]; unread: number; has_more: boolean }
+type FeedPage = { items: Activity[]; unread: number; has_more: boolean; completed_count?: number }
 type ReadRequest = { id: string } | { through: string }
 
 export type ActivityAction = 'remove' | 'restore' | 'purge'
@@ -41,10 +41,22 @@ export function useInbox(userId: number, preview: boolean, inbox: boolean, trash
     lastSeen.current = newest ?? '0'
   }, [client, userId, newest, feed.isSuccess, trash])
   const manage = useMutation({
-    mutationFn: async ({ id, action }: { id: string; action: ActivityAction }) => {
-      const url = '/activity/' + id
-      if (action === 'restore') await api.put(url + '/restore', null, { headers })
-      else await api.delete(action === 'purge' ? url + '/purge' : url, { headers })
+    mutationFn: async ({ ids, action }: { ids: string[]; action: ActivityAction }) => {
+      if (action === 'remove') await api.delete('/activity/' + ids[0], { headers })
+      else await api.post('/activity/trash/batch', { ids, action }, { headers })
+    },
+    onSettled: () => client.invalidateQueries({ queryKey: key }),
+  })
+  const complete = useMutation({
+    mutationFn: async ({ id, completed }: { id: string; completed: boolean }) => {
+      await api.put('/inbox/' + id + '/complete', null, { headers, params: { completed } })
+    },
+    onSettled: () => client.invalidateQueries({ queryKey: key }),
+  })
+  const clear = useMutation({
+    mutationFn: async (through: string) => {
+      const response = await api.put<{ cleared: number }>('/inbox/clear-completed', null, { headers, params: { through } })
+      return response.data.cleared
     },
     onSettled: () => client.invalidateQueries({ queryKey: key }),
   })
@@ -66,7 +78,8 @@ export function useInbox(userId: number, preview: boolean, inbox: boolean, trash
     },
   })
   return {
-    feed, mark, details, manage,
+    feed, mark, details, manage, complete, clear,
+    completedCount: feed.data?.pages[0].completed_count ?? 0,
     events: feed.data?.pages.flatMap((page) => page.items) ?? [],
     unread: feed.data?.pages[0].unread ?? 0,
   }

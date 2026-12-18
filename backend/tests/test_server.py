@@ -473,6 +473,75 @@ class ServerTests(unittest.TestCase):
             self.assertGreater(int(latest["id"]), int(first["id"]))
             self.assertEqual(client.delete(path, headers=member).status_code, 404)
 
+    def test_bulk_trash_is_atomic_and_checks_every_item(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            member = self.auth(client, "ou_456")
+            trash = "/api/activity/trash"
+            for user in (captain, captain, member):
+                client.post("/api/tasks", headers=user, json={**self.task, "id": str(uuid4())}).raise_for_status()
+                latest = client.get("/api/activity", headers=user).json()["items"][0]
+                client.delete("/api/activity/" + latest["id"], headers=user).raise_for_status()
+            ids = [row["id"] for row in client.get(trash, headers=captain).json()["items"]]
+            self.assertEqual(len(ids), 2)
+            def batch(action, selected):
+                return client.post(trash + "/batch", headers=captain, json={"action": action, "ids": selected})
+            self.assertEqual(batch("restore", []).status_code, 422)
+            self.assertEqual(batch("purge", [*ids, latest["id"]]).status_code, 404)
+            self.assertEqual(len(client.get(trash, headers=captain).json()["items"]), 2)
+            batch("restore", ids).raise_for_status()
+            self.assertEqual(client.get(trash, headers=captain).json()["items"], [])
+            for key in ids:
+                client.delete("/api/activity/" + key, headers=captain).raise_for_status()
+            batch("purge", ids).raise_for_status()
+            self.assertEqual(batch("restore", ids).status_code, 404)
+            self.assertEqual(client.get(trash, headers=captain).json()["items"], [])
+            self.assertEqual(len(client.get(trash, headers=member).json()["items"]), 1)
+            self.assertEqual(len(client.get("/api/tasks", headers=captain).json()), 2)
+
+    def test_inbox_clear_completed_is_personal_and_rechecks_task_state(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            member = self.auth(client, "ou_456")
+            roster = self.sync_directory(client, captain).json()
+            owner = next(m["id"] for m in roster if m["role"] == "captain")
+            target = next(m["id"] for m in roster if m["role"] == "member")
+            task = {**self.task, "assignee_id": target}
+            client.post("/api/tasks", headers=captain, json=task).raise_for_status()
+            def inbox(user=member):
+                return client.get("/api/inbox", headers=user).json()
+            first = inbox()["items"][0]["id"]
+            done = f"/api/inbox/{first}/complete"
+            self.assertEqual(client.put(done, headers=captain, params={"completed": True}).status_code, 404)
+            client.put(done, headers=member, params={"completed": True}).raise_for_status()
+            self.assertEqual(inbox()["unread"], 0)
+            self.assertEqual(inbox()["completed_count"], 1)
+            client.put(done, headers=member, params={"completed": False}).raise_for_status()
+            self.assertEqual(inbox()["completed_count"], 0)
+            self.entry(client, member, owner, "start", 1).raise_for_status()
+            self.entry(client, member, owner, "submit", 2, "已完成").raise_for_status()
+            self.assertEqual(inbox(captain)["completed_count"], 0)
+            self.entry(client, captain, owner, "approve", 3).raise_for_status()
+            self.assertEqual(inbox()["completed_count"], 2)
+            self.assertTrue(all(item["task_done"] for item in inbox()["items"]))
+            cutoff = inbox()["items"][0]["id"]
+            clear = "/api/inbox/clear-completed?through=" + cutoff
+            self.entry(client, captain, owner, "reopen", 4).raise_for_status()
+            self.assertEqual(client.put(clear, headers=member).json()["cleared"], 0)
+            client.put(done, headers=member, params={"completed": True}).raise_for_status()
+            client.put(f"/api/inbox/{inbox()['items'][0]['id']}/complete", headers=member,
+                       params={"completed": True}).raise_for_status()
+            self.assertEqual(client.put(clear, headers=member).json()["cleared"], 1)
+            self.assertEqual(client.put(clear, headers=member).json()["cleared"], 0)
+            self.assertEqual(len(inbox()["items"]), 2)
+            self.assertEqual(inbox()["completed_count"], 1)
+            self.assertEqual(inbox()["unread"], 1)
+            self.assertEqual(len(inbox(captain)["items"]), 2)
+            self.assertEqual(client.get("/api/activity", headers=member).json()["items"][0]["count"], 5)
+            self.assertFalse(client.get("/api/tasks", headers=member).json()[0]["done"])
+        with self.client() as client:
+            self.assertEqual(len(inbox()["items"]), 2)
+
     def test_inbox_assignment_completion_and_read_scope(self):
         with self.client() as client:
             captain = self.captain(client)

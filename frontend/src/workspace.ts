@@ -49,6 +49,9 @@ export type Activity = {
   can_delete?: boolean
   trashed?: boolean
   inboxOnly?: boolean
+  completed?: boolean
+  task_done?: boolean
+  cleared?: boolean
   action: string
   title: string
   time: number
@@ -136,6 +139,8 @@ export function previewData(): Workspace {
     id: String(index),
     name,
     avatar: index + 1,
+    task_done: action === '完成了任务',
+    completed: action === '完成了任务',
     action,
     title,
     time: Date.now() - Number(offset) * 60000,

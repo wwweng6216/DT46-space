@@ -1,18 +1,24 @@
 from time import time
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
-from sqlalchemy import ForeignKey, delete, func, literal, or_, select, update
+from pydantic import BaseModel, Field
+from sqlalchemy import ForeignKey, ForeignKeyConstraint, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.core.database import Base
-from app.modules.tasks import Assignment, TaskEntry, TaskView, visible_tasks
+from app.modules.tasks import Assignment, Task, TaskEntry, TaskView, visible_tasks
 from app.modules.users.models import DirectoryMember, User
 
 ActivityId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 Cursor = Annotated[int, Query(gt=0, le=2**63 - 1)]
+
+
+class TrashBatch(BaseModel):
+    action: Literal["restore", "purge"]
+    ids: list[Annotated[int, Field(gt=0, le=2**63 - 1)]] = Field(min_length=1)
 
 
 class Activity(Base):
@@ -48,6 +54,18 @@ class Notification(Base):
     recipient_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     activity_id: Mapped[int] = mapped_column(ForeignKey("activity_logs.id"), primary_key=True)
     read_at: Mapped[float | None]
+
+
+class InboxState(Base):
+    # 通知也是历史动态的可见性依据。完成和清除仅改变收件人自己的收件箱。
+    __tablename__ = "inbox_states"
+    __table_args__ = (ForeignKeyConstraint(
+        ["recipient_id", "activity_id"], ["notifications.recipient_id", "notifications.activity_id"],
+        ondelete="CASCADE",
+    ),)
+    recipient_id: Mapped[int] = mapped_column(primary_key=True)
+    activity_id: Mapped[int] = mapped_column(primary_key=True)
+    cleared: Mapped[bool]
 
 
 class ActivityTrash(Base):
@@ -137,6 +155,22 @@ def activity_threads(user):
     )
 
 
+def inbox_messages(user):
+    # 已撤回或已改派的消息只允许手动完成，避免通过收件箱暴露后续进度。
+    done = Task.done.is_(True) & or_(Task.owner_id == user.id, Assignment.assignee_id.is_(user.id))
+    return (
+        select(Notification.activity_id.label("id"), done.label("task_done"),
+               (done | InboxState.activity_id.is_not(None)).label("completed"))
+        .join(Activity, Activity.id == Notification.activity_id)
+        .outerjoin(InboxState)
+        .outerjoin(Task, Task.sequence == Activity.task_sequence)
+        .outerjoin(Assignment, Assignment.task_sequence == Activity.task_sequence)
+        .where(Notification.recipient_id == user.id, Activity.tenant_key == user.tenant_key,
+               InboxState.cleared.is_not(True))
+        .subquery()
+    )
+
+
 def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
     mine = Notification.recipient_id == user.id
     query = (
@@ -147,8 +181,11 @@ def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
     )
     count = literal(1)
     first_id = Activity.id
+    completed = task_done = literal(False)
     if inbox:
-        query = query.where(Activity.tenant_key == user.tenant_key, mine)
+        messages = inbox_messages(user)
+        query = query.join(messages, messages.c.id == Activity.id)
+        completed, task_done = messages.c.completed, messages.c.task_done
     elif trash:
         query = query.join(ActivityTrash, ActivityTrash.activity_id == Activity.id).where(
             visible_activity(user, manage=True), ActivityTrash.purged.is_(False),
@@ -166,14 +203,14 @@ def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
         query = query.join(groups, groups.c.latest == Activity.id)
         count = groups.c.total
         first_id = groups.c.first
-    query = query.add_columns(count, first_id)
+    query = query.add_columns(count, first_id, completed, task_done)
     if before is not None:
         query = query.where(Activity.id < before)
     rows = db.execute(query.order_by(Activity.id.desc()).limit(limit + 1)).all()
     if history_id is not None and not rows and before is None:
         raise HTTPException(404, "该动态已移除或当前账号无权查看。")
     items = []
-    for event, name, avatar_url, notice, assignee_id, total, first in rows[:limit]:
+    for event, name, avatar_url, notice, assignee_id, total, first, is_completed, is_done in rows[:limit]:
         participant = event.actor_id == user.id or notice is not None
         items.append({
             "id": str(event.id), "name": name, "avatar_url": avatar_url,
@@ -183,6 +220,8 @@ def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
             "can_delete": not inbox and (event.actor_id == user.id or user.role == "captain"),
             "count": total, "thread_id": str(first),
         })
+        if inbox:
+            items[-1].update(completed=is_completed, task_done=is_done)
     if history_id is not None:
         linked = {int(item["id"]): item for item in items if item["linked"]}
         if linked:
@@ -196,7 +235,10 @@ def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
             for detail, note, filename in db.execute(details):
                 linked[detail.activity_id].update(text=note or detail.changes, filename=filename)
     unread = db.scalar(select(func.count()).select_from(Notification).where(mine, Notification.read_at.is_(None)))
-    return {"items": items, "unread": unread, "has_more": len(rows) > limit}
+    page = {"items": items, "unread": unread, "has_more": len(rows) > limit}
+    if inbox:
+        page["completed_count"] = db.scalar(select(func.count()).select_from(messages).where(messages.c.completed))
+    return page
 
 
 def inbox_router(session, current_user):
@@ -225,33 +267,78 @@ def inbox_router(session, current_user):
             raise HTTPException(404, "动态不存在或已移入回收站")
         db.commit()
 
-    def trashed(user, activity_id):
-        return (
-            (ActivityTrash.activity_id == activity_id) & ActivityTrash.purged.is_(False)
+    def change_trash(db, user, ids, action):
+        ids = set(ids)
+        eligible = (
+            ActivityTrash.activity_id.in_(ids) & ActivityTrash.purged.is_(False)
             & ActivityTrash.activity_id.in_(select(Activity.id).where(visible_activity(user, manage=True)))
         )
+        statement = delete(ActivityTrash) if action == "restore" else update(ActivityTrash).values(purged=True)
+        if db.execute(statement.where(eligible)).rowcount != len(ids):
+            db.rollback()
+            raise HTTPException(404, "部分动态已变更或无权操作，请刷新回收站。")
+        if action == "purge":
+            db.execute(delete(ActivityDetail).where(ActivityDetail.activity_id.in_(ids)))
+            db.execute(delete(Activity).where(
+                Activity.id.in_(ids), Activity.id.not_in(select(Notification.activity_id)),
+            ))
+        db.commit()
+
+    @router.post("/activity/trash/batch", status_code=204)
+    def batch(body: TrashBatch, user: User = Depends(current_user), db: Session = Depends(session)):
+        change_trash(db, user, body.ids, body.action)
 
     @router.put("/activity/{activity_id}/restore", status_code=204)
     def restore(activity_id: ActivityId, user: User = Depends(current_user), db: Session = Depends(session)):
-        if not db.execute(delete(ActivityTrash).where(trashed(user, activity_id))).rowcount:
-            raise HTTPException(404, "回收站中没有该动态")
-        db.commit()
+        change_trash(db, user, [activity_id], "restore")
 
     @router.delete("/activity/{activity_id}/purge", status_code=204)
     def purge(activity_id: ActivityId, user: User = Depends(current_user), db: Session = Depends(session)):
-        if not db.execute(update(ActivityTrash).where(trashed(user, activity_id)).values(purged=True)).rowcount:
-            raise HTTPException(404, "回收站中没有该动态")
-        db.execute(delete(ActivityDetail).where(ActivityDetail.activity_id == activity_id))
-        # 收件箱独立保存已送达的消息，只有消息收件人仍能访问对应快照。
-        db.execute(delete(Activity).where(
-            Activity.id == activity_id, Activity.id.not_in(select(Notification.activity_id)),
-        ))
-        db.commit()
+        change_trash(db, user, [activity_id], "purge")
 
     @router.get("/inbox")
     def inbox(before: Cursor | None = None, limit: int = Query(25, ge=1, le=100),
               user: User = Depends(current_user), db: Session = Depends(session)):
         return feed(db, user, before, limit, inbox=True)
+
+    @router.put("/inbox/{activity_id}/complete", status_code=204)
+    def complete(activity_id: ActivityId, completed: bool,
+                 user: User = Depends(current_user), db: Session = Depends(session)):
+        messages = inbox_messages(user)
+        result = db.execute(update(Notification).where(
+            Notification.recipient_id == user.id, Notification.activity_id == activity_id,
+            Notification.activity_id.in_(select(messages.c.id)),
+        ).values(read_at=func.coalesce(Notification.read_at, time())))
+        if not result.rowcount:
+            raise HTTPException(404, "消息不存在或已清除")
+        if completed:
+            db.execute(insert(InboxState).values(
+                recipient_id=user.id, activity_id=activity_id, cleared=False,
+            ).on_conflict_do_nothing())
+        else:
+            db.execute(delete(InboxState).where(
+                InboxState.recipient_id == user.id, InboxState.activity_id == activity_id,
+            ))
+        db.commit()
+
+    @router.put("/inbox/clear-completed")
+    def clear_completed(through: Cursor, user: User = Depends(current_user), db: Session = Depends(session)):
+        messages = inbox_messages(user)
+        source = select(literal(user.id), messages.c.id, literal(True)).where(
+            messages.c.completed, messages.c.id <= through,
+        )
+        statement = insert(InboxState).from_select(["recipient_id", "activity_id", "cleared"], source)
+        result = db.execute(statement.on_conflict_do_update(
+            index_elements=[InboxState.recipient_id, InboxState.activity_id], set_={"cleared": True},
+        ))
+        db.execute(update(Notification).where(
+            Notification.recipient_id == user.id, Notification.read_at.is_(None),
+            Notification.activity_id.in_(select(InboxState.activity_id).where(
+                InboxState.recipient_id == user.id, InboxState.cleared,
+            )),
+        ).values(read_at=time()))
+        db.commit()
+        return {"cleared": result.rowcount}
 
     @router.get("/activity/{activity_id}/task", response_model=TaskView, response_model_exclude_none=True)
     def task(activity_id: ActivityId, user: User = Depends(current_user), db: Session = Depends(session)):
