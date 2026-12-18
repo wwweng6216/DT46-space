@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { isAxiosError } from 'axios'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
@@ -62,15 +62,10 @@ function Evidence({ id, version, kind }: { id: string; version: number; kind: ke
   )
 }
 
-function InvoiceForm({ fields, submit, busy, cancel }: {
-  fields: InvoiceFields | null; submit: (body: InvoiceBody) => void; busy: boolean; cancel: () => void
-}) {
+function InvoiceInputs({ fields, busy }: { fields: InvoiceFields | null; busy: boolean }) {
   const [rowCount, setRowCount] = useState(fields?.items.length || 1)
   return (
-    <form className="grid gap-3" onSubmit={event => {
-      event.preventDefault()
-      submit(invoiceEdit(new FormData(event.currentTarget)))
-    }}>
+    <>
       <div className="grid grid-cols-2 gap-3">
         <label>发票号码<input name="number" maxLength={40} defaultValue={fields?.number ?? ''} /></label>
         <label>开票日期<input name="issued_on" type="date" max="9999-12-31" defaultValue={fields?.issued_on ?? ''} /></label>
@@ -109,6 +104,19 @@ function InvoiceForm({ fields, submit, busy, cancel }: {
         <label className="col-span-2">价税合计（元）<input name="total" inputMode="decimal" pattern="[0-9]{1,9}([.][0-9]{1,2})?"
           defaultValue={decimal(fields?.total_cents)} /></label>
       </div>
+    </>
+  )
+}
+
+function InvoiceForm({ fields, submit, busy, cancel }: {
+  fields: InvoiceFields | null; submit: (body: InvoiceBody) => void; busy: boolean; cancel: () => void
+}) {
+  return (
+    <form className="grid gap-3" onSubmit={event => {
+      event.preventDefault()
+      submit(invoiceEdit(new FormData(event.currentTarget)))
+    }}>
+      <InvoiceInputs fields={fields} busy={busy} />
       <div className="flex justify-end gap-2">
         <Button type="button" variant="outline" disabled={busy} onClick={cancel}>取消</Button>
         <Button disabled={busy}>{busy ? '正在保存…' : '保存发票信息'}</Button>
@@ -117,7 +125,8 @@ function InvoiceForm({ fields, submit, busy, cancel }: {
   )
 }
 
-function InvoicePanel({ item, canEdit, editing, setEditing, submit, busy }: {
+function InvoicePanel({ item, canEdit, editing, setEditing, submit, recognize, busy }: {
+  recognize: () => void
   item: Claim; canEdit: boolean; editing: boolean; setEditing: (value: boolean) => void
   submit: (body: InvoiceBody) => void; busy: boolean
 }) {
@@ -132,10 +141,13 @@ function InvoicePanel({ item, canEdit, editing, setEditing, submit, busy }: {
         {canEdit && !editing && (
           <Button variant="ghost" className="h-8 shrink-0 px-2" disabled={busy}
             onClick={() => setEditing(true)}>
-            {fields ? '修正发票信息' : '填写发票信息'}
+            {fields && fields.source !== 'none' ? '修正发票信息' : '填写发票信息'}
           </Button>
         )}
       </div>
+      {canEdit && !editing && item.invoice && !fields && (
+        <Button className="mt-2" variant="outline" disabled={busy} onClick={recognize}>识别原发票 PDF</Button>
+      )}
       {editing ? (
         <div className="mt-3">
           <InvoiceForm fields={fields} submit={submit} busy={busy}
@@ -186,39 +198,118 @@ function InvoicePanel({ item, canEdit, editing, setEditing, submit, busy }: {
   )
 }
 
-function ClaimForm({ groups, initial, claim, submit, busy }: {
-  groups: string[]; initial: string; claim?: Claim; submit: (data: FormData) => void; busy: boolean
+function ClaimForm({ groups, initial, claim, submit, busy, canResubmit = false }: {
+  groups: string[]; initial: string; claim?: Claim; busy: boolean; canResubmit?: boolean
+  submit: (data: FormData, resubmit: boolean) => void
 }) {
+  const token = useAuth(state => state.token)
   const [id] = useState(() => crypto.randomUUID())
   const names = claim && !groups.includes(claim.group) ? [claim.group, ...groups] : groups
+  const [amount, setAmount] = useState(decimal(claim?.cents))
+  const autoAmount = useRef(!claim)
+  const [fields, setFields] = useState(claim?.invoice_fields ?? null)
+  const [showFields, setShowFields] = useState(!!fields)
+  const [dirty, setDirty] = useState(false)
+  const [reading, setReading] = useState(false)
+  const [error, setError] = useState('')
+  const request = useRef<AbortController | null>(null)
+  useEffect(() => () => request.current?.abort(), [])
+
+  async function preview(file?: File) {
+    request.current?.abort()
+    const controller = new AbortController()
+    request.current = controller
+    setError('')
+    setDirty(false)
+    setFields(file ? null : claim?.invoice_fields ?? null)
+    setShowFields(!!file || !!claim?.invoice_fields)
+    if (autoAmount.current) setAmount('')
+    setReading(!!file)
+    if (!file) return
+    try {
+      await validateInvoice(file)
+      const body = new FormData()
+      body.set('invoice', file)
+      const { data } = await api.post<InvoiceFields>('/expenses/invoice-preview', body, {
+        headers: { Authorization: 'Bearer ' + token }, signal: controller.signal, timeout: 90000,
+      })
+      if (controller.signal.aborted) return
+      setFields(data)
+      if (autoAmount.current && data.total_cents && data.total_cents > 0 && data.total_cents <= 999999999) {
+        setAmount(decimal(data.total_cents))
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) setError(errorMessage(err))
+    } finally {
+      if (!controller.signal.aborted) setReading(false)
+    }
+  }
+
   return (
     <form className="grid gap-4" onSubmit={event => {
       event.preventDefault()
-      const data = new FormData(event.currentTarget)
+      if (reading || busy) return
+      const form = new FormData(event.currentTarget)
+      const data = new FormData()
+      for (const key of ['title', 'group', 'payment', 'invoice']) {
+        const value = form.get(key)
+        if (value !== null) data.set(key, value)
+      }
+      data.set('amount', amount)
+      if (dirty) data.set('invoice_edit', JSON.stringify(invoiceEdit(form)))
       if (claim) data.set('version', String(claim.version))
       else data.set('id', id)
-      submit(data)
+      const button = (event.nativeEvent as SubmitEvent).submitter
+      submit(data, button?.getAttribute('value') === 'resubmit')
     }}>
+      {claim?.reason && <p className="break-all rounded-lg bg-red-50 p-3 text-sm text-red-900">驳回原因　{claim.reason}</p>}
       <label>报销用途<input name="title" required maxLength={120} defaultValue={claim?.title}
         placeholder="例如，步兵底盘加工费" /></label>
       <div className="grid grid-cols-2 gap-3">
-        <label>金额（元）<input name="amount" required inputMode="decimal" placeholder="0.00"
-          defaultValue={claim ? (claim.cents / 100).toFixed(2) : undefined} /></label>
+        <label>报销金额（元）<input name="claim_amount" required inputMode="decimal" placeholder="0.00"
+          value={amount} onChange={e => { setAmount(e.target.value); autoAmount.current = !e.target.value }} /></label>
         <label>所属小组<select name="group" defaultValue={claim?.group ?? initial} required>
           {names.map(name => <option key={name}>{name}</option>)}
         </select></label>
       </div>
-      <fieldset className="grid min-w-0 gap-3">
+      <fieldset className="grid min-w-0 gap-3" disabled={busy}>
         <legend className="mb-2 text-sm text-slate-500">
           {claim ? '不重新上传就沿用原有凭证' : '发票和付款截图至少上传一份'}
         </legend>
-        <label>发票（仅 PDF，最大 8 MB）<input name="invoice" type="file" accept=".pdf,application/pdf" /></label>
+        <label>发票（仅 PDF，最大 8 MB）<input name="invoice" type="file" accept=".pdf,application/pdf"
+          onChange={event => void preview(event.target.files?.[0])} /></label>
         <label>付款截图<input name="payment" type="file" accept="image/jpeg,image/png,image/webp" /></label>
       </fieldset>
-      {claim && <p className="text-sm text-slate-500">重新提交后单据回到「待审核」，由财务重新审核。</p>}
-      <Button disabled={busy}>{busy ? '正在处理凭证…' : claim ? '重新提交' : '提交申请'}</Button>
+      <section className="invoice-fields grid min-w-0 gap-3" aria-label="发票信息">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="font-medium">发票信息</h4>
+          {!showFields && <Button type="button" variant="outline" onClick={() => setShowFields(true)}>填写发票信息</Button>}
+          {fields && <span className="text-xs text-slate-500">{sources[fields.source]}</span>}
+        </div>
+        {reading && <p role="status">正在识别 PDF 发票…</p>}
+        {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+        {!showFields && <p className="text-sm text-slate-500">选择 PDF 后自动识别，也可手动填写。</p>}
+        {showFields && !reading && (
+          <fieldset className="grid min-w-0 gap-3" disabled={busy} onChange={() => setDirty(true)}>
+            <InvoiceInputs fields={fields} busy={busy} />
+          </fieldset>
+        )}
+      </section>
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button disabled={busy || reading} variant={canResubmit ? 'outline' : 'default'}>
+          {busy ? '正在保存…' : claim ? '保存修改' : '提交申请'}
+        </Button>
+        {canResubmit && <Button value="resubmit" disabled={busy || reading}>重新提交</Button>}
+      </div>
     </form>
   )
+}
+
+async function validateInvoice(invoice: File) {
+  if (invoice.size > 8 * 1024 * 1024) throw new Error('发票 PDF 不能超过 8 MB。')
+  if (!/\.pdf$/i.test(invoice.name) || await invoice.slice(0, 5).text() !== '%PDF-') {
+    throw new Error('发票仅支持 PDF 文件，请重新选择。')
+  }
 }
 
 async function compressImage(file: File) {
@@ -257,10 +348,7 @@ async function submission(data: FormData, keepEvidence = false) {
   data.delete('amount')
   const invoice = data.get('invoice')
   if (invoice instanceof File && invoice.name) {
-    if (invoice.size > 8 * 1024 * 1024) throw new Error('发票 PDF 不能超过 8 MB。')
-    if (!/\.pdf$/i.test(invoice.name) || await invoice.slice(0, 5).text() !== '%PDF-') {
-      throw new Error('发票仅支持 PDF 文件，请重新选择。')
-    }
+    await validateInvoice(invoice)
   } else {
     data.delete('invoice')
   }
@@ -273,13 +361,15 @@ async function submission(data: FormData, keepEvidence = false) {
   return data
 }
 
-function ClaimDetail({ item, related, openClaim, review, canEdit, canRevise, revise, decide, editInvoice, busy }: {
+function ClaimDetail({ item, related, openClaim, review, canEdit, canRemove, revise, decide, editInvoice,
+  recognize, remove, busy }: {
+  recognize: () => void; remove: () => void
   related: Claim[]; openClaim: (id: string) => void
-  item: Claim; review: boolean; canEdit: boolean; canRevise: boolean; revise: () => void
+  item: Claim; review: boolean; canEdit: boolean; canRemove: boolean; revise: () => void
   decide: (action: Decision, reason: string) => void; editInvoice: (body: InvoiceBody) => void; busy: boolean
 }) {
   const [editing, setEditing] = useState(false)
-  const [action, setAction] = useState<Decision>()
+  const [action, setAction] = useState<Decision | 'delete'>()
   const [reason, setReason] = useState('')
   return (
     <div className="grid gap-4">
@@ -309,15 +399,28 @@ function ClaimDetail({ item, related, openClaim, review, canEdit, canRevise, rev
         {item.payment && <Evidence id={item.id} version={item.version} kind="payment" />}
       </div>
       <InvoicePanel item={item} canEdit={canEdit && !action} editing={editing}
-        setEditing={setEditing} submit={editInvoice} busy={busy} />
+        setEditing={setEditing} submit={editInvoice} recognize={recognize} busy={busy} />
       {item.reviewed_at && <div className="grid gap-2 rounded-xl bg-slate-50 p-3 text-sm">
         <p>{item.reviewer} {item.status === 'rejected' ? '驳回申请' : '审核通过'} · {item.reviewed_at}</p>
         {item.reason && <p className="break-all whitespace-pre-wrap text-red-700">{item.reason}</p>}
         {item.paid_at && <p>{item.payer} 登记打款 · {item.paid_at}</p>}
       </div>}
-      {canRevise && !action && !editing && (
-        <div className="flex justify-end">
-          <Button onClick={revise}>修改并重新提交</Button>
+      {canEdit && !action && !editing && (item.status === 'pending' || item.status === 'rejected') && (
+        <div className="flex flex-wrap justify-end gap-2">
+          {canRemove && <Button variant="ghost" className="text-red-700" disabled={busy}
+            onClick={() => setAction('delete')}>删除报销</Button>}
+          <Button variant={review ? 'outline' : 'default'} disabled={busy} onClick={revise}>
+            {canRemove ? '修改并重新提交' : '修改报销'}
+          </Button>
+        </div>
+      )}
+      {canRemove && action === 'delete' && (
+        <div className="grid gap-3 rounded-xl bg-red-50 p-3 text-sm text-red-900">
+          <p>确认删除这笔 {money(item.cents)} 的报销？发票、付款截图和相关站内通知将一并删除，无法恢复。</p>
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" disabled={busy} onClick={() => setAction(undefined)}>取消</Button>
+            <Button className="bg-red-700 hover:bg-red-800" disabled={busy} onClick={remove}>确认删除</Button>
+          </div>
         </div>
       )}
       {review && !action && !editing && item.status === 'pending' && (
@@ -329,7 +432,7 @@ function ClaimDetail({ item, related, openClaim, review, canEdit, canRevise, rev
       {review && !action && !editing && item.status === 'approved' && (
         <Button onClick={() => setAction('pay')}>标记已打款</Button>
       )}
-      {review && action && (
+      {review && action && action !== 'delete' && (
         <form className="grid gap-3" onSubmit={event => { event.preventDefault(); decide(action, reason) }}>
           {action === 'reject' && <label>驳回原因<input required maxLength={500} value={reason}
             onChange={event => setReason(event.target.value)} placeholder="请说明需补充的材料" /></label>}
@@ -402,8 +505,17 @@ export default function Expenses({ user, groups, list }: Props) {
     setParams(next, { replace: true })
   }
   const save = useMutation({
-    async mutationFn(input: FormData | { revise: string; data: FormData }
+    async mutationFn(input: FormData | { revise: string; data: FormData; resubmit: boolean }
+      | { recognize: Claim } | { remove: Claim }
       | { action: Decision; reason: string; version: number } | { invoice: InvoiceBody; version: number }) {
+      if ('remove' in input) {
+        await api.delete('/expenses/' + input.remove.id, { headers, params: { version: input.remove.version } })
+        return input.remove
+      }
+      if ('recognize' in input) {
+        return (await api.post<Claim>('/expenses/' + input.recognize.id + '/recognize', null,
+          { headers, params: { version: input.recognize.version }, timeout: 90000 })).data
+      }
       if ('invoice' in input) {
         return (await api.put<Claim>('/expenses/' + id + '/invoice',
           { ...input.invoice, version: input.version }, { headers })).data
@@ -412,18 +524,21 @@ export default function Expenses({ user, groups, list }: Props) {
         return (await api.post<Claim>('/expenses', await submission(input), { headers, timeout: 90000 })).data
       }
       if ('revise' in input) {
-        return (await api.post<Claim>('/expenses/' + input.revise + '/revise',
-          await submission(input.data, true), { headers, timeout: 90000 })).data
+        const path = '/expenses/' + input.revise
+        const data = await submission(input.data, true)
+        const config = { headers, timeout: 90000 }
+        if (input.resubmit) return (await api.post<Claim>(path + '/revise', data, config)).data
+        return (await api.put<Claim>(path, data, config)).data
       }
       return (await api.post<Claim>('/expenses/' + id, input, { headers })).data
     },
     async onSuccess(item, input) {
       await list.refetch()
-      if ('invoice' in input) return
+      if ('invoice' in input || 'recognize' in input) return
       setRevision(undefined)
       if (item.status === 'paid') void client.invalidateQueries({ queryKey: ['expense-summary', user.id] })
       void client.invalidateQueries({ queryKey: ['feed', user.id] })
-      setMessage(item.title + ' · ' + statuses[item.status])
+      setMessage(item.title + ' · ' + ('remove' in input ? '已删除' : statuses[item.status]))
       if (id === 'new') {
         setQuery('')
         setOnlyDuplicates(false)
@@ -530,14 +645,15 @@ export default function Expenses({ user, groups, list }: Props) {
           </button>
         ))}
       </>}
-      {id && <Modal title={id === 'new' ? '申请报销' : revising ? '修改并重新提交' : '报销详情'}
+      {id && <Modal title={id === 'new' ? '申请报销' : revising ? '修改报销' : '报销详情'}
         close={() => { if (!save.isPending) change('expense', '') }}>
         {id === 'new' ? (
           <ClaimForm groups={groups} initial={user.departments?.[0] || groups[0]} busy={save.isPending}
             submit={data => save.mutate(data)} />
         ) : current && revising ? (
           <ClaimForm claim={revision} groups={groups} initial={user.departments?.[0] || groups[0]}
-            busy={save.isPending} submit={data => save.mutate({ revise: current.id, data })} />
+            canResubmit={current.status === 'rejected' && current.applicant_id === user.id}
+            busy={save.isPending} submit={(data, resubmit) => save.mutate({ revise: current.id, data, resubmit })} />
         ) : current ? (
           <ClaimDetail key={id + ':' + current.version} item={current} busy={save.isPending}
             related={duplicates.get(current.id)?.filter(item => item.id !== current.id) ?? []}
@@ -545,7 +661,9 @@ export default function Expenses({ user, groups, list }: Props) {
             review={finance && current.applicant_id !== user.id}
             canEdit={finance || (current.applicant_id === user.id
               && (current.status === 'pending' || current.status === 'rejected'))}
-            canRevise={current.status === 'rejected' && current.applicant_id === user.id}
+            recognize={() => save.mutate({ recognize: current })}
+            remove={() => save.mutate({ remove: current })}
+            canRemove={current.status === 'rejected' && current.applicant_id === user.id}
             revise={() => { save.reset(); setRevision(current) }}
             editInvoice={invoice => save.mutate({ invoice, version: current.version })}
             decide={(action, reason) => save.mutate({ action, reason, version: current.version })} />

@@ -5,19 +5,19 @@ from time import time
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Form, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, Form, HTTPException, Query, Request, Response, UploadFile
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from pypdf import PdfReader
 from pypdf.errors import DependencyError, PyPdfError
-from sqlalchemy import ForeignKey, select, update
+from sqlalchemy import ForeignKey, delete, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from app.core.database import Base
-from app.modules.inbox import Activity, ExpenseNotice, Notification, next_activity_id
+from app.modules.inbox import Activity, ActivityTrash, ExpenseNotice, Notification, next_activity_id
 from app.modules.invoices import InvoiceEdit, InvoiceRecord, has_fields, parse_invoice, save_manual
 from app.modules.invoices import view as invoice_view
 from app.modules.tasks import check_group
@@ -118,6 +118,30 @@ def read_invoice(upload: UploadFile | None):
         raise HTTPException(422, "无法读取发票，请上传完整且可直接打开的 PDF") from exc
     # 保留原件字节，避免重新编码破坏电子签章。
     return data
+
+
+def parsed_fields(data):
+    fields = parse_invoice(data)
+    return {"source": "pdf" if has_fields(fields) else "none", **fields}
+
+
+def update_invoice(db, expense_id, data, edit):
+    record = db.get(InvoiceRecord, expense_id)
+    if not data and edit is None:
+        return record
+    if record is None:
+        record = InvoiceRecord(expense_id=expense_id)
+        db.add(record)
+    if data:
+        for key, value in parsed_fields(data).items():
+            setattr(record, key, value)
+    if edit is not None:
+        try:
+            body = InvoiceEdit.model_validate_json(edit)
+        except ValidationError as exc:
+            raise HTTPException(422, "请检查发票日期、金额和项目明细格式") from exc
+        save_manual(record, body)
+    return record
 
 
 def read_photo(upload):
@@ -260,10 +284,17 @@ def expense_router(session, current_user, notifications_enabled):
         # 旧版发票与付款截图均以 JPEG 保存。
         return Response(content, media_type="image/jpeg", headers=PRIVATE)
 
+    @router.post("/invoice-preview")
+    def preview(invoice: UploadFile, user: User = Depends(member), db: Session = Depends(session)):
+        # 预览只读取本次上传，解析前释放鉴权取得的写锁。
+        db.rollback()
+        return parsed_fields(read_invoice(invoice))
+
     @router.post("", status_code=201)
     def submit(id: Annotated[UUID, Form()], title: Annotated[str, Form(max_length=120)],
                group: Annotated[str, Form(max_length=120)], cents: Annotated[int, Form(gt=0, le=999999999)],
                invoice: UploadFile | None = None, payment: UploadFile | None = None,
+               invoice_edit: Annotated[str | None, Form(max_length=50000)] = None,
                user: User = Depends(member), db: Session = Depends(session)):
         title = title.strip()
         if not title or any(ord(char) < 32 for char in title):
@@ -275,64 +306,102 @@ def expense_router(session, current_user, notifications_enabled):
                       invoice=data, payment=read_photo(payment))
         created = db.execute(insert(Expense).values(id=id, **fields).on_conflict_do_nothing()).rowcount
         item = db.get(Expense, id)
-        record = db.get(InvoiceRecord, id)
         if created:
             check_group(db, user, group)
-            if data:
-                parsed = parse_invoice(data)
-                record = InvoiceRecord(expense_id=id, source="pdf" if has_fields(parsed) else "none", **parsed)
-                db.add(record)
-        elif any(getattr(item, key) != value for key, value in fields.items()):
-            raise HTTPException(409, "单据编号已使用，请刷新后核对记录")
+            record = update_invoice(db, id, data, invoice_edit)
+        else:
+            if any(getattr(item, key) != value for key, value in fields.items()):
+                raise HTTPException(409, "单据编号已使用，请刷新后核对记录")
+            record = db.get(InvoiceRecord, id)
         result = describe(item, bool(invoice), bool(payment), invoice_view(record))
         db.commit()
         return result
 
+    @router.put("/{expense_id}")
     @router.post("/{expense_id}/revise")
-    def revise(expense_id: UUID, title: Annotated[str, Form(max_length=120)],
+    def revise(request: Request, expense_id: UUID, title: Annotated[str, Form(max_length=120)],
                group: Annotated[str, Form(max_length=120)], cents: Annotated[int, Form(gt=0, le=999999999)],
                version: Annotated[int | None, Form(ge=1)] = None,
                invoice: UploadFile | None = None, payment: UploadFile | None = None,
+               invoice_edit: Annotated[str | None, Form(max_length=50000)] = None,
                user: User = Depends(member), db: Session = Depends(session)):
-        # 只有申请人可以修改自己被驳回的单据，未重新上传的凭证保留原件。
+        resubmit = request.method == "POST"
         title = title.strip()
         if not title or any(ord(char) < 32 for char in title):
             raise HTTPException(422, "请填写报销用途")
         row = db.execute(visible(user).where(Expense.id == expense_id)).one_or_none()
-        if not row or row[0].applicant_id != user.id:
+        if not row or (resubmit and row[0].applicant_id != user.id):
             raise HTTPException(404, "报销单不存在")
         item, has_invoice, has_payment = row
+        if not resubmit and version is None:
+            raise HTTPException(422, "请提供报销单版本")
         check_version(item.version, version)
-        if item.status != "rejected":
-            raise HTTPException(409, "只有已驳回的报销单可以修改重提")
+        if item.status not in ("pending", "rejected") or (resubmit and item.status != "rejected"):
+            raise HTTPException(409, "报销状态已变化，请刷新后核对")
         if group != item.group:
             check_group(db, user, group)
         data = read_invoice(invoice)
         photo = read_photo(payment)
-        values = dict(title=title, group=group, cents=cents, status="pending", version=item.version + 1, reviewer_id=None,
-                      reviewer=None, reviewed_at=None, reason=None)
+        old_cents = item.cents
+        item.title, item.group, item.cents = title, group, cents
+        item.version += 1
         if data:
-            values["invoice"] = data
+            item.invoice = data
         if photo:
-            values["payment"] = photo
-        changed = db.execute(update(Expense).where(
-            Expense.id == expense_id, Expense.status == "rejected",
-        ).values(**values)).rowcount
-        if not changed:
-            raise HTTPException(409, "报销单状态已变化，请刷新后核对")
-        record = db.get(InvoiceRecord, expense_id)
-        if data:
-            parsed = parse_invoice(data)
-            if record is None:
-                record = InvoiceRecord(expense_id=expense_id)
-                db.add(record)
-            record.source = "pdf" if has_fields(parsed) else "none"
-            for key, value in parsed.items():
-                setattr(record, key, value)
-        db.execute(update(ExpenseNotice).where(
-            ExpenseNotice.expense_id == expense_id, ExpenseNotice.next_attempt.is_not(None),
-        ).values(next_attempt=None))
+            item.payment = photo
+        record = update_invoice(db, expense_id, data, invoice_edit)
+        if resubmit:
+            item.status = "pending"
+            item.reviewer_id = item.reviewer = item.reviewed_at = item.reason = None
+            db.execute(update(ExpenseNotice).where(
+                ExpenseNotice.expense_id == expense_id, ExpenseNotice.next_attempt.is_not(None),
+            ).values(next_attempt=None))
+        audit(db, user, "重新提交报销" if resubmit else "修改报销",
+              f"{item.id} · {old_cents} 分 → {item.cents} 分", item.applicant)
         result = describe(item, has_invoice or bool(data), has_payment or bool(photo), invoice_view(record))
+        db.commit()
+        return result
+
+    @router.delete("/{expense_id}", status_code=204)
+    def remove(expense_id: UUID, version: Annotated[int, Query(ge=1)],
+               user: User = Depends(member), db: Session = Depends(session)):
+        item = db.scalar(visible(user).where(Expense.id == expense_id, Expense.applicant_id == user.id))
+        if not item:
+            raise HTTPException(404, "报销单不存在")
+        check_version(item.version, version)
+        if item.status != "rejected":
+            raise HTTPException(409, "只能删除已驳回的报销单")
+        # 清理各次驳回的私信和待发送卡片，保留已用动态序号，避免旧链接指向新消息。
+        ids = list(db.scalars(select(ExpenseNotice.activity_id).where(ExpenseNotice.expense_id == item.id)))
+        if ids:
+            db.execute(insert(ActivityTrash).on_conflict_do_nothing(),
+                       [{"activity_id": key, "purged": True} for key in ids])
+            db.execute(delete(Notification).where(Notification.activity_id.in_(ids)))
+            db.execute(delete(ExpenseNotice).where(ExpenseNotice.expense_id == item.id))
+            db.execute(delete(Activity).where(Activity.id.in_(ids)))
+        audit(db, user, "删除已驳回报销", str(item.id))
+        db.delete(item)
+        db.commit()
+
+    @router.post("/{expense_id}/recognize")
+    def recognize(expense_id: UUID, version: Annotated[int, Query(ge=1)],
+                  user: User = Depends(member), db: Session = Depends(session)):
+        row = db.execute(visible(user).where(Expense.id == expense_id)).one_or_none()
+        if not row:
+            raise HTTPException(404, "报销单不存在")
+        item, invoice, payment = row
+        check_version(item.version, version)
+        if not grants(user).finance and item.status not in ("pending", "rejected"):
+            raise HTTPException(409, "报销已审核通过，请联系财务")
+        if not invoice or not item.invoice.startswith(b"%PDF-"):
+            raise HTTPException(422, "仅支持识别 PDF 发票，请手动填写")
+        record = db.get(InvoiceRecord, expense_id)
+        if record and record.source != "none":
+            raise HTTPException(409, "已有发票信息，请直接修正")
+        record = update_invoice(db, expense_id, item.invoice, None)
+        item.version += 1
+        audit(db, user, "识别发票信息", str(item.id))
+        result = describe(item, invoice, payment, invoice_view(record))
         db.commit()
         return result
 
