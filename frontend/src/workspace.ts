@@ -38,6 +38,10 @@ export function workflowActions(task: Task): Action[] {
 }
 export type Activity = {
   id: string
+  thread_id?: string
+  count?: number
+  text?: string
+  filename?: string
   name: string
   avatar?: number
   avatar_url?: string
@@ -52,6 +56,18 @@ export type Activity = {
 }
 export type Expense = { title: string; amount: number; status: string }
 export type Workspace = { tasks: Task[]; events: Activity[]; expenses: Expense[] }
+
+export function previewFeed(events: Activity[]) {
+  const threads = new Map<string, Activity>()
+  for (const event of events) {
+    if (event.trashed || event.inboxOnly) continue
+    const key = event.thread_id ?? event.id
+    const current = threads.get(key)
+    if (current) current.count = (current.count ?? 1) + 1
+    else threads.set(key, { ...event, count: 1 })
+  }
+  return [...threads.values()]
+}
 
 export function day(offset = 0) {
   const d = new Date()
@@ -162,6 +178,7 @@ export function changeTask(data: Workspace, task: Task, name: string, remove = f
   if (remove) action = '删除了任务'
   const event = {
     id: crypto.randomUUID(),
+    thread_id: taskKey(task),
     name,
     avatar: 0,
     action,

@@ -8,14 +8,11 @@ type ReadRequest = { id: string } | { through: string }
 
 export type ActivityAction = 'remove' | 'restore' | 'purge'
 
-export function useInbox(userId: number, preview: boolean, inbox: boolean, trash: boolean) {
+export function useActivityPages(userId: number, preview: boolean, source: string) {
   const token = useAuth((state) => state.token)
-  const client = useQueryClient()
   const headers = { Authorization: 'Bearer ' + token }
-  const key = ['feed', userId]
-  const source = inbox ? '/inbox' : trash ? '/activity/trash' : '/activity'
-  const feed = useInfiniteQuery({
-    queryKey: [...key, source],
+  return useInfiniteQuery({
+    queryKey: ['feed', userId, source],
     enabled: !preview && !!token,
     initialPageParam: undefined as string | undefined,
     staleTime: 0,
@@ -24,6 +21,15 @@ export function useInbox(userId: number, preview: boolean, inbox: boolean, trash
       (await api.get<FeedPage>(source, { headers, signal, params: { before: pageParam } })).data,
     getNextPageParam: (page) => page.has_more ? page.items.at(-1)?.id : undefined,
   })
+}
+
+export function useInbox(userId: number, preview: boolean, inbox: boolean, trash: boolean) {
+  const token = useAuth((state) => state.token)
+  const client = useQueryClient()
+  const headers = { Authorization: 'Bearer ' + token }
+  const key = ['feed', userId]
+  const source = inbox ? '/inbox' : trash ? '/activity/trash' : '/activity'
+  const feed = useActivityPages(userId, preview, source)
   // 收到其他成员的操作时，同步任务列表和首页统计。已读状态变化无需重拉任务。
   const newest = feed.data?.pages[0].items[0]?.id
   const lastSeen = useRef<string | undefined>(undefined)

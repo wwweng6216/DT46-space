@@ -339,7 +339,20 @@ time.urgent { color: var(--danger); }
 .event p { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .event strong { font-size: 14px; color: var(--ink); font-weight: 600; margin-right: 4px; }
 .event div > span { display: block; font-size: 13px; color: var(--secondary); margin-top: 4px; }
-.event time { align-self: flex-start; margin-top: 16px; }
+.event-meta { display: grid; justify-items: end; gap: 5px; flex-shrink: 0; }
+.event-meta span { display: flex; align-items: center; gap: 4px; color: var(--focus); font-size: 12px; }
+.timeline-head { display: flex; align-items: center; gap: 12px; justify-content: space-between; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+.timeline-head h3 { font-size: 17px; font-weight: 600; overflow-wrap: anywhere; }
+.timeline-head button { height: 34px; padding: 0 10px; gap: 3px; color: var(--focus); }
+.timeline { margin-top: 20px; max-height: 56dvh; overflow-y: auto; }
+.timeline li { position: relative; display: flex; gap: 12px; color: var(--secondary); font-size: 13px; overflow-wrap: anywhere; }
+.timeline li:not(:last-child) { padding-bottom: 22px; }
+.timeline .avatar { width: 32px; height: 32px; }
+.timeline li:not(:last-child)::before { content: ''; position: absolute; top: 36px; bottom: 4px; left: 16px; border-left: 1px solid var(--stroke); }
+.timeline strong { color: var(--ink); font-size: 14px; }
+.timeline time { margin-top: 2px; }
+.timeline-note { background: var(--subtle); border-radius: 9px; margin-top: 8px; padding: 9px 12px; white-space: pre-wrap; }
+.timeline .event-remove { align-self: flex-start; }
 .event i { top: 14px; left: 28px; width: 10px; height: 10px; background: var(--focus); }
 .group-progress { min-height: 60px; gap: 18px; font-size: 13px; }
 .group-progress span:last-child { color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; min-width: 44px; }

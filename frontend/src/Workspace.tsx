@@ -14,11 +14,13 @@ import {
   CircleDashed,
   ClipboardList,
   Flag,
+  History,
   Inbox,
   Kanban,
   LayoutDashboard,
   LogOut,
   PanelLeft,
+  Paperclip,
   Plus,
   ReceiptText,
   RefreshCw,
@@ -31,7 +33,7 @@ import {
 } from 'lucide-react'
 import { errorMessage, type Profile } from './auth'
 import { useMembers, useTasks } from './tasks'
-import { useInbox, type ActivityAction } from './inbox'
+import { useActivityPages, useInbox, type ActivityAction } from './inbox'
 import { filterRoster, flattenGroups, taskGroupScope, type GroupRow } from './groups'
 import { TaskEditor } from './TaskEditor'
 import { TaskBoard } from './TaskBoard'
@@ -49,6 +51,7 @@ import {
   taskStage,
   overview,
   previewData,
+  previewFeed,
   taskKey,
   type Activity as Event,
   type Task,
@@ -162,7 +165,12 @@ export function Workspace({ user, preview, logout }: Props) {
   const unreadCount = preview ? counts.unread : unread
   const scope = taskGroupScope(taskRows, group)
   const tasks = filterTasks(data.tasks, filter.value, scope)
-  const events = preview ? data.events.filter(e => inbox ? e.avatar !== 0 : !e.inboxOnly && !!e.trashed === trash) : data.events
+  let events = data.events
+  if (preview) {
+    if (inbox) events = data.events.filter(e => e.avatar !== 0)
+    else if (trash) events = data.events.filter(e => e.trashed && !e.inboxOnly)
+    else events = previewFeed(data.events)
+  }
   const role = preview ? '本地预览' : captain ? '队长' : '战队成员'
   const showProgress = home && !preview && data.tasks.length > 0
   const stats = {
@@ -251,7 +259,11 @@ export function Workspace({ user, preview, logout }: Props) {
     if (event.unread) read(event.id)
     details.reset()
     setDialog(event)
-    if (event.linked) details.mutate(event.id, { onSuccess: (task) => setDialog(task) })
+    if (inbox && event.linked) details.mutate(event.id, { onSuccess: (task) => setDialog(task) })
+  }
+  function confirmRemoval(event: Event) {
+    manage.reset()
+    setConfirmEvent({ event, action: trash ? 'purge' : 'remove' })
   }
   function changeEvent(event: Event, action: ActivityAction) {
     if (preview) {
@@ -264,9 +276,13 @@ export function Workspace({ user, preview, logout }: Props) {
         }),
       }))
       setConfirmEvent(null)
+      if (action === 'remove') close()
       return
     }
-    manage.mutate({ id: event.id, action }, { onSuccess: () => setConfirmEvent(null) })
+    manage.mutate({ id: event.id, action }, { onSuccess: () => {
+      setConfirmEvent(null)
+      if (action === 'remove') close()
+    } })
   }
   function setFilter(key: string, value: string) {
     const next = new URLSearchParams(params)
@@ -552,14 +568,17 @@ export function Workspace({ user, preview, logout }: Props) {
                   </div>
                   {manage.isError && !confirmEvent && <p role="alert">{errorMessage(manage.error)}</p>}
                   {events.slice(0, home ? 5 : undefined).map(event => (
-                    <div className="event-row" key={event.id}>
+                    <div className="event-row" key={event.thread_id ?? event.id}>
                       <button className="event" disabled={trash} onClick={() => openEvent(event)}>
                         <EventAvatar event={event} />
                         <div>
                           <p><strong>{event.name}</strong> {event.action}</p>
                           <span title={event.title}>{event.title}</span>
                         </div>
-                        <EventTime time={event.time} compact={home} />
+                        <span className="event-meta">
+                          <EventTime time={event.time} compact={home} />
+                          {!inbox && !trash && <span><History size={13} />{event.count ?? 1} 条记录</span>}
+                        </span>
                         {inbox && event.unread && <i aria-label="未读" />}
                       </button>
                       {trash && (
@@ -570,11 +589,8 @@ export function Workspace({ user, preview, logout }: Props) {
                       {!inbox && (preview || event.can_delete) && (
                         <button className="event-remove" disabled={manage.isPending}
                           aria-label={(trash ? '彻底删除 ' : '删除动态 ') + event.title}
-                          title={trash ? '彻底删除' : '移入回收站'}
-                          onClick={() => {
-                            manage.reset()
-                            setConfirmEvent({ event, action: trash ? 'purge' : 'remove' })
-                          }}>
+                          title={trash ? '彻底删除' : '将最新一条记录移入回收站'}
+                          onClick={() => confirmRemoval(event)}>
                           <Trash2 size={16} />{trash && '彻底删除'}
                         </button>
                       )}
@@ -640,7 +656,7 @@ export function Workspace({ user, preview, logout }: Props) {
             {confirmEvent.event.name} {confirmEvent.event.action} · {confirmEvent.event.title}
           </p>
           <p className="text-sm text-slate-500">
-            {confirmEvent.action === 'purge' ? '彻底删除后无法恢复。' : '所有人的团队动态都会移除这条记录，可在回收站恢复。'}
+            {confirmEvent.action === 'purge' ? '彻底删除后无法恢复。' : '仅移除这一次操作，其他记录仍可查看。可在回收站恢复。'}
             关联任务和已送达的收件箱消息将保留。
           </p>
           {manage.isError && <p role="alert" className="mt-3 text-red-700">{errorMessage(manage.error)}</p>}
@@ -703,7 +719,12 @@ export function Workspace({ user, preview, logout }: Props) {
           close={close}
         />
       )}
-      {dialog && typeof dialog === 'object' && 'action' in dialog && (
+      {dialog && typeof dialog === 'object' && 'action' in dialog && !inbox && !confirmEvent && (
+        <ActivityTimeline userId={user.id} event={dialog} preview={preview} localEvents={localData.events}
+          close={close} remove={confirmRemoval} busy={details.isPending} error={details.error}
+          openTask={id => details.mutate(id, { onSuccess: task => setDialog(task) })} />
+      )}
+      {dialog && typeof dialog === 'object' && 'action' in dialog && inbox && (
         <Modal title="动态详情" close={close}>
           <div className="flex items-center gap-3">
             <EventAvatar event={dialog} />
@@ -724,6 +745,58 @@ export function Workspace({ user, preview, logout }: Props) {
         </Modal>
       )}
     </div>
+  )
+}
+
+function ActivityTimeline({ userId, event, preview, localEvents, close, remove, openTask, busy, error }: {
+  userId: number; event: Event; preview: boolean; localEvents: Event[]
+  close: () => void; remove: (event: Event) => void; openTask: (id: string) => void; busy: boolean; error: unknown
+}) {
+  const history = useActivityPages(userId, preview, '/activity/' + event.id + '/history')
+  const rows = preview
+    ? localEvents.filter(item => !item.trashed && !item.inboxOnly && (item.thread_id ?? item.id) === (event.thread_id ?? event.id))
+    : history.data?.pages.flatMap(page => page.items) ?? []
+  const latest = rows[0]
+  return (
+    <Modal title="任务动态" close={close}>
+      {history.isLoading && <p role="status">正在加载记录…</p>}
+      {history.isError ? (
+        <p role="alert">{errorMessage(history.error)}</p>
+      ) : latest && (
+        <>
+          <div className="timeline-head">
+            <h3>{latest.title}</h3>
+            {latest.linked && <Button variant="outline" disabled={busy} onClick={() => openTask(latest.id)}>
+              {busy ? '打开中…' : '打开任务'}<ChevronRight size={14} />
+            </Button>}
+          </div>
+          {!!error && <p role="alert">{errorMessage(error)}</p>}
+          <ol className="timeline" aria-label="任务操作记录">
+            {rows.map(item => (
+              <li key={item.id}>
+                <EventAvatar event={item} />
+                <div className="min-w-0 flex-1">
+                  <p><strong>{item.name}</strong> {item.action}</p>
+                  <EventTime time={item.time} compact={false} />
+                  {item.text && <p className="timeline-note">{item.text}</p>}
+                  {!item.text && item.title !== latest.title && <p className="mt-1">{item.title}</p>}
+                  {item.filename && <p className="mt-1 flex items-center gap-1"><Paperclip size={13} />{item.filename}</p>}
+                </div>
+                {(item.can_delete || preview) && (
+                  <button className="event-remove" aria-label={'删除记录 ' + item.action}
+                    title="移入回收站" onClick={() => remove(item)}><Trash2 size={15} /></button>
+                )}
+              </li>
+            ))}
+          </ol>
+          {history.hasNextPage && (
+            <Button variant="ghost" className="w-full" disabled={history.isFetching} onClick={() => history.fetchNextPage()}>
+              {history.isFetchingNextPage ? '加载中…' : '查看更早记录'}
+            </Button>
+          )}
+        </>
+      )}
+    </Modal>
   )
 }
 

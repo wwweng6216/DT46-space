@@ -28,6 +28,20 @@ class Task(Base):
     version: Mapped[int] = mapped_column(default=1)
 
 
+class TaskEntry(Base):
+    __tablename__ = "task_entries"
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    task_sequence: Mapped[int] = mapped_column(ForeignKey("tasks.sequence", ondelete="CASCADE"), index=True)
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    assignee_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    kind: Mapped[str]
+    text: Mapped[str]
+    created_at: Mapped[float] = mapped_column(default=time)
+    filename: Mapped[str | None]
+    # 文件与提交记录一起提交、删除和备份。查询时间线时只读取元数据。
+    content: Mapped[bytes | None] = mapped_column(deferred=True)
+
+
 class Assignment(Base):
     __tablename__ = "task_assignments"
     task_sequence: Mapped[int] = mapped_column(ForeignKey("tasks.sequence", ondelete="CASCADE"), primary_key=True)
@@ -285,8 +299,10 @@ def task_router(session, current_user, notifications_enabled, record_changes):
         task_id: UUID, version: int = Query(ge=1),
         user: User = Depends(current_user), db: Session = Depends(session),
     ):
-        before = apply_change(db, delete(Task), user.id, task_id, version)
+        # 在外键清空任务引用前归档整条时间线，同一事务内锁定并核对版本。
+        before = apply_change(db, update(Task).values(version=Task.version), user.id, task_id, version)
         record_changes(db, user, before, None)
+        db.execute(delete(Task).where(Task.sequence == before.sequence))
         db.commit()
 
     return router

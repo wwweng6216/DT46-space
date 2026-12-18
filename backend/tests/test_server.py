@@ -363,6 +363,67 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(client.get(board, headers=other).json()["cards"], [])
             self.assertEqual(client.get(board, headers=captain).json()["summary"], [])
 
+    def test_activity_groups_before_pagination_and_keeps_task_timeline(self):
+        with self.client() as client:
+            user = self.auth(client)
+            owner = client.get("/api/users/me", headers=user).json()["id"]
+            other = self.auth(client, "ou_456")
+            client.post("/api/tasks", headers=user, json=self.task).raise_for_status()
+            client.post("/api/tasks", headers=user, json={**self.task, "id": str(uuid4())}).raise_for_status()
+            path = "/api/tasks/" + self.task["id"]
+            fields = {**self.task, "title": "新标题", "done": False, "version": 1}
+            fields.pop("id")
+            client.put(path, headers=user, json=fields).raise_for_status()
+            self.entry(client, user, owner, "comment", 2, "联调完成", ("记录.txt", b"ok")).raise_for_status()
+            page = client.get("/api/activity?limit=1", headers=user).json()
+            latest, = page["items"]
+            self.assertTrue(page["has_more"])
+            self.assertEqual(latest["count"], 3)
+            self.assertEqual(latest["title"], "新标题")
+            older = client.get("/api/activity?before=" + latest["id"], headers=user).json()
+            self.assertEqual(len(older["items"]), 1)
+            self.assertEqual(older["items"][0]["count"], 1)
+            timeline = "/api/activity/" + latest["id"] + "/history"
+            self.assertEqual(client.get(timeline, headers=other).status_code, 404)
+            entries = client.get(timeline, headers=user).json()["items"]
+            self.assertEqual([e["action"] for e in entries], ["评论了任务", "更新了任务", "创建了任务"])
+            self.assertEqual(entries[0]["text"], "联调完成")
+            self.assertEqual(entries[0]["filename"], "记录.txt")
+            self.assertIn("新标题", entries[1]["text"])
+            hidden = "/api/activity/" + entries[1]["id"]
+            client.delete(hidden, headers=user).raise_for_status()
+            self.assertEqual(client.get(hidden + "/history", headers=user).status_code, 404)
+            self.assertEqual(len(client.get(timeline, headers=user).json()["items"]), 2)
+            client.put(hidden + "/restore", headers=user).raise_for_status()
+            client.delete(path + "?version=2", headers=user).raise_for_status()
+            client.post("/api/tasks", headers=user, json=self.task).raise_for_status()
+            rows = client.get("/api/activity", headers=user).json()["items"]
+            self.assertEqual([r["count"] for r in rows], [1, 4, 1])
+            archived = client.get(timeline, headers=user).json()["items"]
+            self.assertEqual(archived[0]["action"], "删除了任务")
+            self.assertFalse(any(row["linked"] for row in archived))
+
+    def test_preexisting_activity_links_only_unambiguous_comments(self):
+        with self.client() as client:
+            user = self.auth(client)
+            owner = client.get("/api/users/me", headers=user).json()["id"]
+            client.post("/api/tasks", headers=user, json=self.task).raise_for_status()
+            self.entry(client, user, owner, "comment", 1, "已有的评论").raise_for_status()
+            latest, = client.get("/api/activity", headers=user).json()["items"]
+            path = "/api/activity/" + latest["id"] + "/history"
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("DROP TABLE activity_details")
+            db.commit()
+        with self.client() as client:
+            self.assertEqual(client.get(path, headers=user).json()["items"][0]["text"], "已有的评论")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("DROP TABLE activity_details")
+            db.execute("INSERT INTO task_entries SELECT ?, task_sequence, author_id, assignee_id, kind, "
+                       "'另一条评论', created_at, filename, content FROM task_entries", (uuid4().hex,))
+            db.commit()
+        with self.client() as client:
+            self.assertNotIn("text", client.get(path, headers=user).json()["items"][0])
+
     def test_activity_trash_permissions_restore_and_permanent_removal(self):
         with self.client() as client:
             captain = self.captain(client)
@@ -458,6 +519,12 @@ class ServerTests(unittest.TestCase):
             public, = client.get("/api/activity", headers=other).json()["items"]
             self.assertEqual(public["title"], task["group"])
             self.assertFalse(public["linked"])
+            self.assertEqual(public["count"], 1)
+            timeline = f"/api/activity/{public['id']}/history"
+            public_event, = client.get(timeline, headers=other).json()["items"]
+            self.assertEqual(public_event["title"], task["group"])
+            self.assertNotIn("已完成", str(public_event))
+            self.assertEqual(len(client.get(timeline, headers=member).json()["items"]), 4)
             self.assertEqual(client.get(f"/api/activity/{public['id']}/task", headers=other).status_code, 404)
             self.entry(client, member, owner, "comment", 4, "收到").raise_for_status()
             client.put("/api/inbox/read-all", params={"through": feedback["id"]}, headers=captain).raise_for_status()
@@ -489,6 +556,10 @@ class ServerTests(unittest.TestCase):
             self.assertEqual([e["action"] for e in events], ["撤回了任务", "更新了任务", "分配了任务"])
             self.assertEqual(events[0]["title"], "联调变更")
             self.assertFalse(any(e["linked"] for e in events))
+            timeline = "/api/activity/" + events[0]["id"] + "/history"
+            history = client.get(timeline, headers=member).json()["items"]
+            self.assertEqual(len(history), 3)
+            self.assertNotIn("私人修改", str(history))
             client.put(path, headers=captain, json={**fields, "version": 5}).raise_for_status()
             client.delete(path + "?version=6", headers=captain).raise_for_status()
             client.post("/api/tasks", headers=captain, json={**self.task, "assignee_id": target}).raise_for_status()

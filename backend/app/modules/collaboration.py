@@ -1,17 +1,15 @@
 from datetime import datetime, timedelta, timezone
-from time import time
 from typing import Annotated, Literal
 from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Path, Response, UploadFile
-from sqlalchemy import ForeignKey, or_, select, update
-from sqlalchemy.orm import Mapped, Session, aliased, mapped_column
+from sqlalchemy import case, func, insert, or_, select, update
+from sqlalchemy.orm import Session, aliased
 
-from app.core.database import Base
-from app.modules.inbox import record_task_changes
+from app.modules.inbox import Activity, ActivityDetail, ActivityTrash, record_task_changes
 from app.modules.tasks import (
-    Assignment, Task, TaskProgress, TaskView, cancel_notices, task_snapshot, task_stage, visible_tasks,
+    Assignment, Task, TaskEntry, TaskProgress, TaskView, cancel_notices, task_snapshot, task_stage, visible_tasks,
 )
 from app.modules.users.models import Department, DepartmentMember, User
 
@@ -24,18 +22,24 @@ LABELS = {
 MAX_FILE = 8 * 1024 * 1024
 
 
-class TaskEntry(Base):
-    __tablename__ = "task_entries"
-    id: Mapped[UUID] = mapped_column(primary_key=True)
-    task_sequence: Mapped[int] = mapped_column(ForeignKey("tasks.sequence", ondelete="CASCADE"), index=True)
-    author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
-    assignee_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
-    kind: Mapped[str]
-    text: Mapped[str]
-    created_at: Mapped[float] = mapped_column(default=time)
-    filename: Mapped[str | None]
-    # 文件与提交记录一起提交、删除和备份。查询时间线时只读取元数据。
-    content: Mapped[bytes | None] = mapped_column(deferred=True)
+def link_previous_entries(connection):
+    # 旧版先写协作记录再写动态。只关联同一事务时间窗口内双向唯一的候选，歧义时保留原快照。
+    candidates = (
+        select(Activity.id.label("activity_id"), TaskEntry.id.label("entry_id"),
+               func.count().over(partition_by=Activity.id).label("entries"),
+               func.count().over(partition_by=TaskEntry.id).label("events"))
+        .join(TaskEntry, TaskEntry.task_sequence == Activity.task_sequence)
+        .where(TaskEntry.author_id == Activity.actor_id,
+               Activity.created_at.between(TaskEntry.created_at, TaskEntry.created_at + 0.1),
+               or_(Activity.action == case(LABELS, value=TaskEntry.kind),
+                   (TaskEntry.kind == "submit") & (Activity.action == "完成了任务")))
+        .subquery()
+    )
+    matches = select(candidates.c.activity_id, candidates.c.entry_id).where(
+        candidates.c.entries == 1, candidates.c.events == 1,
+        candidates.c.activity_id.not_in(select(ActivityTrash.activity_id).where(ActivityTrash.purged)),
+    )
+    connection.execute(insert(ActivityDetail).from_select(["activity_id", "entry_id"], matches))
 
 
 def board_data(db, user):
@@ -195,7 +199,7 @@ def collaboration_router(session, current_user):
                          assignee_id=before.assignee_id, kind=kind, text=text, filename=filename, content=content))
         after = task_snapshot(db, Task.sequence == task.sequence)
         action = "完成了任务" if kind == "submit" and task.done else LABELS[kind]
-        record_task_changes(db, user, before, after, action=action)
+        record_task_changes(db, user, before, after, action=action, entry_id=request_id)
         result = visible_tasks(db, user, task.sequence)[0]
         db.commit()
         return result

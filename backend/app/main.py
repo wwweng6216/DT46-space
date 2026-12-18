@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import case, select
+from sqlalchemy import case, inspect, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
@@ -12,8 +12,8 @@ from app.core.config import Settings
 from app.core.database import Base, create_database
 from app.core.security import issue_token, verify_token
 from app.integrations.feishu import exchange_code
-from app.modules.collaboration import collaboration_router
-from app.modules.inbox import inbox_router, record_task_changes
+from app.modules.collaboration import collaboration_router, link_previous_entries
+from app.modules.inbox import ActivityDetail, inbox_router, record_task_changes
 from app.modules.tasks import task_router
 from app.modules.users.directory import sync_directory
 from app.modules.users.models import Department, DepartmentParent, DirectoryMember, User
@@ -60,7 +60,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             with engine.connect() as connection:
                 connection.exec_driver_sql("PRAGMA journal_mode=WAL")
-            Base.metadata.create_all(engine)
+            with engine.begin() as connection:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                needs_links = not inspect(connection).has_table(ActivityDetail.__tablename__)
+                Base.metadata.create_all(connection)
+                if needs_links:
+                    link_previous_entries(connection)
             if settings.FEISHU_NOTIFICATIONS_ENABLED or settings.FEISHU_DIRECTORY_SYNC_MINUTES:
                 scheduler = start_scheduler(engine, settings)
             yield

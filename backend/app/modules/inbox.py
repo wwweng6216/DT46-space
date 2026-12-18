@@ -1,5 +1,6 @@
 from time import time
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from sqlalchemy import ForeignKey, delete, func, literal, or_, select, update
@@ -7,7 +8,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.core.database import Base
-from app.modules.tasks import Assignment, TaskView, visible_tasks
+from app.modules.tasks import Assignment, TaskEntry, TaskView, visible_tasks
 from app.modules.users.models import DirectoryMember, User
 
 ActivityId = Annotated[int, Path(gt=0, le=2**63 - 1)]
@@ -32,6 +33,15 @@ class Activity(Base):
     created_at: Mapped[float] = mapped_column(default=time)
 
 
+class ActivityDetail(Base):
+    __tablename__ = "activity_details"
+
+    activity_id: Mapped[int] = mapped_column(ForeignKey("activity_logs.id", ondelete="CASCADE"), primary_key=True)
+    archived_as: Mapped[int | None]
+    entry_id: Mapped[UUID | None] = mapped_column(ForeignKey("task_entries.id", ondelete="SET NULL"))
+    changes: Mapped[str | None]
+
+
 class Notification(Base):
     __tablename__ = "notifications"
 
@@ -54,30 +64,36 @@ def next_activity_id():
     return func.max(func.coalesce(latest, 0), func.coalesce(removed, 0)) + 1
 
 
-def record_task_changes(db, actor, before, after, *, action=None):
+def record_task_changes(db, actor, before, after, *, action=None, entry_id=None):
     """Record the change and its recipient in the task's own transaction."""
     if before == after and not action:
         return
 
-    def record(task, action, *, completed=False):
+    def record(task, action, *, completed=False, changes=None):
         recipient = task.assignee_id if actor.id == task.owner_id else task.owner_id
         activity = Activity(
             id=next_activity_id(),
             tenant_key=actor.tenant_key, actor_id=actor.id, owner_id=task.owner_id,
-            task_sequence=task.sequence if after else None, action=action,
+            task_sequence=task.sequence, action=action,
             title=task.title, group=task.group,
             shared_completion=completed and task.assignee_id not in (None, task.owner_id),
         )
         db.add(activity)
+        db.flush()
+        if changes or entry_id:
+            db.add(ActivityDetail(activity_id=activity.id, entry_id=entry_id, changes=changes))
         if recipient is not None and recipient != actor.id:
-            db.flush()
             db.add(Notification(recipient_id=recipient, activity_id=activity.id))
+        return activity.id
 
     if action:
         record(after, action, completed=after.done and not before.done)
         return
     if after is None:
-        record(before, "删除了任务")
+        archive_id = record(before, "删除了任务")
+        source = select(Activity.id, literal(archive_id)).where(Activity.task_sequence == before.sequence)
+        db.execute(insert(ActivityDetail).from_select(["activity_id", "archived_as"], source)
+                   .on_conflict_do_update(index_elements=["activity_id"], set_={"archived_as": archive_id}))
         return
     previous = before.assignee_id if before else None
     if previous != after.assignee_id:
@@ -92,7 +108,12 @@ def record_task_changes(db, actor, before, after, *, action=None):
     elif before.done != after.done:
         record(after, "完成了任务" if after.done else "重新打开了任务", completed=after.done)
     else:
-        record(after, "更新了任务")
+        changes = []
+        for field, label in (("title", "名称"), ("group", "小组"), ("priority", "优先级"), ("due", "截止日期")):
+            old, new = getattr(before, field), getattr(after, field)
+            if old != new:
+                changes.append(f"{label}：{old} → {new}")
+        record(after, "更新了任务", changes="\n".join(changes))
 
 
 def visible_activity(user, *, manage=False):
@@ -105,7 +126,18 @@ def visible_activity(user, *, manage=False):
     return scope & or_(own, Activity.id.in_(received), Activity.shared_completion & in_directory)
 
 
-def feed(db, user, before, limit, *, inbox=False, trash=False):
+def activity_threads(user):
+    # 在分页前按当前成员可见的任务聚合。旧版已失去任务引用的记录各自独立。
+    thread = func.coalesce(Activity.task_sequence, -ActivityDetail.archived_as, -Activity.id)
+    return (
+        select(Activity.id, thread.label("thread"))
+        .outerjoin(ActivityDetail, ActivityDetail.activity_id == Activity.id)
+        .where(visible_activity(user), Activity.id.not_in(select(ActivityTrash.activity_id)))
+        .cte("visible_events")
+    )
+
+
+def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
     mine = Notification.recipient_id == user.id
     query = (
         select(Activity, User.name, User.avatar_url, Notification, Assignment.assignee_id)
@@ -113,19 +145,35 @@ def feed(db, user, before, limit, *, inbox=False, trash=False):
         .outerjoin(Notification, (Notification.activity_id == Activity.id) & mine)
         .outerjoin(Assignment, Assignment.task_sequence == Activity.task_sequence)
     )
+    count = literal(1)
+    first_id = Activity.id
     if inbox:
         query = query.where(Activity.tenant_key == user.tenant_key, mine)
     elif trash:
         query = query.join(ActivityTrash, ActivityTrash.activity_id == Activity.id).where(
             visible_activity(user, manage=True), ActivityTrash.purged.is_(False),
         )
+    elif history_id is not None:
+        visible = activity_threads(user)
+        thread = select(visible.c.thread).where(visible.c.id == history_id).scalar_subquery()
+        query = query.where(Activity.id.in_(select(visible.c.id).where(visible.c.thread == thread)))
     else:
-        query = query.where(visible_activity(user), Activity.id.not_in(select(ActivityTrash.activity_id)))
+        visible = activity_threads(user)
+        groups = select(
+            func.max(visible.c.id).label("latest"), func.count().label("total"),
+            func.min(visible.c.id).label("first"),
+        ).group_by(visible.c.thread).subquery()
+        query = query.join(groups, groups.c.latest == Activity.id)
+        count = groups.c.total
+        first_id = groups.c.first
+    query = query.add_columns(count, first_id)
     if before is not None:
         query = query.where(Activity.id < before)
     rows = db.execute(query.order_by(Activity.id.desc()).limit(limit + 1)).all()
+    if history_id is not None and not rows and before is None:
+        raise HTTPException(404, "该动态已移除或当前账号无权查看。")
     items = []
-    for event, name, avatar_url, notice, assignee_id in rows[:limit]:
+    for event, name, avatar_url, notice, assignee_id, total, first in rows[:limit]:
         participant = event.actor_id == user.id or notice is not None
         items.append({
             "id": str(event.id), "name": name, "avatar_url": avatar_url,
@@ -133,7 +181,20 @@ def feed(db, user, before, limit, *, inbox=False, trash=False):
             "time": int(event.created_at * 1000), "unread": notice is not None and notice.read_at is None,
             "linked": not trash and participant and event.task_sequence is not None and user.id in (event.owner_id, assignee_id),
             "can_delete": not inbox and (event.actor_id == user.id or user.role == "captain"),
+            "count": total, "thread_id": str(first),
         })
+    if history_id is not None:
+        linked = {int(item["id"]): item for item in items if item["linked"]}
+        if linked:
+            details = (
+                select(ActivityDetail, TaskEntry.text, TaskEntry.filename)
+                .join(Activity, Activity.id == ActivityDetail.activity_id)
+                .outerjoin(TaskEntry, TaskEntry.id == ActivityDetail.entry_id)
+                .where(ActivityDetail.activity_id.in_(linked),
+                       or_(Activity.owner_id == user.id, TaskEntry.assignee_id == user.id, TaskEntry.id.is_(None)))
+            )
+            for detail, note, filename in db.execute(details):
+                linked[detail.activity_id].update(text=note or detail.changes, filename=filename)
     unread = db.scalar(select(func.count()).select_from(Notification).where(mine, Notification.read_at.is_(None)))
     return {"items": items, "unread": unread, "has_more": len(rows) > limit}
 
@@ -150,6 +211,11 @@ def inbox_router(session, current_user):
     def trash(before: Cursor | None = None, limit: int = Query(25, ge=1, le=100),
               user: User = Depends(current_user), db: Session = Depends(session)):
         return feed(db, user, before, limit, trash=True)
+
+    @router.get("/activity/{activity_id}/history")
+    def history(activity_id: ActivityId, before: Cursor | None = None, limit: int = Query(25, ge=1, le=100),
+                user: User = Depends(current_user), db: Session = Depends(session)):
+        return feed(db, user, before, limit, history_id=activity_id)
 
     @router.delete("/activity/{activity_id}", status_code=204)
     def remove(activity_id: ActivityId, user: User = Depends(current_user), db: Session = Depends(session)):
@@ -175,6 +241,7 @@ def inbox_router(session, current_user):
     def purge(activity_id: ActivityId, user: User = Depends(current_user), db: Session = Depends(session)):
         if not db.execute(update(ActivityTrash).where(trashed(user, activity_id)).values(purged=True)).rowcount:
             raise HTTPException(404, "回收站中没有该动态")
+        db.execute(delete(ActivityDetail).where(ActivityDetail.activity_id == activity_id))
         # 收件箱独立保存已送达的消息，只有消息收件人仍能访问对应快照。
         db.execute(delete(Activity).where(
             Activity.id == activity_id, Activity.id.not_in(select(Notification.activity_id)),

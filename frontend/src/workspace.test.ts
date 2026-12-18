@@ -1,6 +1,17 @@
 import { expect, test } from 'vitest'
 import { flattenGroups, filterRoster, taskGroupScope } from './groups'
-import { previewData, changeTask, overview, updateTaskList, filterTasks, taskGroups, taskStage, workflowActions } from './workspace'
+import { previewData, previewFeed, changeTask, overview, updateTaskList, filterTasks, taskGroups, taskStage, workflowActions } from './workspace'
+
+test('预览按任务合并改名和多次更新，回收站仍保留单条记录', () => {
+  const data = previewData()
+  const task = data.tasks[0]
+  const updated = changeTask(changeTask(data, { ...task, done: true }, '林'), { ...task, title: '新名称' }, '林')
+  const feed = previewFeed(updated.events)
+  expect(feed).toHaveLength(data.events.length + 1)
+  expect(feed[0]).toMatchObject({ title: '新名称', count: 2 })
+  updated.events[0].trashed = true
+  expect(previewFeed(updated.events)[0]).toMatchObject({ title: task.title, count: 1 })
+})
 
 test('父组包含所有下级，多组成员只计一次，同名组按 ID 区分', () => {
   const rows = flattenGroups([
