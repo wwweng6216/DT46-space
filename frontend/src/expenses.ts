@@ -41,6 +41,38 @@ export type Claim = {
   invoice_fields: InvoiceFields | null
 }
 
+function invoiceNumber(item: Claim) {
+  return item.invoice_fields?.number?.normalize('NFKC').replace(/\s/g, '').toLowerCase() ?? ''
+}
+
+export function matchesClaim(item: Claim, query: string) {
+  const term = query.trim().normalize('NFKC').toLowerCase()
+  if (!term) return true
+  const fields = item.invoice_fields
+  const names = fields?.items.map(line => line.name) ?? []
+  const text = [
+    item.applicant, item.title, item.group, invoiceNumber(item), fields?.buyer_name, fields?.seller_name, ...names,
+  ].join(' ').normalize('NFKC').toLowerCase()
+  return term.split(/\s+/).every(word => text.includes(word))
+}
+
+export function duplicateInvoices(rows: Claim[]) {
+  const groups = new Map<string, Claim[]>()
+  for (const item of rows) {
+    const number = invoiceNumber(item)
+    if (!number || item.status === 'rejected') continue
+    const group = groups.get(number)
+    if (group) group.push(item)
+    else groups.set(number, [item])
+  }
+  const duplicates = new Map<string, Claim[]>()
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    for (const item of group) duplicates.set(item.id, group)
+  }
+  return duplicates
+}
+
 export function invoiceEdit(data: FormData) {
   const column = (key: string) => data.getAll(key).map(value => String(value).trim() || null)
   const quantities = column('quantity')

@@ -48,6 +48,12 @@ uv run --locked python -m unittest discover -s tests -v
 
 修正发票时，省略的字段保留原值，显式传 `null` 表示清空。传入 `items` 会整体替换项目明细，最多 20 行。每行包含 `name`、`quantity`、`unit_price`、`amount`。票面不含税合计、税额和价税合计分别用 `amount`、`tax`、`total`，提交单位为元，返回的 `*_cents` 单位为分。
 
+## 报销核对与导出
+
+报销页支持用空格组合搜索申请人、用途、小组、票号、购销方和项目。财务可跨筛选条件核对同号发票，范围为全队待审核、已通过和已打款的单据。系统按票号提示，分摊报销由财务核实。
+
+财务导出当前筛选结果时，页面向 `POST /api/expenses/export` 提交以单据 UUID 为键、版本号为值的 JSON 对象。服务端核对权限及版本，单据缺失或已更新时返回 409。原有 `GET /api/expenses/export` 仍可按月份、小组和状态导出。
+
 ## 飞书任务通知
 
 默认关闭。发布飞书应用的机器人能力并开通应用身份权限 `im:message:send_as_bot`，确认 `FEISHU_REDIRECT_URI` 指向正式站点。将 Compose 项目根目录的 `.env` 设为 `FEISHU_NOTIFICATIONS_ENABLED=true`，运行 `docker compose up -d`。本地直接运行时使用 `backend/.env`。

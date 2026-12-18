@@ -5,7 +5,7 @@ from time import time
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, Form, HTTPException, Response, UploadFile
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from PIL import Image
@@ -91,9 +91,11 @@ def describe(item, invoice, payment, fields=None):
     }
 
 
-def reports(db, user):
+def reports(db, user, ids=None):
     # 一次查询读取同一版本的单据和发票字段，不加载附件原件。
     query = visible(user).add_columns(InvoiceRecord).outerjoin(InvoiceRecord, InvoiceRecord.expense_id == Expense.id)
+    if ids is not None:
+        query = query.where(Expense.id.in_(ids))
     for item, invoice, payment, record in db.execute(query):
         yield describe(item, invoice, payment, invoice_view(record))
 
@@ -229,6 +231,16 @@ def expense_router(session, current_user, notifications_enabled):
             if month and date[:7] != month:
                 continue
             rows.append(report)
+        return spreadsheet(rows)
+
+    @router.post("/export")
+    def export_selection(versions: Annotated[dict[UUID, int], Body(min_length=1)],
+                         user: User = Depends(finance), db: Session = Depends(session)):
+        rows = list(reports(db, user, versions.keys()))
+        if len(rows) != len(versions) or any(versions[UUID(row["id"])] != row["version"] for row in rows):
+            raise HTTPException(409, "报销记录已变化，请核对后重新导出")
+        # 表格生成只使用查询快照，及时释放 SQLite 写锁。
+        db.commit()
         return spreadsheet(rows)
 
     @router.get("/{expense_id}/{kind}")

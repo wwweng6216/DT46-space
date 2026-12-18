@@ -1,5 +1,36 @@
 import { expect, test } from 'vitest'
-import { amountInCents, expenseTotals, invoiceEdit } from './expenses'
+import { amountInCents, duplicateInvoices, expenseTotals, invoiceEdit, matchesClaim, type Claim } from './expenses'
+
+const claim: Claim = {
+  id: 'first', version: 1, applicant_id: 1, applicant: '小林', title: '采购开发板', group: '算法组',
+  cents: 10000, status: 'pending', created_at: '2026-12-18 10:20:30', reviewer: null, reviewed_at: null,
+  reason: null, payer: null, paid_at: null, invoice: true, payment: false,
+  invoice_fields: {
+    number: '00123456', issued_on: null, source: 'pdf', buyer_name: null, buyer_tax_id: null,
+    seller_name: '测试电子', seller_tax_id: null, amount_cents: null, tax_cents: null, total_cents: 10000,
+    items: [{ name: 'STM32', quantity: '1', unit_price: '100.00', amount: '100.00' }],
+  },
+}
+
+test('组合查找申请人、用途、销售方、项目及带前导零的票号，兼容无发票单据', () => {
+  expect(matchesClaim(claim, '  小林  开发板  测试电子 stm32 ００１２  ')).toBe(true)
+  expect(matchesClaim(claim, '小林 电机')).toBe(false)
+  expect(matchesClaim({ ...claim, invoice_fields: null }, '采购')).toBe(true)
+  expect(matchesClaim({ ...claim, invoice_fields: null }, '0012')).toBe(false)
+})
+
+test('跨状态检查同号发票，排除已驳回、空票号，保留前导零', () => {
+  const other: Claim = { ...claim, id: 'second', status: 'paid',
+    invoice_fields: { ...claim.invoice_fields!, number: '００１２ ３４５６' } }
+  const duplicates = duplicateInvoices([
+    claim, other, { ...claim, id: 'rejected', status: 'rejected' },
+    { ...claim, id: 'different', invoice_fields: { ...claim.invoice_fields!, number: '123456' } },
+    { ...claim, id: 'blank', invoice_fields: null }, { ...claim, id: 'empty', invoice_fields: null },
+  ])
+  expect([...duplicates.keys()]).toEqual(['first', 'second'])
+  expect(duplicates.get('first')).toEqual([claim, other])
+  expect(duplicates.get('second')).toEqual([claim, other])
+})
 
 test('逐行提交发票明细，保留空列、零金额，清除空行和已删除的税号', () => {
   const data = new FormData()

@@ -303,7 +303,11 @@ kbd { margin-left: auto; background: var(--subtle); padding: 2px 6px; border-rad
 .tabs button[aria-pressed=true] { font-weight: 600; }
 .tabs button[aria-pressed=true]::after { content: ''; position: absolute; height: 3px; inset: auto 0 -1px; background: var(--focus); border-radius: 3px; }
 .task, .expense { min-height: 65px; gap: 13px; }
-.claim-filters, .claim-summary { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 12px; margin-bottom: 16px; }
+.claim-filters, .claim-summary { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 12px; margin-bottom: 16px; }
+.claim-filters { grid-template-columns: minmax(260px, 2fr) repeat(3, minmax(0, 1fr)); }
+.claim-search { display: flex; align-items: center; gap: 8px; border: 1px solid var(--stroke); border-radius: 9px; padding: 10px; color: var(--muted); }
+.claim-search:focus-within { border-color: var(--focus); }
+.claim-search input { min-width: 0; flex: 1; font-size: 13px; color: var(--ink); outline: none; }
 .claim-filters select { margin: 0; font-size: 13px; min-width: 0; }
 .claim-summary { background: var(--subtle); padding: 18px; border-radius: 13px; color: var(--muted); font-size: 13px; }
 .claim-summary strong { display: block; margin-top: 4px; color: var(--ink); font-size: 19px; overflow-wrap: anywhere; }
@@ -313,10 +317,14 @@ kbd { margin-left: auto; background: var(--subtle); padding: 2px 6px; border-rad
 .claim-totals div { display: flex; justify-content: space-between; gap: 12px; margin-top: 9px; }
 .claim-row { width: 100%; text-align: left; padding-block: 12px; }
 .claim-row:hover { background: var(--hover); }
+@media (max-width: 1024px) {
+  .claim-filters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .claim-search { grid-column: 1 / -1; }
+}
 @media (max-width: 640px) {
   .claim-filters, .claim-summary { gap: 6px; }
   .claim-filters select { padding: 8px 4px; font-size: 12px; }
-  .claim-summary { padding: 12px 9px; font-size: 12px; }
+  .claim-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 12px 9px; font-size: 12px; }
   .claim-summary strong { font-size: 14px; }
   .claim-row { gap: 7px; }
   .claim-row > svg { display: none; }

@@ -1,9 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
+import { isAxiosError } from 'axios'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
-import { ChevronRight, Download, FileText, ReceiptText } from 'lucide-react'
+import { ChevronRight, Download, FileText, ReceiptText, Search } from 'lucide-react'
 import { api, errorMessage, useAuth, type Profile } from './auth'
-import { amountInCents, expenseTotals, invoiceEdit, statuses, useExpenseSummary, type Claim, type InvoiceFields, type useExpenses } from './expenses'
+import {
+  amountInCents, duplicateInvoices, expenseTotals, invoiceEdit, matchesClaim, statuses, useExpenseSummary,
+  type Claim, type InvoiceFields, type useExpenses,
+} from './expenses'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
 
@@ -269,7 +273,8 @@ async function submission(data: FormData, keepEvidence = false) {
   return data
 }
 
-function ClaimDetail({ item, review, canEdit, canRevise, revise, decide, editInvoice, busy }: {
+function ClaimDetail({ item, related, openClaim, review, canEdit, canRevise, revise, decide, editInvoice, busy }: {
+  related: Claim[]; openClaim: (id: string) => void
   item: Claim; review: boolean; canEdit: boolean; canRevise: boolean; revise: () => void
   decide: (action: Decision, reason: string) => void; editInvoice: (body: InvoiceBody) => void; busy: boolean
 }) {
@@ -286,6 +291,19 @@ function ClaimDetail({ item, review, canEdit, canRevise, revise, decide, editInv
         <h3 className="mt-2 font-semibold break-all">{item.title}</h3>
         <p className="mt-1 text-sm text-slate-500">{item.applicant} · {item.group} · {item.created_at}</p>
       </div>
+      {related.length > 0 && (
+        <section className="rounded-xl bg-red-50 p-3 text-sm text-red-900" aria-label="同号发票">
+          <p className="font-medium">另有 {related.length} 笔报销使用相同发票号码，请核对。</p>
+          {related.map(other => (
+            <button key={other.id} className="mt-2 flex w-full items-center gap-2 text-left"
+              disabled={busy || editing || !!action} onClick={() => openClaim(other.id)}>
+              <span className="min-w-0 flex-1 truncate">{other.applicant} · {other.title}</span>
+              <span>{money(other.cents)} · {statuses[other.status]}</span>
+              <ChevronRight size={14} />
+            </button>
+          ))}
+        </section>
+      )}
       <div className="flex gap-3">
         {item.invoice && <Evidence id={item.id} version={item.version} kind="invoice" />}
         {item.payment && <Evidence id={item.id} version={item.version} kind="payment" />}
@@ -357,13 +375,17 @@ export default function Expenses({ user, groups, list }: Props) {
   const group = params.get('team') || ''
   const month = params.get('month') || ''
   const id = params.get('expense')
+  const [query, setQuery] = useState('')
+  const [onlyDuplicates, setOnlyDuplicates] = useState(false)
   const rows = list.isError ? [] : list.data ?? []
+  const duplicates = useMemo(() => duplicateInvoices(finance ? rows : []), [finance, rows])
   const current = rows.find(item => item.id === id)
   const dateLabel = status === 'paid' ? '打款月份' : '提交月份'
   const dateOf = (item: Claim) => (status === 'paid' ? item.paid_at : item.created_at)?.slice(0, 7)
   const months = [...new Set(rows.map(dateOf).filter((value): value is string => !!value))].sort().reverse()
   const filtered = rows.filter(item => (!group || item.group === group) && (!status || item.status === status)
-    && (!month || dateOf(item) === month))
+    && (!month || dateOf(item) === month) && (!finance || !onlyDuplicates || duplicates.has(item.id))
+    && matchesClaim(item, query))
   const totals = expenseTotals(filtered)
   const sum = (state: string) => filtered.reduce((total, item) => total + (item.status === state ? item.cents : 0), 0)
   const [message, setMessage] = useState('')
@@ -402,6 +424,10 @@ export default function Expenses({ user, groups, list }: Props) {
       if (item.status === 'paid') void client.invalidateQueries({ queryKey: ['expense-summary', user.id] })
       void client.invalidateQueries({ queryKey: ['feed', user.id] })
       setMessage(item.title + ' · ' + statuses[item.status])
+      if (id === 'new') {
+        setQuery('')
+        setOnlyDuplicates(false)
+      }
       const next = id === 'new' ? new URLSearchParams() : new URLSearchParams(params)
       next.delete('expense')
       setParams(next, { replace: true })
@@ -410,14 +436,16 @@ export default function Expenses({ user, groups, list }: Props) {
   })
   const download = useMutation({
     async mutationFn() {
-      const result = await api.get('/expenses/export', {
-        headers, responseType: 'blob', params: { month, group, status },
-      })
+      const versions = Object.fromEntries(filtered.map(item => [item.id, item.version]))
+      const result = await api.post('/expenses/export', versions, { headers, responseType: 'blob' })
       const link = document.createElement('a')
       link.href = URL.createObjectURL(result.data)
       link.download = ['DT46报销', month, group].filter(Boolean).join('-') + '.xlsx'
       link.click()
       setTimeout(() => URL.revokeObjectURL(link.href), 30000)
+    },
+    onError(error) {
+      if (isAxiosError(error) && error.response?.status === 409) void list.refetch()
     },
   })
   return (
@@ -426,9 +454,14 @@ export default function Expenses({ user, groups, list }: Props) {
       <div className="flex flex-wrap items-center justify-between gap-2 py-5">
         <h2 className="text-lg font-semibold">{finance ? '战队报销' : '我的报销'}</h2>
         {finance && <Button variant="outline" disabled={download.isPending || !filtered.length}
-          onClick={() => download.mutate()}><Download size={15} />导出 Excel</Button>}
+          onClick={() => download.mutate()}><Download size={15} />{download.isPending ? '正在导出…' : '导出 Excel'}</Button>}
       </div>
       <div className="claim-filters">
+        <label className="claim-search">
+          <Search size={16} />
+          <input type="search" aria-label="搜索报销" placeholder="用途、申请人、票号、购销方或项目"
+            value={query} onChange={event => setQuery(event.target.value)} />
+        </label>
         <select aria-label="审核状态" value={status} onChange={event => change('status', event.target.value)}>
           <option value="">全部状态</option>
           {Object.entries(statuses).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
@@ -442,21 +475,34 @@ export default function Expenses({ user, groups, list }: Props) {
           {months.map(value => <option key={value} value={value}>{value}</option>)}
         </select>
       </div>
+      {finance && (duplicates.size > 0 || onlyDuplicates) && (
+        <label className="mb-4 flex w-fit cursor-pointer items-center gap-2 text-sm">
+          <input type="checkbox" checked={onlyDuplicates} onChange={event => setOnlyDuplicates(event.target.checked)} />
+          仅看同号发票（全队 {duplicates.size} 笔）
+        </label>
+      )}
       {list.isError && <p role="alert">{errorMessage(list.error)} <button className="text-brand"
         onClick={() => list.refetch()}>重试</button></p>}
-      {download.isError && <p role="alert">导出失败，请刷新后重试。</p>}
+      {download.isError && <p role="alert">
+        {isAxiosError(download.error) && download.error.response?.status === 409
+          ? '报销记录已变化，请核对列表后重新导出。' : '导出失败，请刷新后重试。'}
+      </p>}
       {message && <p className="mb-3 break-all text-emerald-700" role="status">{message}</p>}
       {list.isLoading && <p role="status">正在加载报销记录…</p>}
       {list.isSuccess && !filtered.length && (
         <div className="first-task"><ReceiptText />
           <p>{rows.length ? '没有符合筛选条件的单据' : '暂无报销记录'}</p>
-          {rows.length ? <Button variant="outline" onClick={() => setParams({})}>重置筛选</Button> :
+          {rows.length ? <Button variant="outline" onClick={() => {
+            setQuery('')
+            setOnlyDuplicates(false)
+            setParams({})
+          }}>重置筛选</Button> :
             <Button variant="outline" onClick={() => change('expense', 'new')}>提交第一笔报销</Button>}
         </div>
       )}
       {!!filtered.length && <>
         <div className="claim-summary">
-          {([['待审核', 'pending'], ['待打款', 'approved'], ['已打款', 'paid']]).map(([label, state]) => (
+          {([['待审核', 'pending'], ['待打款', 'approved'], ['已打款', 'paid'], ['已驳回', 'rejected']]).map(([label, state]) => (
             <div key={state}><span>{label}</span><strong>{money(sum(state))}</strong></div>
           ))}
         </div>
@@ -470,7 +516,10 @@ export default function Expenses({ user, groups, list }: Props) {
         {filtered.map(item => (
           <button className="expense claim-row" key={item.id} onClick={() => change('expense', item.id)}>
             <span className="min-w-0 flex-1">
-              <span className="block truncate font-medium">{item.title}</span>
+              <span className="flex items-center gap-2 font-medium">
+                <span className="truncate">{item.title}</span>
+                {duplicates.has(item.id) && <span className="shrink-0 text-xs text-red-700">同号发票</span>}
+              </span>
               <span className="mt-1 block truncate text-xs text-slate-500">
                 {item.applicant} · {item.group} · {item.created_at.slice(0, 10)}
               </span>
@@ -491,6 +540,8 @@ export default function Expenses({ user, groups, list }: Props) {
             busy={save.isPending} submit={data => save.mutate({ revise: current.id, data })} />
         ) : current ? (
           <ClaimDetail key={id + ':' + current.version} item={current} busy={save.isPending}
+            related={duplicates.get(current.id)?.filter(item => item.id !== current.id) ?? []}
+            openClaim={otherId => change('expense', otherId)}
             review={finance && current.applicant_id !== user.id}
             canEdit={finance || (current.applicant_id === user.id
               && (current.status === 'pending' || current.status === 'rejected'))}

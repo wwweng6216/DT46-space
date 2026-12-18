@@ -819,6 +819,29 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(client.get(path + "/invoice", headers=member).status_code, 404)
             self.assertEqual(len(client.get("/api/inbox", headers=captain).json()["items"]), 2)
 
+    def test_expense_export_selection_requires_finance_and_current_versions(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            member = self.auth(client, "ou_456")
+            selected = self.expense(client, member, title="采购开发板").json()
+            self.expense(client, member, title="采购电机").raise_for_status()
+            path = "/api/expenses/export"
+            versions = {selected["id"]: selected["version"]}
+            self.assertEqual(client.post(path, headers=member, json=versions).status_code, 403)
+            self.assertEqual(client.post(path, headers=captain, json={}).status_code, 422)
+            self.assertEqual(client.post(path, headers=captain, json={**versions, str(uuid4()): 1}).status_code, 409)
+            exported = client.post(path, headers=captain, json=versions)
+            exported.raise_for_status()
+            book = load_workbook(BytesIO(exported.content))
+            self.assertEqual(book.active.max_row, 2)
+            self.assertEqual(book.active["D2"].value, "采购开发板")
+            client.post("/api/expenses/" + selected["id"], headers=captain, json={"action": "approve"}).raise_for_status()
+            self.assertEqual(client.post(path, headers=captain, json=versions).status_code, 409)
+
     def test_expense_rejection_private_inbox_and_card_retry(self):
         self.settings.FEISHU_NOTIFICATIONS_ENABLED = True
         with patch("app.main.start_scheduler"), self.client() as client:
