@@ -1414,3 +1414,14 @@ class ServerTests(unittest.TestCase):
             "名称： 惠州学院 名称： 义乌市穗野贸易有限公司",
         ])
 
+    def test_invoice_extraction_reuses_plain_text_and_stops_at_limit(self):
+        from unittest.mock import Mock
+        from app.modules.invoices import MAX_TEXT, extract_text
+
+        with patch("app.modules.invoices.PdfReader") as reader:
+            first, second = Mock(), Mock()
+            first.extract_text.return_value = "票" * (MAX_TEXT + 1)
+            reader.return_value.pages = [first, second]
+            self.assertEqual(extract_text(b"test"), "票" * MAX_TEXT)
+            first.extract_text.assert_called_once()
+            second.extract_text.assert_not_called()
