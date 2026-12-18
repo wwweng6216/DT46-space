@@ -38,6 +38,15 @@ test('历史任务状态兼容，提交与验收分属负责人和分配人', ()
   expect(workflowActions({ ...task, assignee_id: 2, stage: 'review' })).toEqual(['approve', 'return'])
 })
 
+test('代管任务可以验收，协作任务只支持退回和统一验收', () => {
+  const task = { ...previewData().tasks[0], sender_id: 3, assignee_id: 2, can_manage: true, stage: 'review' as const }
+  expect(workflowActions(task)).toEqual(['approve', 'return'])
+  expect(workflowActions({ ...task, can_manage: false })).toEqual([])
+  expect(workflowActions({ ...task, request_id: 'r' })).toEqual(['return'])
+  expect(workflowActions({ ...task, done: true, request_id: 'r' })).toEqual([])
+  expect(workflowActions({ ...task, done: true })).toEqual(['reopen'])
+})
+
 test('筛选包含历史小组，新建只使用飞书部门', () => {
   const task = { ...previewData().tasks[0], group: '原小组' }
   expect(taskGroups(['导航组', '视觉组'], [task, task])).toEqual({

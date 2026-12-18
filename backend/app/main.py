@@ -1,9 +1,9 @@
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import case, inspect, select, update
+from sqlalchemy import case, inspect, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
@@ -15,7 +15,9 @@ from app.integrations.feishu import exchange_code
 from app.modules.collaboration import collaboration_router, link_previous_entries
 from app.modules.expenses import expense_router
 from app.modules.inbox import ActivityDetail, inbox_router, record_task_changes
-from app.modules.tasks import task_router
+from app.modules.requests import request_router
+from app.modules.tasks import TaskScope, migrate_task_scopes, task_router
+from app.modules.users.access import AccessChange, Audit, change_access, grants, migrate_access, scope_ids
 from app.modules.users.directory import sync_directory
 from app.modules.users.models import Department, DepartmentParent, DirectoryMember, User
 from app.scheduler import start_scheduler
@@ -29,13 +31,23 @@ class FinanceAccess(BaseModel):
     enabled: bool
 
 
-class Profile(BaseModel):
+class RosterProfile(BaseModel):
     id: int
     name: str
     avatar_url: str
     role: str
     departments: list[str]
     department_ids: list[str]
+
+
+class Profile(RosterProfile):
+    managed_groups: list[str]
+    scope: list[str]
+    finance: bool
+    budget: bool
+    cross_assign: bool
+    manage_members: bool
+    access_version: int
 
 
 class Group(BaseModel):
@@ -49,10 +61,17 @@ class MyProfile(Profile):
     group_tree: list[Group]
 
 
-def profile(user):
-    return Profile(id=user.id, name=user.name, avatar_url=user.avatar_url, role=user.role,
-                   departments=[department.name for department in user.departments],
-                   department_ids=[department.public_id for department in user.departments])
+def profile(db, user, *, public=False):
+    basic = RosterProfile(id=user.id, name=user.name, avatar_url=user.avatar_url, role=user.role,
+                          departments=[department.name for department in user.departments],
+                          department_ids=[department.public_id for department in user.departments])
+    if public:
+        return basic
+    access = grants(user)
+    return Profile(**basic.model_dump(),
+                   managed_groups=access.managed_groups, scope=sorted(scope_ids(db, user)),
+                   finance=access.finance, budget=access.budget, cross_assign=access.cross_assign,
+                   manage_members=access.manage_members, access_version=access.version)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -68,7 +87,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             with engine.begin() as connection:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
                 needs_links = not inspect(connection).has_table(ActivityDetail.__tablename__)
+                needs_scopes = not inspect(connection).has_table(TaskScope.__tablename__)
                 Base.metadata.create_all(connection)
+                if needs_scopes:
+                    migrate_task_scopes(connection)
+                migrate_access(connection)
                 if needs_links:
                     link_previous_entries(connection)
             if settings.FEISHU_NOTIFICATIONS_ENABLED or settings.FEISHU_DIRECTORY_SYNC_MINUTES:
@@ -114,10 +137,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"access_token": issue_token(settings, user_id), "token_type": "bearer"}
 
     def current_user(
+        request: Request,
         credentials: HTTPAuthorizationCredentials = Depends(HTTPBearer()),
         db: Session = Depends(session),
     ):
         user_id = verify_token(settings, credentials.credentials)
+        # 先取得写锁再读取角色，让撤权、派发、验收和最后一名管理员校验串行生效。
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path != "/api/members/sync":
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
         user = db.get(User, user_id)
         if not user or not user.active or user.tenant_key != settings.FEISHU_TENANT_KEY:
             raise HTTPException(403, "此账号无访问权限")
@@ -132,38 +159,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ).all()
         ids = {dept.id: dept.public_id for dept, _ in rows}
         tree = [Group(id=ids[dept.id], name=dept.name, parent=ids.get(parent)) for dept, parent in rows]
-        return MyProfile(**profile(user).model_dump(), groups=list(dict.fromkeys(g.name for g in tree)), group_tree=tree)
+        return MyProfile(**profile(db, user).model_dump(), groups=list(dict.fromkeys(g.name for g in tree)), group_tree=tree)
 
     def captain(user: User = Depends(current_user)):
         if user.role != "captain":
-            raise HTTPException(403, "仅队长可管理战队成员")
+            raise HTTPException(403, "仅管理员可设置权限")
         return user
 
-    @app.get("/api/members", response_model=list[Profile])
-    def members(user: User = Depends(captain), db: Session = Depends(session)):
+    @app.get("/api/members", response_model=list[Profile | RosterProfile])
+    def members(user: User = Depends(current_user), db: Session = Depends(session)):
+        if not user.active or (user.role != "captain" and not db.get(DirectoryMember, user.id)):
+            raise HTTPException(403, "请先同步飞书成员")
         roster = db.scalars(
             select(User).join(DirectoryMember).options(selectinload(User.departments))
             .where(User.tenant_key == user.tenant_key, User.active)
             .order_by(User.name, User.id)
         ).all()
-        return [profile(member) for member in roster]
+        return [profile(db, member, public=user.role != "captain" and member.id != user.id) for member in roster]
 
-    @app.post("/api/members/sync", response_model=list[Profile])
-    def sync_members(user: User = Depends(captain), db: Session = Depends(session)):
+    @app.post("/api/members/sync", response_model=list[Profile | RosterProfile])
+    def sync_members(user: User = Depends(current_user), db: Session = Depends(session)):
+        if user.role != "captain" and not grants(user).manage_members:
+            raise HTTPException(403, "需要成员同步权限")
         sync_directory(db, settings, captain_id=user.id)
         return members(user, db)
 
     @app.put("/api/members/{member_id}/finance", status_code=204)
     def set_finance(member_id: int, body: FinanceAccess, user: User = Depends(captain),
                     db: Session = Depends(session)):
-        result = db.execute(update(User).where(
-            User.id == member_id, User.tenant_key == user.tenant_key, User.active,
-            User.id.in_(select(DirectoryMember.user_id)), User.role.in_(("member", "finance")),
-        ).values(role="finance" if body.enabled else "member"))
-        if not result.rowcount:
-            raise HTTPException(404, "成员不存在或角色无法修改")
-        db.commit()
+        change_access(db, user, member_id, body.enabled)
 
+    @app.put("/api/members/{member_id}/access", status_code=204)
+    def set_access(member_id: int, body: AccessChange, user: User = Depends(captain),
+                   db: Session = Depends(session)):
+        change_access(db, user, member_id, body)
+
+    @app.get("/api/members/audit")
+    def audit_log(user: User = Depends(captain), db: Session = Depends(session)):
+        rows = db.scalars(select(Audit).filter_by(tenant_key=user.tenant_key).order_by(Audit.id.desc()).limit(300))
+        return [dict(id=row.id, actor=row.actor, target=row.target, action=row.action,
+                     detail=row.detail, time=int(row.created_at * 1000)) for row in rows]
+
+    app.include_router(request_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED))
     app.include_router(expense_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED))
     app.include_router(task_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED, record_task_changes))
     app.include_router(inbox_router(session, current_user))

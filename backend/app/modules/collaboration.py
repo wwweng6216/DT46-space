@@ -4,12 +4,13 @@ from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Path, Response, UploadFile
-from sqlalchemy import case, func, insert, or_, select, update
+from sqlalchemy import case, func, insert, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.modules.inbox import Activity, ActivityDetail, ActivityTrash, record_task_changes
 from app.modules.tasks import (
-    Assignment, Task, TaskEntry, TaskProgress, TaskView, cancel_notices, task_snapshot, task_stage, visible_tasks,
+    Assignment, Task, TaskEntry, TaskProgress, TaskView, can_manage, cancel_notices, linked_request,
+    managed_sequences, task_snapshot, task_stage, visible_tasks,
 )
 from app.modules.users.models import Department, DepartmentMember, User
 
@@ -49,7 +50,8 @@ def board_data(db, user):
         DepartmentMember.user_id == user.id, Department.tenant_key == user.tenant_key,
     )
     query = (
-        select(Task, TaskProgress, target.id, target.name, owner.name)
+        select(Task, TaskProgress, target.id, target.name, owner.name,
+               Task.sequence.in_(managed_sequences(db, user)).label("managed"))
         .join(owner, owner.id == Task.owner_id)
         .outerjoin(Assignment, Assignment.task_sequence == Task.sequence)
         .outerjoin(target, target.id == Assignment.assignee_id)
@@ -58,60 +60,70 @@ def board_data(db, user):
         .order_by(Task.group, Task.due, Task.sequence)
     )
     participant = or_(Task.owner_id == user.id, target.id == user.id)
-    # 队长需要统计全队已分配任务，未公开的任务只计入汇总。
-    if user.role == "captain":
-        query = query.where(or_(participant, target.id.is_not(None)))
-    else:
-        query = query.where(or_(participant, TaskProgress.shared_department.in_(departments)))
+    query = query.where(or_(participant, TaskProgress.shared_department.in_(departments),
+                            Task.sequence.in_(managed_sequences(db, user))))
     today = datetime.now(timezone(timedelta(hours=8))).date()
     summary = {}
     cards = []
-    for task, progress, target_id, target_name, owner_name in db.execute(query):
+    for task, progress, target_id, target_name, owner_name, managed in db.execute(query):
         involved = user.id in (task.owner_id, target_id)
         shared = bool(progress and progress.shared_department)
         stage = task_stage(task, progress)
         overdue = not task.done and task.due < today
-        if user.role == "captain" and target_id is not None:
+        if managed:
             group = summary.setdefault(task.group, dict(group=task.group, total=0, done=0, review=0, overdue=0))
             group["total"] += 1
             group["done"] += task.done
             group["review"] += stage == "review"
             group["overdue"] += overdue
-        if involved or shared:
+        if involved or shared or managed:
             cards.append(dict(
-                id=task.id, owner_id=task.owner_id, participant=involved, shared=shared,
+                id=task.id, owner_id=task.owner_id, participant=involved, managed=managed, shared=shared,
                 title=task.title, group=task.group, priority=task.priority, due=task.due,
                 stage=stage, overdue=overdue, responsible=target_name or owner_name,
                 assigned=target_id is not None,
             ))
     result = {"cards": cards}
-    if user.role == "captain":
+    if user.role in ("captain", "leader"):
         result["summary"] = list(summary.values())
     return result
 
 
-def entries_for(user, owner_id, task_id):
+def require_task(db, user, owner_id, task_id):
+    task = task_snapshot(db, Task.owner_id == owner_id, Task.id == task_id)
+    if not task or db.get(User, owner_id).tenant_key != user.tenant_key or (
+        user.id not in (owner_id, task.assignee_id) and not can_manage(db, user, task)
+    ):
+        raise HTTPException(404, "任务不存在或已撤回")
+    return task
+
+
+def entries_for(db, user, owner_id, task_id):
+    task = require_task(db, user, owner_id, task_id)
     # 重新分配后，新负责人只能看到自己参与期间的记录。
     query = (
         select(TaskEntry, User.name).join(User, User.id == TaskEntry.author_id)
         .join(Task, Task.sequence == TaskEntry.task_sequence)
         .where(Task.owner_id == owner_id, Task.id == task_id, User.tenant_key == user.tenant_key)
     )
-    if user.id != owner_id:
-        query = query.join(Assignment, Assignment.task_sequence == Task.sequence).where(
-            Assignment.assignee_id == user.id, TaskEntry.assignee_id == user.id,
-        )
+    if task.assignee_id == user.id:
+        query = query.where(TaskEntry.assignee_id == user.id)
+    elif user.id != owner_id:
+        query = query.where(TaskEntry.assignee_id.is_not(None))
     return query
 
 
-def next_stage(kind, current, before, user):
+def next_stage(db, kind, current, before, user):
     if kind == "comment":
         return current
     worker = before.assignee_id or before.owner_id
     if kind in ("start", "submit") and user.id != worker:
         raise HTTPException(403, "只有负责人可以开始任务和提交成果。")
-    if kind in ("approve", "return", "reopen") and user.id != before.owner_id:
-        raise HTTPException(403, "只有分配人可以验收、退回或重开任务。")
+    if kind in ("approve", "return", "reopen"):
+        if not can_manage(db, user, before):
+            raise HTTPException(403, "没有验收、退回或重开此任务的权限。")
+        if kind != "return" and linked_request(db, before.sequence):
+            raise HTTPException(409, "请在跨组需求中统一验收。")
     transitions = {
         ("todo", "start"): "doing",
         ("doing", "submit"): "review" if before.assignee_id else "done",
@@ -125,6 +137,18 @@ def next_stage(kind, current, before, user):
     return stage
 
 
+def read_attachment(file):
+    filename = content = None
+    if file:
+        filename = (file.filename or "").replace("\\", "/").split("/")[-1].strip()
+        content = file.file.read(MAX_FILE + 1)
+        if len(content) > MAX_FILE:
+            raise HTTPException(413, "单个附件不能超过 8 MB。")
+        if not content or not filename or len(filename) > 180 or not filename.isprintable():
+            raise HTTPException(422, "请检查文件名和文件内容。")
+    return filename, content
+
+
 def collaboration_router(session, current_user):
     router = APIRouter(prefix="/api/tasks")
 
@@ -134,17 +158,14 @@ def collaboration_router(session, current_user):
 
     @router.get("/{owner_id}/{task_id}/entries")
     def history(owner_id: OwnerId, task_id: UUID, user: User = Depends(current_user), db: Session = Depends(session)):
-        task = task_snapshot(db, Task.owner_id == owner_id, Task.id == task_id)
-        if not task or user.id not in (owner_id, task.assignee_id):
-            raise HTTPException(404, "任务不存在或已撤回")
-        query = entries_for(user, owner_id, task_id).order_by(TaskEntry.created_at)
+        query = entries_for(db, user, owner_id, task_id).order_by(TaskEntry.created_at)
         return [dict(id=item.id, author=name, kind=item.kind, text=item.text, filename=item.filename,
                      time=int(item.created_at * 1000)) for item, name in db.execute(query)]
 
     @router.get("/{owner_id}/{task_id}/entries/{entry_id}/file")
     def download(owner_id: OwnerId, task_id: UUID, entry_id: UUID,
                  user: User = Depends(current_user), db: Session = Depends(session)):
-        query = entries_for(user, owner_id, task_id).where(TaskEntry.id == entry_id)
+        query = entries_for(db, user, owner_id, task_id).where(TaskEntry.id == entry_id)
         row = db.execute(query.with_only_columns(TaskEntry.filename, TaskEntry.content)).one_or_none()
         if not row or not row.filename:
             raise HTTPException(404, "附件不存在或已撤回")
@@ -159,22 +180,11 @@ def collaboration_router(session, current_user):
              text: Annotated[str, Form(max_length=4000)] = "", file: UploadFile | None = None,
              user: User = Depends(current_user), db: Session = Depends(session)):
         text = text.strip()
-        filename = content = None
-        if file:
-            filename = (file.filename or "").replace("\\", "/").split("/")[-1].strip()
-            content = file.file.read(MAX_FILE + 1)
-            if len(content) > MAX_FILE:
-                raise HTTPException(413, "单个附件不能超过 8 MB。")
-            if not content or not filename or len(filename) > 180 or not filename.isprintable():
-                raise HTTPException(422, "请检查文件名和文件内容。")
+        filename, content = read_attachment(file)
         if kind in ("comment", "submit", "return") and not (text or content):
             raise HTTPException(422, "请填写说明或添加附件。")
 
-        # 先获得写锁再核对版本和分配关系，保证并发验收、改派和重复上传的一致性。
-        db.execute(update(Task).where(Task.owner_id == owner_id, Task.id == task_id).values(version=Task.version))
-        before = task_snapshot(db, Task.owner_id == owner_id, Task.id == task_id)
-        if not before or user.id not in (owner_id, before.assignee_id):
-            raise HTTPException(404, "任务不存在或已撤回")
+        before = require_task(db, user, owner_id, task_id)
         previous = db.get(TaskEntry, request_id)
         if previous:
             if (previous.author_id, previous.task_sequence, previous.kind, previous.text, previous.filename,
@@ -185,7 +195,7 @@ def collaboration_router(session, current_user):
         if version != task.version:
             raise HTTPException(409, "任务已变更，请重新打开后再提交。")
         progress = db.get(TaskProgress, task.sequence)
-        stage = next_stage(kind, task_stage(task, progress), before, user)
+        stage = next_stage(db, kind, task_stage(task, progress), before, user)
         if kind != "comment":
             if not progress:
                 progress = TaskProgress(task_sequence=task.sequence)

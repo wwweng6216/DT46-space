@@ -23,7 +23,7 @@ export type Claim = {
 export function useExpenses(user: Profile, enabled: boolean) {
   const token = useAuth(state => state.token)
   return useQuery({
-    queryKey: ['expenses', user.id, user.role],
+    queryKey: ['expenses', user.id, !!user.finance, user.access_version],
     enabled: !!token && enabled,
     gcTime: 0,
     staleTime: 0,
@@ -34,6 +34,25 @@ export function useExpenses(user: Profile, enabled: boolean) {
   })
 }
 
+type PaidTotal = { month: string; group: string; cents: number }
+
+export function useExpenseSummary(user: Profile) {
+  const token = useAuth(state => state.token)
+  return useQuery({
+    queryKey: ['expense-summary', user.id, user.access_version],
+    enabled: !!token && !!user.budget,
+    gcTime: 0,
+    staleTime: 0,
+    refetchInterval: 30000,
+    queryFn: async ({ signal }) => {
+      const { data } = await api.get<PaidTotal[]>('/expenses/summary', {
+        signal, headers: { Authorization: 'Bearer ' + token },
+      })
+      return data.sort((a, b) => b.month.localeCompare(a.month))
+    },
+  })
+}
+
 export function amountInCents(value: string) {
   if (!/^\d{1,7}(\.\d{1,2})?$/.test(value)) return null
   const [yuan, fraction = ''] = value.split('.')
@@ -41,7 +60,7 @@ export function amountInCents(value: string) {
 }
 
 export function expenseTotals(rows: Pick<Claim, 'paid_at' | 'group' | 'cents'>[]) {
-  const totals = new Map<string, { month: string; group: string; cents: number }>()
+  const totals = new Map<string, PaidTotal>()
   for (const { paid_at, group, cents } of rows) {
     if (!paid_at) continue
     const month = paid_at.slice(0, 7)

@@ -19,6 +19,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 from app.core.database import Base
 from app.modules.inbox import Activity, ExpenseNotice, Notification, next_activity_id
 from app.modules.tasks import check_group
+from app.modules.users.access import grants
 from app.modules.users.models import DirectoryMember, User
 
 STATUS = {"pending": "待审核", "approved": "已通过", "rejected": "已驳回", "paid": "已打款"}
@@ -64,7 +65,7 @@ def visible(user):
     query = select(Expense, Expense.invoice.is_not(None), Expense.payment.is_not(None)).where(
         Expense.tenant_key == user.tenant_key,
     )
-    if user.role not in ("finance", "captain"):
+    if not grants(user).finance:
         query = query.where(Expense.applicant_id == user.id)
     return query.order_by(Expense.created_at.desc())
 
@@ -157,19 +158,27 @@ def expense_router(session, current_user, notifications_enabled):
 
     def member(user: User = Depends(current_user), db: Session = Depends(session)):
         if not user.active or not db.get(DirectoryMember, user.id):
-            raise HTTPException(403, "请联系队长同步战队成员")
+            raise HTTPException(403, "请联系管理员同步战队成员")
         return user
 
     def finance(user: User = Depends(member)):
-        if user.role not in ("captain", "finance"):
-            raise HTTPException(403, "仅队长和财务可操作")
+        if not grants(user).finance:
+            raise HTTPException(403, "需要财务权限")
         return user
 
-    def reviewer(user: User = Depends(current_user), db: Session = Depends(session)):
-        # 在写锁内重查角色。并发审批或撤销权限时，以先提交的变更为准。
-        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        db.refresh(user)
-        return finance(member(user, db))
+    @router.get("/summary")
+    def summary(response: Response, user: User = Depends(member), db: Session = Depends(session)):
+        access = grants(user)
+        if not (access.finance or access.budget):
+            raise HTTPException(403, "需要预算查看权限")
+        response.headers.update(PRIVATE)
+        totals = defaultdict(int)
+        rows = select(Expense.paid_at, Expense.group, Expense.cents).where(
+            Expense.tenant_key == user.tenant_key, Expense.status == "paid", Expense.paid_at.is_not(None),
+        )
+        for paid_at, group, cents in db.execute(rows):
+            totals[timestamp(paid_at)[:7], group] += cents
+        return [dict(month=month, group=group, cents=cents) for (month, group), cents in sorted(totals.items())]
 
     @router.get("")
     def listing(response: Response, user: User = Depends(member), db: Session = Depends(session)):
@@ -227,13 +236,13 @@ def expense_router(session, current_user, notifications_enabled):
         return result
 
     @router.post("/{expense_id}")
-    def decide(expense_id: UUID, body: Decision, user: User = Depends(reviewer), db: Session = Depends(session)):
+    def decide(expense_id: UUID, body: Decision, user: User = Depends(finance), db: Session = Depends(session)):
         row = db.execute(visible(user).where(Expense.id == expense_id)).one_or_none()
         if not row:
             raise HTTPException(404, "报销单不存在")
         item, invoice, payment = row
         if item.applicant_id == user.id:
-            raise HTTPException(403, "请由其他财务或队长处理自己的报销")
+            raise HTTPException(403, "请由其他财务人员处理自己的报销")
         paying = body.action == "pay"
         if item.status != ("approved" if paying else "pending"):
             raise HTTPException(409, "报销状态已变化，请刷新后核对")

@@ -17,6 +17,7 @@ class User(Base):
     avatar_url: Mapped[str] = mapped_column(default="")
     role: Mapped[str] = mapped_column(default="member")
     active: Mapped[bool] = mapped_column(default=True)
+    access: Mapped["MemberAccess | None"] = relationship("MemberAccess", lazy="selectin")
     departments: Mapped[list["Department"]] = relationship(
         secondary="department_members", viewonly=True, order_by="Department.name"
     )

@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom'
 import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Download, Paperclip, Pencil, X } from 'lucide-react'
@@ -63,6 +64,7 @@ export function TaskDetail({ task, userId, close, edit }: Props) {
         client.invalidateQueries({ queryKey: key }),
         client.invalidateQueries({ queryKey: ['tasks', userId] }),
         client.invalidateQueries({ queryKey: ['board', userId] }),
+        client.invalidateQueries({ queryKey: ['requests', userId] }),
         client.invalidateQueries({ queryKey: ['feed', userId] }),
       ])
       if (kind !== 'comment') close()
@@ -83,7 +85,7 @@ export function TaskDetail({ task, userId, close, edit }: Props) {
     <Modal title="任务详情" close={() => !send.isPending && close()}>
       <div className="flex items-center justify-between gap-2">
         <span className={'stage-label stage-' + stage}>{stages[stage]}</span>
-        {!task.sender_id && (
+        {!task.request_id && (task.can_manage ?? !task.sender_id) && (
           <Button variant="ghost" className="h-8 px-2" disabled={send.isPending} onClick={edit}>
             <Pencil size={14} /> 编辑任务
           </Button>
@@ -92,15 +94,19 @@ export function TaskDetail({ task, userId, close, edit }: Props) {
       <h3 className="mt-3 text-lg font-semibold break-all">{task.title}</h3>
       <p className="mt-2 text-sm text-slate-500">{task.group} · {task.priority}优先级 · 截止 {task.due}</p>
       <p className="mt-1 text-sm text-slate-500">
-        {task.sender_id ? '来自 ' + task.assigned_by : '负责人 ' + (task.assignee_name ?? '本人')}
+        {task.sender_id && '来自 ' + task.assigned_by + ' · '}负责人 {task.assignee_name ?? '本人'}
         {task.shared && ' · 小组可见任务卡片'}
       </p>
+      {task.request_id && (
+        <Link className="mt-3 inline-block text-sm text-brand" onClick={close}
+          to={'/tasks?view=requests&request=' + task.request_id}>查看跨组需求与统一验收 →</Link>
+      )}
       <section className="task-history">
         <h3 className="font-semibold">协作记录</h3>
         {history.isLoading && <p role="status">加载中…</p>}
         {history.isError && <p role="alert">{errorMessage(history.error)}</p>}
         {history.data?.length === 0 && <p>暂无记录</p>}
-        {history.data?.map((entry) => (
+        {!history.isError && history.data?.map((entry) => (
           <article key={entry.id}>
             <div className="flex flex-wrap items-center gap-2">
               <strong>{entry.author}</strong>

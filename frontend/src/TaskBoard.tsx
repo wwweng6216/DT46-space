@@ -9,6 +9,7 @@ type Card = Pick<Task, 'id' | 'title' | 'group' | 'priority' | 'due'> & {
   owner_id: number
   assigned: boolean
   participant: boolean
+  managed: boolean
   shared: boolean
   responsible: string
   stage: Stage
@@ -18,18 +19,16 @@ type Summary = { group: string; done: number; total: number; review: number; ove
 type Board = { cards: Card[]; summary?: Summary[] }
 type Props = {
   userId: number
-  refresh: () => Promise<Task[] | undefined>
   groups: GroupRow[]
   group: string
   select: (group: string) => void
   showList: () => void
-  open: (task: Task) => void
+  open: (ownerId: number, id: string) => void
 }
 
-export function TaskBoard({ userId, refresh, groups, group, select, showList, open }: Props) {
+export function TaskBoard({ userId, groups, group, select, showList, open }: Props) {
   const token = useAuth((state) => state.token)
   const [overdue, setOverdue] = useState(false)
-  const [missing, setMissing] = useState(false)
   const board = useQuery({
     queryKey: ['board', userId],
     staleTime: 0,
@@ -41,13 +40,6 @@ export function TaskBoard({ userId, refresh, groups, group, select, showList, op
   const scope = taskGroupScope(groups, group)
   const cards = board.data?.cards.filter((card) => (!group || scope.has(card.group)) && (!overdue || card.overdue)) ?? []
   const summary = board.data?.summary
-  async function openCard(card: Card) {
-    const tasks = await refresh()
-    const task = tasks?.find((item) => item.id === card.id && (item.sender_id ?? userId) === card.owner_id)
-    setMissing(!task)
-    if (task) open(task)
-    else void board.refetch()
-  }
   return (
     <section className="board">
       <div className="board-toolbar">
@@ -63,7 +55,6 @@ export function TaskBoard({ userId, refresh, groups, group, select, showList, op
       </div>
       {board.isLoading && <p role="status">正在加载看板…</p>}
       {board.isError && <p role="alert">{errorMessage(board.error)}</p>}
-      {missing && <p role="alert">任务刚刚发生变更，请刷新后查看。</p>}
       {board.data && (
         <div className="board-lanes">
           {(Object.keys(stages) as Stage[]).map((stage) => {
@@ -73,7 +64,7 @@ export function TaskBoard({ userId, refresh, groups, group, select, showList, op
                 <h3><i />{stages[stage]} <span>{items.length}</span></h3>
                 {items.map((card) => (
                   <button className="board-card" key={card.owner_id + '/' + card.id}
-                    disabled={!card.participant} onClick={() => openCard(card)}>
+                    disabled={!card.participant && !card.managed} onClick={() => open(card.owner_id, card.id)}>
                     <span className="flex items-center gap-2">
                       <span className="truncate">{card.group}</span>
                       {!card.assigned && <span>个人</span>}
@@ -97,7 +88,7 @@ export function TaskBoard({ userId, refresh, groups, group, select, showList, op
       )}
       {summary && (
         <section className="panel listing board-summary">
-          <div className="section-head"><h2>各组分配进度</h2><span>队长视图</span></div>
+          <div className="section-head"><h2>各组分配进度</h2><span>管理范围内</span></div>
           {!summary.length && <p className="pb-4 text-sm text-slate-500">暂无已分配任务</p>}
           {summary.map((row) => (
             <button key={row.group} onClick={() => { select(row.group); setOverdue(false) }}>

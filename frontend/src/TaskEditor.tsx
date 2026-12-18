@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
+import { filterRoster, flattenGroups } from './groups'
 import type { Profile } from './auth'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
@@ -7,7 +9,7 @@ import { TaskDetail } from './TaskDetail'
 
 type EditorProps = {
   task?: Task
-  userId: number
+  user: Profile
   members?: Profile[]
   groups: string[]
   group: string
@@ -17,14 +19,24 @@ type EditorProps = {
   close: () => void
 }
 
-export function TaskEditor({ task, userId, members, groups, group, save, busy, error, close }: EditorProps) {
+export function TaskEditor({ task, user, members, groups, group, save, busy, error, close }: EditorProps) {
   const [title, setTitle] = useState(task?.title ?? '')
   const [id] = useState(() => task?.id ?? crypto.randomUUID())
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [editing, setEditing] = useState(false)
   const [assignee, setAssignee] = useState(task?.assignee_id?.toString() ?? '')
+  const [selected, setSelected] = useState(task?.group ?? group)
+  const tree = flattenGroups(user.group_tree ?? [])
+  const department = tree.find(row => row.name === selected)
+  const external = user.role === 'leader' && (!department || !user.scope?.includes(department.id))
+  const eligible = members?.filter(member => member.id !== task?.sender_id) ?? []
+  const options = user.role === 'leader'
+    ? department && (!external || user.cross_assign) ? filterRoster(eligible, tree, department.id) : []
+    : eligible
+  const unavailable = assignee && !options.some(member => member.id === Number(assignee))
+  const invalid = !!unavailable && (selected !== task?.group || Number(assignee) !== task?.assignee_id)
   if (task?.version && !editing) {
-    return <TaskDetail task={task} userId={userId} close={close} edit={() => setEditing(true)} />
+    return <TaskDetail task={task} userId={user.id} close={close} edit={() => setEditing(true)} />
   }
   return (
     <Modal title={task ? '编辑任务' : '新建任务'} close={() => !busy && close()}>
@@ -33,14 +45,15 @@ export function TaskEditor({ task, userId, members, groups, group, save, busy, e
         onSubmit={(event) => {
           event.preventDefault()
           const fields = new FormData(event.currentTarget)
-          if (busy || confirmDelete || !title.trim()) return
+          if (busy || invalid || confirmDelete || !title.trim()) return
           save({
             id,
             version: task?.version,
-            assignee_id: members ? Number(fields.get('assignee')) || null : undefined,
+            sender_id: task?.sender_id,
+            assignee_id: members ? Number(assignee) || null : undefined,
             shared: members ? fields.has('shared') : undefined,
             title: title.trim(),
-            group: String(fields.get('group')),
+            group: selected,
             due: String(fields.get('due')),
             priority: String(fields.get('priority')),
             done: task?.done ?? false,
@@ -59,34 +72,16 @@ export function TaskEditor({ task, userId, members, groups, group, save, busy, e
             placeholder="输入任务名称"
           />
         </label>
-        {members && (
-          <label>
-            负责人
-            <select name="assignee" disabled={busy || confirmDelete} value={assignee}
-              onChange={(event) => setAssignee(event.target.value)}>
-              <option value="">本人（个人任务）</option>
-              {task?.assignee_id && !members.some((member) => member.id === task.assignee_id) && (
-                <option value={task.assignee_id}>{task.assignee_name}（请重新选择）</option>
-              )}
-              {members.map((member) => (
-                <option key={member.id} value={member.id}>
-                  {[member.name, ...(member.departments ?? []), '#' + member.id].join(' · ')}
-                </option>
-              ))}
-            </select>
-            {!members.length && <span className="mt-2 block text-xs text-slate-500">在「战队成员」同步其他队员后即可分配。</span>}
-          </label>
-        )}
-        {members && assignee && (
-          <label className="share-choice">
-            <input type="checkbox" name="shared" disabled={busy || confirmDelete} defaultChecked={task?.shared} />
-            在所属小组公开任务卡片
-          </label>
+        {!task && members && (
+          <Link className="text-sm text-brand" to="/tasks?view=requests&create=1" onClick={close}>
+            发起跨组需求，由接收组安排负责人 →
+          </Link>
         )}
         <div className="grid grid-cols-2 gap-4">
           <label>
             所属小组
-            <select name="group" disabled={busy || confirmDelete} defaultValue={task?.group || group}>
+            <select name="group" disabled={busy || confirmDelete || !!task?.sender_id} value={selected}
+              onChange={event => setSelected(event.target.value)}>
               {task && !groups.includes(task.group) && <option value={task.group}>{task.group}（历史）</option>}
               {groups.map((value) => (
                 <option key={value}>{value}</option>
@@ -102,6 +97,34 @@ export function TaskEditor({ task, userId, members, groups, group, save, busy, e
             </select>
           </label>
         </div>
+        {members && (
+          <label>
+            负责人
+            <select name="assignee" disabled={busy || confirmDelete} value={assignee}
+              onChange={(event) => setAssignee(event.target.value)}>
+              {!task?.sender_id && <option value="">本人（个人任务）</option>}
+              {unavailable && (
+                <option value={assignee} disabled>{invalid ? '请重新选择负责人' : task?.assignee_name}</option>
+              )}
+              {options.map((member) => (
+                <option key={member.id} value={member.id}>
+                  {[member.name, ...(member.departments ?? []), '#' + member.id].join(' · ')}
+                </option>
+              ))}
+            </select>
+            {external && !user.cross_assign ? (
+              <span className="mt-2 block text-xs text-slate-500">当前小组在管理范围外，可切换所属小组或发起跨组需求。</span>
+            ) : !options.length ? (
+              <span className="mt-2 block text-xs text-slate-500">该组暂无可分配的其他队员。</span>
+            ) : external && assignee && <span className="mt-2 block text-xs text-slate-500">跨组派发将通知接收组组长。</span>}
+          </label>
+        )}
+        {members && assignee && (
+          <label className="share-choice">
+            <input type="checkbox" name="shared" disabled={busy || confirmDelete} defaultChecked={task?.shared} />
+            在所属小组公开任务卡片
+          </label>
+        )}
         <label>
           截止日期
           <input
@@ -136,7 +159,7 @@ export function TaskEditor({ task, userId, members, groups, group, save, busy, e
               </Button>
             )}
             <Button type="button" variant="outline" disabled={busy} onClick={close}>取消</Button>
-            <Button disabled={busy || !title.trim()}>{busy ? '保存中…' : task ? '保存修改' : '创建任务'}</Button>
+            <Button disabled={busy || invalid || !title.trim()}>{busy ? '保存中…' : task ? '保存修改' : '创建任务'}</Button>
           </div>
         )}
       </form>

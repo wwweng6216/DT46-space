@@ -7,6 +7,13 @@ export type Profile = {
   name: string
   avatar_url: string
   role: string
+  finance?: boolean
+  budget?: boolean
+  cross_assign?: boolean
+  manage_members?: boolean
+  managed_groups?: string[]
+  scope?: string[]
+  access_version?: number
   departments?: string[]
   department_ids?: string[]
   group_tree?: Group[]

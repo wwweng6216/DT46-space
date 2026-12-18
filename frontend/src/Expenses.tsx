@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
 import { ChevronRight, Download, FileText, ReceiptText } from 'lucide-react'
 import { api, errorMessage, useAuth, type Profile } from './auth'
-import { amountInCents, expenseTotals, statuses, type Claim, type useExpenses } from './expenses'
+import { amountInCents, expenseTotals, statuses, useExpenseSummary, type Claim, type useExpenses } from './expenses'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
 
@@ -181,6 +181,24 @@ function ClaimDetail({ item, review, decide, busy }: {
   )
 }
 
+function BudgetSummary({ user }: { user: Profile }) {
+  const summary = useExpenseSummary(user)
+  return (
+    <details className="claim-totals mt-5 max-h-72 overflow-auto rounded-xl bg-slate-50 p-4" open>
+      <summary className="font-medium">战队预算 · 按打款月份和小组汇总</summary>
+      {summary.isLoading && <p className="mt-2" role="status">正在加载汇总…</p>}
+      {summary.isError && <p className="mt-2" role="alert">{errorMessage(summary.error)} <button
+        className="text-brand" onClick={() => summary.refetch()}>重试</button></p>}
+      {summary.isSuccess && !summary.data.length && <p className="mt-2">暂无打款记录</p>}
+      {summary.isSuccess && summary.data.map(row => (
+        <div key={row.month + row.group}>
+          <span className="break-all">{row.month}　{row.group}</span><strong>{money(row.cents)}</strong>
+        </div>
+      ))}
+    </details>
+  )
+}
+
 type Props = { user: Profile; groups: string[]; list: ReturnType<typeof useExpenses> }
 
 export default function Expenses({ user, groups, list }: Props) {
@@ -188,7 +206,7 @@ export default function Expenses({ user, groups, list }: Props) {
   const client = useQueryClient()
   const token = useAuth(state => state.token)
   const headers = { Authorization: 'Bearer ' + token }
-  const finance = user.role === 'captain' || user.role === 'finance'
+  const finance = !!user.finance
   const status = params.get('status') || ''
   const group = params.get('team') || ''
   const month = params.get('month') || ''
@@ -221,6 +239,7 @@ export default function Expenses({ user, groups, list }: Props) {
     },
     async onSuccess(item) {
       await list.refetch()
+      if (item.status === 'paid') void client.invalidateQueries({ queryKey: ['expense-summary', user.id] })
       void client.invalidateQueries({ queryKey: ['feed', user.id] })
       setMessage(item.title + ' · ' + statuses[item.status])
       const next = id === 'new' ? new URLSearchParams() : new URLSearchParams(params)
@@ -243,6 +262,7 @@ export default function Expenses({ user, groups, list }: Props) {
   })
   return (
     <section className="panel listing claims">
+      {user.budget && <BudgetSummary user={user} />}
       <div className="flex flex-wrap items-center justify-between gap-2 py-5">
         <h2 className="text-lg font-semibold">{finance ? '战队报销' : '我的报销'}</h2>
         {finance && <Button variant="outline" disabled={download.isPending || !filtered.length}
@@ -281,7 +301,7 @@ export default function Expenses({ user, groups, list }: Props) {
           ))}
         </div>
         {totals.length > 0 && <details className="claim-totals">
-          <summary>按打款月份和小组汇总</summary>
+          <summary>筛选结果 · 按打款月份和小组汇总</summary>
           {totals.map(row => <div key={row.month + row.group}>
             <span>{row.month}　{row.group}</span><strong>{money(row.cents)}</strong>
           </div>)}

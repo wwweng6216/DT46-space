@@ -1,12 +1,13 @@
 from threading import Lock
 
 from fastapi import HTTPException
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.integrations.feishu import fetch_directory
+from app.modules.users.access import audit, grants
 from app.modules.users.models import Department, DepartmentMember, DepartmentParent, DirectoryMember, User
 
 _sync_lock = Lock()
@@ -19,14 +20,26 @@ def sync_directory(db: Session, settings: Settings, captain_id: int | None = Non
     try:
         directory = fetch_directory(settings)
         tenant = settings.FEISHU_TENANT_KEY
-        captains = select(User.open_id).where(User.tenant_key == tenant, User.role == "captain", User.active)
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        db.expire_all()
+        db.info.clear()
         if captain_id is not None:
-            captains = captains.where(User.id == captain_id)
+            actor = db.get(User, captain_id)
+            if not actor or not actor.active or actor.tenant_key != tenant or (
+                actor.role != "captain" and not grants(actor).manage_members
+            ):
+                raise HTTPException(403, "成员同步权限已变更")
+            audit(db, actor, "同步通讯录", f"{len(directory.users)} 名成员，{len(directory.departments)} 个小组")
+        captains = select(User.open_id).where(User.tenant_key == tenant, User.role == "captain", User.active)
         if set(db.scalars(captains)).isdisjoint(item.open_id for item in directory.users):
-            raise HTTPException(502, "通讯录未包含有效队长，请核对飞书应用可用范围。")
+            raise HTTPException(502, "通讯录未包含有效管理员，请核对飞书应用可用范围。")
 
         # 全部接口成功后才替换名单与部门关系，保留账号、角色、停用状态和历史任务。
         tenant_users = select(User.id).where(User.tenant_key == tenant)
+        db.execute(update(User).where(
+            User.tenant_key == tenant, User.id.in_(select(DirectoryMember.user_id)),
+            User.open_id.not_in([item.open_id for item in directory.users]),
+        ).values(active=False))
         db.execute(delete(DirectoryMember).where(DirectoryMember.user_id.in_(tenant_users)))
         db.execute(delete(Department).where(Department.tenant_key == tenant))
         user_ids = {}

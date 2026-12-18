@@ -6,13 +6,14 @@ import { updateTaskList, type Task } from './workspace'
 type TaskChange = { task: Task; remove: boolean }
 
 export function useMembers(user: Profile) {
-  const token = useAuth((state) => state.token)
+  const { token, preview } = useAuth()
   const client = useQueryClient()
-  const queryKey = ['members', user.id]
+  const queryKey = ['members', user.id, user.role, user.access_version]
   const headers = { Authorization: 'Bearer ' + token }
   const members = useQuery({
     queryKey,
-    enabled: user.role === 'captain' && !!token,
+    enabled: !preview && !!token,
+    gcTime: 0,
     refetchInterval: 60000,
     queryFn: async ({ signal }) => (await api.get<Profile[]>('/members', { headers, signal })).data,
   })
@@ -21,19 +22,10 @@ export function useMembers(user: Profile) {
     async onSuccess(roster) {
       await client.cancelQueries({ queryKey })
       client.setQueryData(queryKey, roster)
-      void client.invalidateQueries({ queryKey: ['profile'] })
-      void client.invalidateQueries({ queryKey: ['tasks', user.id] })
-      void client.invalidateQueries({ queryKey: ['feed', user.id] })
-      void client.invalidateQueries({ queryKey: ['board', user.id] })
+      await client.invalidateQueries({ predicate: query => query.queryKey[0] !== 'members' })
     },
   })
-  const finance = useMutation({
-    mutationFn: async (member: Profile) => {
-      await api.put('/members/' + member.id + '/finance', { enabled: member.role !== 'finance' }, { headers })
-    },
-    onSettled: () => client.invalidateQueries({ queryKey }),
-  })
-  return { members, sync, finance }
+  return { members, sync }
 }
 
 export function useTasks(userId: number, preview: boolean) {
@@ -49,20 +41,26 @@ export function useTasks(userId: number, preview: boolean) {
     queryFn: async ({ signal }) => (await api.get<Task[]>('/tasks', { headers, signal })).data,
   })
 
+  const detail = useMutation({
+    mutationFn: async ({ ownerId, id }: { ownerId: number; id: string }) =>
+      (await api.get<Task>('/tasks/' + ownerId + '/' + id, { headers })).data,
+  })
   const change = useMutation({
     async mutationFn({ task, remove }: TaskChange) {
       const { id, version, title, group, due, priority, done, assignee_id, shared } = task
+      const path = '/tasks/' + (task.sender_id ? task.sender_id + '/' : '') + id
       if (remove) {
-        await api.delete('/tasks/' + id, { headers, params: { version: task.version } })
+        await api.delete(path, { headers, params: { version: task.version } })
         return task
       }
       if (task.version === undefined) {
         return (await api.post<Task>('/tasks', task, { headers })).data
       }
       const fields = { title, group, due, priority, done, version, assignee_id, shared }
-      return (await api.put<Task>('/tasks/' + id, fields, { headers })).data
+      return (await api.put<Task>(path, fields, { headers })).data
     },
     async onSuccess(task, { remove }) {
+      if (task.sender_id) return
       await client.cancelQueries({ queryKey })
       client.setQueryData<Task[]>(queryKey, (tasks) => tasks && updateTaskList(tasks, task, remove))
     },
@@ -73,5 +71,5 @@ export function useTasks(userId: number, preview: boolean) {
     },
   })
   const invalid = axios.isAxiosError(change.error) && change.error.response?.status === 422
-  return { list, change, invalid }
+  return { list, change, invalid, detail }
 }

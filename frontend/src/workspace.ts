@@ -12,6 +12,8 @@ export type Action = 'start' | 'comment' | 'submit' | 'approve' | 'return' | 're
 export type Task = {
   id: string
   shared?: boolean
+  request_id?: string
+  can_manage?: boolean
   stage?: Stage
   version?: number
   assignee_id?: number | null
@@ -31,7 +33,9 @@ export function taskStage(task: Task): Stage {
 
 export function workflowActions(task: Task): Action[] {
   const stage = taskStage(task)
-  if (stage === 'done') return task.sender_id ? [] : ['reopen']
+  if (task.can_manage === false) return []
+  if (stage === 'done') return task.request_id || (task.sender_id && !task.can_manage) ? [] : ['reopen']
+  if (task.request_id && task.assignee_id) return stage === 'review' ? ['return'] : []
   if (task.assignee_id) return stage === 'review' ? ['approve', 'return'] : []
   if (stage === 'todo') return ['start']
   return stage === 'doing' ? ['submit'] : []
@@ -39,6 +43,8 @@ export function workflowActions(task: Task): Action[] {
 export type Activity = {
   id: string
   expense_id?: string
+  request_id?: string
+  can_purge?: boolean
   thread_id?: string
   count?: number
   text?: string

@@ -218,6 +218,63 @@ class ServerTests(unittest.TestCase):
                 return client.get("/api/members", headers=headers)
             return client.post("/api/members/sync", headers=headers)
 
+    def test_legacy_finance_migration_and_departure(self):
+        from app.integrations.feishu import FeishuDirectory, FeishuUser
+
+        with self.client() as client:
+            admin = self.captain(client)
+            member = self.auth(client, "ou_456")
+            self.sync_directory(client, admin).raise_for_status()
+            with closing(sqlite3.connect(self.db)) as db:
+                db.execute("UPDATE users SET role='finance' WHERE open_id='ou_456'")
+                db.commit()
+        for _ in range(2):
+            with self.client() as client:
+                profile = client.get("/api/users/me", headers=member).json()
+                self.assertEqual(profile["role"], "member")
+                self.assertTrue(profile["finance"])
+                self.assertTrue(client.get("/api/users/me", headers=admin).json()["finance"])
+        with self.client() as client:
+            identity = FeishuUser(tenant_key="school", open_id="ou_123", name="小明")
+            remaining = FeishuDirectory(users=[identity], departments={}, parents={}, members={})
+            with patch("app.modules.users.directory.fetch_directory", return_value=remaining):
+                client.post("/api/members/sync", headers=admin).raise_for_status()
+            self.assertEqual(client.get("/api/users/me", headers=member).status_code, 403)
+            self.assertEqual(self.login(client, open_id="ou_456").status_code, 403)
+
+    def test_access_versions_hierarchy_and_last_admin(self):
+        with self.client() as client:
+            admin = self.captain(client)
+            other = self.auth(client, "ou_456")
+            self.sync_directory(client, admin).raise_for_status()
+            me = client.get("/api/users/me", headers=admin).json()
+            groups = {row["name"]: row["id"] for row in me["group_tree"]}
+            member = client.get("/api/users/me", headers=other).json()
+            roster = client.get("/api/members", headers=other).json()
+            self.assertEqual(len(roster), 2)
+            self.assertNotIn("finance", next(row for row in roster if row["id"] == me["id"]))
+            url = f"/api/members/{member['id']}/access"
+            change = dict(role="leader", managed_groups=[groups["算法组"]], finance=False,
+                          budget=True, cross_assign=False, manage_members=True, access_version=0)
+            self.assertEqual(client.put(url, headers=other, json=change).status_code, 403)
+            self.assertEqual(client.put(url, headers=admin, json=change).status_code, 204)
+            self.assertEqual(client.put(url, headers=admin, json=change).status_code, 409)
+            self.sync_directory(client, other, moved=True).raise_for_status()
+            leader = client.get("/api/users/me", headers=other).json()
+            self.assertCountEqual(leader["scope"], groups.values())
+            self.assertEqual(client.get("/api/expenses/summary", headers=other).json(), [])
+            self.assertEqual(client.get("/api/expenses/export", headers=other).status_code, 403)
+            self.assertEqual(client.get("/api/members/audit", headers=other).status_code, 403)
+            self_url = f"/api/members/{me['id']}/access"
+            self.assertEqual(client.put(self_url, headers=admin, json=change).status_code, 409)
+            change.update(role="captain", managed_groups=[], access_version=1)
+            client.put(url, headers=admin, json=change).raise_for_status()
+            self.assertEqual(client.get("/api/expenses/export", headers=other).status_code, 403)
+            change.update(role="member", access_version=0)
+            client.put(self_url, headers=other, json=change).raise_for_status()
+            self.assertEqual(client.put(url, headers=admin, json=change).status_code, 403)
+            self.assertGreaterEqual(len(client.get("/api/members/audit", headers=other).json()), 3)
+
     def test_directory_changes_update_profiles_and_preserve_existing_tasks(self):
         with self.client() as client:
             captain = self.captain(client)

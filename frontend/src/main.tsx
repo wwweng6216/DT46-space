@@ -106,7 +106,15 @@ function Home() {
   const navigate = useNavigate()
   const profile = useQuery({
     queryKey: ['profile', token],
-    queryFn: () => getProfile(token!),
+    async queryFn({ queryKey }) {
+      const user = await getProfile(token!)
+      const previous = client.getQueryData<typeof user>(queryKey)
+      if (previous && accessKey(previous) !== accessKey(user)) {
+        // 权限或部门变更后重新获取看板、需求、成员和报销数据。
+        client.removeQueries({ predicate: query => query.queryKey[0] !== 'profile' })
+      }
+      return user
+    },
     enabled: !!token,
     refetchInterval: 60000,
   })
@@ -144,7 +152,11 @@ function Home() {
         <LoaderCircle className="mx-auto animate-spin" aria-label="读取个人信息" />
       </LoginFrame>
     )
-  return <Workspace key={profile.data.id} preview={false} user={profile.data} logout={logout} />
+  return <Workspace key={accessKey(profile.data)} preview={false} user={profile.data} logout={logout} />
+}
+
+function accessKey(user: Awaited<ReturnType<typeof getProfile>>) {
+  return JSON.stringify([user.id, user.role, user.access_version, user.scope, user.department_ids])
 }
 
 createRoot(document.getElementById('root')!).render(
