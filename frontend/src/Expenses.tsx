@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
 import { ChevronRight, Download, FileText, ReceiptText } from 'lucide-react'
 import { api, errorMessage, useAuth, type Profile } from './auth'
-import { amountInCents, expenseTotals, statuses, useExpenseSummary, type Claim, type InvoiceFields, type useExpenses } from './expenses'
+import { amountInCents, expenseTotals, invoiceEdit, statuses, useExpenseSummary, type Claim, type InvoiceFields, type useExpenses } from './expenses'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
 
@@ -12,29 +12,21 @@ const money = (cents: number) => '¥' + (cents / 100).toLocaleString('zh-CN', {
 })
 const colors = { pending: 'color-2', approved: 'color-0', rejected: 'late', paid: 'color-1' }
 const evidence = { invoice: '发票', payment: '付款截图' }
-const sources = { pdf: '已从 PDF 识别', manual: '财务手动填写', none: '未能读取发票文本' }
-type InvoiceBody = {
-  number?: string
-  issued_on?: string
-  buyer_name?: string
-  buyer_tax_id?: string
-  seller_name?: string
-  seller_tax_id?: string
-  item_name?: string
-  unit_price?: string
-  total?: string
-}
+const sources = { pdf: '已从 PDF 识别', manual: '已手动填写', none: '未识别到发票字段' }
+type InvoiceBody = ReturnType<typeof invoiceEdit>
+const decimal = (value?: number | null) => value == null ? '' : (value / 100).toFixed(2)
+const moneyPattern = '-?[0-9]{1,9}([.][0-9]{1,2})?'
 const actions = { approve: '审核通过', reject: '驳回申请', pay: '标记已打款' }
 type Decision = keyof typeof actions
 
-function Evidence({ id, kind }: { id: string; kind: keyof typeof evidence }) {
+function Evidence({ id, version, kind }: { id: string; version: number; kind: keyof typeof evidence }) {
   const token = useAuth(state => state.token)
   const [url, setUrl] = useState('')
   const file = useQuery({
-    queryKey: ['evidence', id, kind],
+    queryKey: ['evidence', id, kind, version],
     gcTime: 0,
     queryFn: async ({ signal }) => (await api.get<Blob>('/expenses/' + id + '/' + kind, {
-      responseType: 'blob', signal, headers: { Authorization: 'Bearer ' + token },
+      responseType: 'blob', params: { version }, signal, headers: { Authorization: 'Bearer ' + token },
     })).data,
   })
   useEffect(() => {
@@ -69,34 +61,49 @@ function Evidence({ id, kind }: { id: string; kind: keyof typeof evidence }) {
 function InvoiceForm({ fields, submit, busy, cancel }: {
   fields: InvoiceFields | null; submit: (body: InvoiceBody) => void; busy: boolean; cancel: () => void
 }) {
-  const item = fields?.items.find(line => line.name)
+  const [rowCount, setRowCount] = useState(fields?.items.length || 1)
   return (
     <form className="grid gap-3" onSubmit={event => {
       event.preventDefault()
-      const body: InvoiceBody = {}
-      for (const [key, value] of new FormData(event.currentTarget).entries()) {
-        const text = String(value).trim()
-        if (text) body[key as keyof InvoiceBody] = text
-      }
-      submit(body)
+      submit(invoiceEdit(new FormData(event.currentTarget)))
     }}>
       <div className="grid grid-cols-2 gap-3">
         <label>发票号码<input name="number" maxLength={40} defaultValue={fields?.number ?? ''} /></label>
         <label>开票日期<input name="issued_on" type="date" max="9999-12-31" defaultValue={fields?.issued_on ?? ''} /></label>
       </div>
       <div className="grid grid-cols-2 gap-3">
-        <label>购买方<input name="buyer_name" maxLength={120} defaultValue={fields?.buyer_name ?? ''} /></label>
+        <label>购买方<input name="buyer_name" maxLength={200} defaultValue={fields?.buyer_name ?? ''} /></label>
         <label>购买方税号<input name="buyer_tax_id" maxLength={40} defaultValue={fields?.buyer_tax_id ?? ''} /></label>
       </div>
       <div className="grid grid-cols-2 gap-3">
-        <label>销售方<input name="seller_name" maxLength={120} defaultValue={fields?.seller_name ?? ''} /></label>
+        <label>销售方<input name="seller_name" maxLength={200} defaultValue={fields?.seller_name ?? ''} /></label>
         <label>销售方税号<input name="seller_tax_id" maxLength={40} defaultValue={fields?.seller_tax_id ?? ''} /></label>
       </div>
-      <div className="grid grid-cols-3 gap-3">
-        <label>项目<input name="item_name" maxLength={120} defaultValue={item?.name ?? ''} /></label>
-        <label>单价（元）<input name="unit_price" inputMode="decimal" defaultValue={item?.unit_price ?? ''} /></label>
-        <label>价税合计（元）<input name="total" inputMode="decimal"
-          defaultValue={fields?.total_cents == null ? '' : (fields.total_cents / 100).toFixed(2)} /></label>
+      {Array.from({ length: rowCount }, (_, index) => {
+        const line = fields?.items[index]
+        return (
+          <fieldset key={index} className="grid min-w-0 grid-cols-2 gap-3 border-t border-slate-200 pt-3">
+            <label>项目 {index + 1}<input name="item_name" maxLength={200} defaultValue={line?.name ?? ''} /></label>
+            <label>数量<input name="quantity" inputMode="decimal" pattern="-?[0-9]{1,15}([.][0-9]{1,15})?"
+              defaultValue={line?.quantity ?? ''} /></label>
+            <label>单价（元）<input name="unit_price" inputMode="decimal" pattern={moneyPattern}
+              defaultValue={line?.unit_price ?? ''} /></label>
+            <label>金额（元）<input name="item_amount" inputMode="decimal" pattern={moneyPattern}
+              defaultValue={line?.amount ?? ''} /></label>
+          </fieldset>
+        )
+      })}
+      {rowCount < 20 && <Button type="button" variant="outline" disabled={busy} onClick={() => setRowCount(rowCount + 1)}>
+        添加项目
+      </Button>}
+      {rowCount > 1 && <p className="text-xs text-slate-500">清空一行的所有字段即可删除该项目。</p>}
+      <div className="grid grid-cols-2 gap-3">
+        <label>不含税合计（元）<input name="amount" inputMode="decimal" pattern={moneyPattern}
+          defaultValue={decimal(fields?.amount_cents)} /></label>
+        <label>税额（元）<input name="tax" inputMode="decimal" pattern={moneyPattern}
+          defaultValue={decimal(fields?.tax_cents)} /></label>
+        <label className="col-span-2">价税合计（元）<input name="total" inputMode="decimal" pattern="[0-9]{1,9}([.][0-9]{1,2})?"
+          defaultValue={decimal(fields?.total_cents)} /></label>
       </div>
       <div className="flex justify-end gap-2">
         <Button type="button" variant="outline" disabled={busy} onClick={cancel}>取消</Button>
@@ -106,21 +113,12 @@ function InvoiceForm({ fields, submit, busy, cancel }: {
   )
 }
 
-function InvoicePanel({ item, canEdit }: { item: Claim; canEdit: boolean }) {
-  const token = useAuth(state => state.token)
-  const client = useQueryClient()
-  const [editing, setEditing] = useState(false)
+function InvoicePanel({ item, canEdit, editing, setEditing, submit, busy }: {
+  item: Claim; canEdit: boolean; editing: boolean; setEditing: (value: boolean) => void
+  submit: (body: InvoiceBody) => void; busy: boolean
+}) {
   const fields = item.invoice_fields
-  const lines = fields?.items.filter(line => line.name || line.unit_price) ?? []
-  const save = useMutation({
-    mutationFn: async (body: InvoiceBody) => (await api.put<Claim>('/expenses/' + item.id + '/invoice', body, {
-      headers: { Authorization: 'Bearer ' + token },
-    })).data,
-    async onSuccess() {
-      setEditing(false)
-      await client.invalidateQueries({ queryKey: ['expenses'] })
-    },
-  })
+  const lines = fields?.items ?? []
   return (
     <section className="invoice-fields" aria-label="发票信息">
       <div className="flex items-center justify-between gap-2">
@@ -128,17 +126,16 @@ function InvoicePanel({ item, canEdit }: { item: Claim; canEdit: boolean }) {
           {fields && <span className="ml-2 text-xs font-normal text-slate-500">{sources[fields.source]}</span>}
         </h4>
         {canEdit && !editing && (
-          <Button variant="ghost" className="h-8 shrink-0 px-2" disabled={save.isPending}
-            onClick={() => { save.reset(); setEditing(true) }}>
+          <Button variant="ghost" className="h-8 shrink-0 px-2" disabled={busy}
+            onClick={() => setEditing(true)}>
             {fields ? '修正发票信息' : '填写发票信息'}
           </Button>
         )}
       </div>
       {editing ? (
         <div className="mt-3">
-          <InvoiceForm fields={fields} submit={body => save.mutate(body)} busy={save.isPending}
+          <InvoiceForm fields={fields} submit={submit} busy={busy}
             cancel={() => setEditing(false)} />
-          {save.isError && <p className="mt-2 text-red-700" role="alert">{errorMessage(save.error)}</p>}
         </div>
       ) : fields ? (
         <dl className="mt-2 grid gap-x-4 gap-y-1 text-sm sm:grid-cols-2">
@@ -147,13 +144,19 @@ function InvoicePanel({ item, canEdit }: { item: Claim; canEdit: boolean }) {
           <div><dt>购买方</dt><dd>{fields.buyer_name ?? '—'}{fields.buyer_tax_id && ' · ' + fields.buyer_tax_id}</dd></div>
           <div><dt>销售方</dt><dd>{fields.seller_name ?? '—'}{fields.seller_tax_id && ' · ' + fields.seller_tax_id}</dd></div>
           <div><dt>价税合计</dt><dd>{fields.total_cents == null ? '—' : money(fields.total_cents)}</dd></div>
+          {fields.amount_cents != null && <div><dt>不含税合计</dt><dd>{money(fields.amount_cents)}</dd></div>}
           {fields.tax_cents != null && <div><dt>税额</dt><dd>{money(fields.tax_cents)}</dd></div>}
         </dl>
       ) : (
-        <p className="mt-2 text-sm text-slate-500">未上传发票 PDF，可由财务补填发票信息。</p>
+        <p className="mt-2 text-sm text-slate-500">{item.invoice ? '原件已保存，暂无发票明细。' : '未上传发票 PDF。'}</p>
+      )}
+      {!editing && fields?.total_cents != null && fields.total_cents !== item.cents && (
+        <p className="mt-2 text-sm font-medium text-amber-700" role="status">
+          发票价税合计与申请金额相差 {money(Math.abs(fields.total_cents - item.cents))}，请核对。
+        </p>
       )}
       {!editing && fields?.source === 'none' && (
-        <p className="mt-2 text-sm text-slate-500">这份 PDF 没有可读取的文本层（可能是扫描或拍照），可由财务补填。</p>
+        <p className="mt-2 text-sm text-slate-500">请核对 PDF 原件。{canEdit && '可手动补填发票信息。'}</p>
       )}
       {!editing && !!lines.length && (
         <table className="mt-3 w-full text-sm">
@@ -188,7 +191,8 @@ function ClaimForm({ groups, initial, claim, submit, busy }: {
     <form className="grid gap-4" onSubmit={event => {
       event.preventDefault()
       const data = new FormData(event.currentTarget)
-      if (!claim) data.set('id', id)
+      if (claim) data.set('version', String(claim.version))
+      else data.set('id', id)
       submit(data)
     }}>
       <label>报销用途<input name="title" required maxLength={120} defaultValue={claim?.title}
@@ -265,10 +269,11 @@ async function submission(data: FormData, keepEvidence = false) {
   return data
 }
 
-function ClaimDetail({ item, review, canEdit, canRevise, revise, decide, busy }: {
+function ClaimDetail({ item, review, canEdit, canRevise, revise, decide, editInvoice, busy }: {
   item: Claim; review: boolean; canEdit: boolean; canRevise: boolean; revise: () => void
-  decide: (action: Decision, reason: string) => void; busy: boolean
+  decide: (action: Decision, reason: string) => void; editInvoice: (body: InvoiceBody) => void; busy: boolean
 }) {
+  const [editing, setEditing] = useState(false)
   const [action, setAction] = useState<Decision>()
   const [reason, setReason] = useState('')
   return (
@@ -282,27 +287,28 @@ function ClaimDetail({ item, review, canEdit, canRevise, revise, decide, busy }:
         <p className="mt-1 text-sm text-slate-500">{item.applicant} · {item.group} · {item.created_at}</p>
       </div>
       <div className="flex gap-3">
-        {item.invoice && <Evidence id={item.id} kind="invoice" />}
-        {item.payment && <Evidence id={item.id} kind="payment" />}
+        {item.invoice && <Evidence id={item.id} version={item.version} kind="invoice" />}
+        {item.payment && <Evidence id={item.id} version={item.version} kind="payment" />}
       </div>
-      <InvoicePanel item={item} canEdit={canEdit} />
+      <InvoicePanel item={item} canEdit={canEdit && !action} editing={editing}
+        setEditing={setEditing} submit={editInvoice} busy={busy} />
       {item.reviewed_at && <div className="grid gap-2 rounded-xl bg-slate-50 p-3 text-sm">
         <p>{item.reviewer} {item.status === 'rejected' ? '驳回申请' : '审核通过'} · {item.reviewed_at}</p>
         {item.reason && <p className="break-all whitespace-pre-wrap text-red-700">{item.reason}</p>}
         {item.paid_at && <p>{item.payer} 登记打款 · {item.paid_at}</p>}
       </div>}
-      {canRevise && !action && (
+      {canRevise && !action && !editing && (
         <div className="flex justify-end">
           <Button onClick={revise}>修改并重新提交</Button>
         </div>
       )}
-      {review && !action && item.status === 'pending' && (
+      {review && !action && !editing && item.status === 'pending' && (
         <div className="flex justify-end gap-2">
           <Button variant="outline" onClick={() => setAction('reject')}>驳回申请</Button>
           <Button onClick={() => setAction('approve')}>审核通过</Button>
         </div>
       )}
-      {review && !action && item.status === 'approved' && (
+      {review && !action && !editing && item.status === 'approved' && (
         <Button onClick={() => setAction('pay')}>标记已打款</Button>
       )}
       {review && action && (
@@ -361,19 +367,25 @@ export default function Expenses({ user, groups, list }: Props) {
   const totals = expenseTotals(filtered)
   const sum = (state: string) => filtered.reduce((total, item) => total + (item.status === state ? item.cents : 0), 0)
   const [message, setMessage] = useState('')
-  const [revising, setRevising] = useState(false)
+  const [revision, setRevision] = useState<Claim>()
+  const revising = revision && revision.id === current?.id && revision.version === current.version
   function change(key: string, value: string) {
     const next = new URLSearchParams(params)
     if (key === 'status' && (status === 'paid') !== (value === 'paid')) next.delete('month')
     if (value) next.set(key, value)
     else next.delete(key)
     setMessage('')
-    setRevising(false)
+    setRevision(undefined)
     save.reset()
     setParams(next, { replace: true })
   }
   const save = useMutation({
-    async mutationFn(input: FormData | { revise: string; data: FormData } | { action: Decision; reason: string }) {
+    async mutationFn(input: FormData | { revise: string; data: FormData }
+      | { action: Decision; reason: string; version: number } | { invoice: InvoiceBody; version: number }) {
+      if ('invoice' in input) {
+        return (await api.put<Claim>('/expenses/' + id + '/invoice',
+          { ...input.invoice, version: input.version }, { headers })).data
+      }
       if (input instanceof FormData) {
         return (await api.post<Claim>('/expenses', await submission(input), { headers, timeout: 90000 })).data
       }
@@ -383,8 +395,10 @@ export default function Expenses({ user, groups, list }: Props) {
       }
       return (await api.post<Claim>('/expenses/' + id, input, { headers })).data
     },
-    async onSuccess(item) {
+    async onSuccess(item, input) {
       await list.refetch()
+      if ('invoice' in input) return
+      setRevision(undefined)
       if (item.status === 'paid') void client.invalidateQueries({ queryKey: ['expense-summary', user.id] })
       void client.invalidateQueries({ queryKey: ['feed', user.id] })
       setMessage(item.title + ' · ' + statuses[item.status])
@@ -473,16 +487,17 @@ export default function Expenses({ user, groups, list }: Props) {
           <ClaimForm groups={groups} initial={user.departments?.[0] || groups[0]} busy={save.isPending}
             submit={data => save.mutate(data)} />
         ) : current && revising ? (
-          <ClaimForm claim={current} groups={groups} initial={user.departments?.[0] || groups[0]}
+          <ClaimForm claim={revision} groups={groups} initial={user.departments?.[0] || groups[0]}
             busy={save.isPending} submit={data => save.mutate({ revise: current.id, data })} />
         ) : current ? (
-          <ClaimDetail key={id + current.status} item={current} busy={save.isPending}
+          <ClaimDetail key={id + ':' + current.version} item={current} busy={save.isPending}
             review={finance && current.applicant_id !== user.id}
             canEdit={finance || (current.applicant_id === user.id
               && (current.status === 'pending' || current.status === 'rejected'))}
             canRevise={current.status === 'rejected' && current.applicant_id === user.id}
-            revise={() => { save.reset(); setRevising(true) }}
-            decide={(action, reason) => save.mutate({ action, reason })} />
+            revise={() => { save.reset(); setRevision(current) }}
+            editInvoice={invoice => save.mutate({ invoice, version: current.version })}
+            decide={(action, reason) => save.mutate({ action, reason, version: current.version })} />
         ) : <p>{list.isLoading ? '正在加载…' : '单据不存在或当前账号无权查看。'}</p>}
         {save.isError && <p className="mt-3 text-red-700" role="alert">{errorMessage(save.error)}</p>}
       </Modal>}

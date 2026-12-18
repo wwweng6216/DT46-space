@@ -44,6 +44,10 @@ uv run --locked python -m unittest discover -s tests -v
 
 没有重新上传的凭证保留原件，重新上传的发票会重新识别一次字段。财务权限不能替申请人修改金额或凭证。
 
+报销列表返回单据版本号 `version`。查看凭证时将其放入查询参数，修改发票、重提、审核和登记打款时随请求体提交。版本冲突返回 409，刷新后需重新核对金额和凭证。旧客户端仍可省略版本号，此时仅校验权限和业务状态。
+
+修正发票时，省略的字段保留原值，显式传 `null` 表示清空。传入 `items` 会整体替换项目明细，最多 20 行。每行包含 `name`、`quantity`、`unit_price`、`amount`。票面不含税合计、税额和价税合计分别用 `amount`、`tax`、`total`，提交单位为元，返回的 `*_cents` 单位为分。
+
 ## 飞书任务通知
 
 默认关闭。发布飞书应用的机器人能力并开通应用身份权限 `im:message:send_as_bot`，确认 `FEISHU_REDIRECT_URI` 指向正式站点。将 Compose 项目根目录的 `.env` 设为 `FEISHU_NOTIFICATIONS_ENABLED=true`，运行 `docker compose up -d`。本地直接运行时使用 `backend/.env`。

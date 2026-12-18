@@ -17,6 +17,7 @@ from app.core.database import Base
 # 异常的 PDF 可能抽出巨量文字，只解析前段，避免拖慢请求。
 MAX_TEXT = 20000
 MAX_ITEMS = 20
+MAX_MONEY = Decimal("999999999.99")
 # 同一行的文字基线允许的偏差（PDF 坐标单位）。
 ROW_TOLERANCE = 4
 # 购买方信息、销售方信息、备注在数电票里是竖排单字，抽取时单独成片段。
@@ -27,7 +28,7 @@ ISSUED = re.compile(
     r"开票日期\s*[：:]?\s*(?:(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日"
     r"|(\d{4})[-/.](\d{1,2})[-/.](\d{1,2}))"
 )
-TAX_ID = re.compile(r"(?:统一社会信用代码\s*/\s*)?纳税人识别号\s*[：:]?\s*([0-9A-Z]{15,20})")
+TAX_ID = re.compile(r"纳税人识别号\s*[：:]?\s*([0-9A-Z]{15,20}(?![0-9A-Z]))?")
 # 数电票与旧版电子发票都按「购买方在前、销售方在后」排列。
 NAME = re.compile(
     r"名\s*称\s*[：:]\s*(?:\n\s*)?([^\n]+?)\s*"
@@ -36,8 +37,7 @@ NAME = re.compile(
 )
 ITEM_LINE = re.compile(r"^\s*\*[^*\n]+\*\s*\S.*$", re.MULTILINE)
 TAX_RATE = re.compile(r"\d+(?:\.\d+)?\s*%|免税|不征税|\*{2,}")
-NUMBER_TOKEN = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
-PLAIN_NUMBER = re.compile(r"-?[\d,]+(?:\.\d+)?")
+PLAIN_NUMBER = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
 # 文本层的列顺序固定为「项目名称 规格型号 单位 数量 单价 金额 税率 税额」，
 # 名称之后常跟着型号和单位，取名称时按词剔除。
 UNITS = {
@@ -56,7 +56,7 @@ class InvoiceRecord(Base):
     __tablename__ = "invoice_records"
 
     expense_id: Mapped[UUID] = mapped_column(ForeignKey("expenses.id", ondelete="CASCADE"), primary_key=True)
-    # pdf：从 PDF 文本层读取；manual：财务手工填写或修正；none：未能读取文本层。
+    # pdf：从 PDF 文本层读取；manual：手工填写或修正；none：未能识别字段。
     source: Mapped[str] = mapped_column(default="none")
     number: Mapped[str | None]
     issued_on: Mapped[str | None]
@@ -70,18 +70,31 @@ class InvoiceRecord(Base):
     total_cents: Mapped[int | None]
 
 
+class InvoiceLine(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str | None = Field(default=None, max_length=200)
+    quantity: Decimal | None = Field(default=None, max_digits=30, decimal_places=15)
+    unit_price: Decimal | None = Field(default=None, ge=-MAX_MONEY, le=MAX_MONEY, decimal_places=2)
+    amount: Decimal | None = Field(default=None, ge=-MAX_MONEY, le=MAX_MONEY, decimal_places=2)
+
+
 class InvoiceEdit(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
+    version: int | None = Field(default=None, ge=1)
     number: str | None = Field(default=None, max_length=40)
     issued_on: date | None = None
-    buyer_name: str | None = Field(default=None, max_length=120)
+    buyer_name: str | None = Field(default=None, max_length=200)
     buyer_tax_id: str | None = Field(default=None, max_length=40)
-    seller_name: str | None = Field(default=None, max_length=120)
+    seller_name: str | None = Field(default=None, max_length=200)
     seller_tax_id: str | None = Field(default=None, max_length=40)
     item_name: str | None = Field(default=None, max_length=120)
-    unit_price: Decimal | None = Field(default=None, ge=0, le=Decimal("999999999.99"))
-    total: Decimal | None = Field(default=None, ge=0, le=Decimal("999999999.99"))
+    unit_price: Decimal | None = Field(default=None, ge=0, le=MAX_MONEY)
+    items: list[InvoiceLine] | None = Field(default=None, max_length=MAX_ITEMS)
+    amount: Decimal | None = Field(default=None, ge=-MAX_MONEY, le=MAX_MONEY, decimal_places=2)
+    tax: Decimal | None = Field(default=None, ge=-MAX_MONEY, le=MAX_MONEY, decimal_places=2)
+    total: Decimal | None = Field(default=None, ge=0, le=MAX_MONEY, decimal_places=2)
 
 
 def clean(value):
@@ -94,13 +107,17 @@ def cents(value):
     if value is None:
         return None
     try:
-        return int((Decimal(str(value).replace(",", "")) * 100).to_integral_value())
+        amount = Decimal(str(value).replace(",", ""))
+        if not amount.is_finite() or abs(amount) > MAX_MONEY:
+            return None
+        return int((amount * 100).to_integral_value())
     except (InvalidOperation, ValueError):
         return None
 
 
 def money(value):
-    return None if value is None else str(Decimal(value).quantize(Decimal("0.01")))
+    value_cents = cents(value)
+    return None if value_cents is None else f"{Decimal(value_cents) / 100:.2f}"
 
 
 def normalize(text):
@@ -126,8 +143,7 @@ def page_lines(page):
         y = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
         chunks.append((y, x, piece))
 
-    page.extract_text(visitor_text=visit)
-    plain = page.extract_text() or ""
+    plain = page.extract_text(visitor_text=visit) or ""
     if not chunks or len({round(y) for y, _, _ in chunks}) < 2:
         return [line for line in plain.splitlines() if line.strip()]
     chunks.sort(key=lambda chunk: -chunk[0])
@@ -147,7 +163,16 @@ def extract_text(data: bytes):
     """返回按行重建后的文本层；图片型 PDF 得到空字符串。"""
     try:
         reader = PdfReader(BytesIO(data))
-        return "\n".join("\n".join(page_lines(page)) for page in reader.pages)
+        pages = []
+        remaining = MAX_TEXT
+        for page in reader.pages:
+            text = "\n".join(page_lines(page))
+            if text:
+                pages.append(text[:remaining])
+                remaining -= len(text) + 1
+                if remaining <= 0:
+                    break
+        return "\n".join(pages)
     except (PyPdfError, DependencyError, ValueError, TypeError, LookupError, OSError,
             RecursionError, KeyError, AttributeError):
         return ""
@@ -164,27 +189,29 @@ def parse_item(line):
     match = re.match(r"\s*\*[^*\n]+\*\s*(.+)$", line)
     if not match:
         return None
-    # 税率列带百分号或汉字，先剔除，避免被当成数量。
-    rest = TAX_RATE.sub(" ", match.group(1))
-    numbers = [token.replace(",", "") for token in NUMBER_TOKEN.findall(rest)]
+    # 税率右侧是税额。只取左侧连续的数值列，避免混入型号里的数字。
+    rest, *tax = TAX_RATE.split(match.group(1), maxsplit=1)
+    words = rest.split()
+    numbers = []
+    while len(words) > 1 and PLAIN_NUMBER.fullmatch(words[-1]):
+        numbers.append(words.pop().replace(",", ""))
+    numbers.reverse()
     if not numbers:
         return None
     # 名称后依次是规格型号、单位、数量和金额，逐词剔除后剩下的就是项目名称。
-    words = rest.split()
-    while len(words) > 1 and (PLAIN_NUMBER.fullmatch(words[-1]) or words[-1] in UNITS
-                             or SPEC.match(words[-1])):
+    while len(words) > 1 and (words[-1] in UNITS or SPEC.match(words[-1])):
         words.pop()
     name = " ".join(words)
-    quantity = price = amount = None
-    if len(numbers) >= 4 and consistent(*numbers[-4:-1]):
-        quantity, price, amount = numbers[-4], numbers[-3], numbers[-2]
-    elif len(numbers) >= 3 and consistent(*numbers[-3:]):
-        quantity, price, amount = numbers[-3], numbers[-2], numbers[-1]
-    elif len(numbers) >= 3:
-        # 数量列留空时只有单价、金额和税额。
-        price, amount = numbers[-3], numbers[-2]
-    elif len(numbers) == 2:
-        amount = numbers[-2]
+    # 缺少税率标记时，沿用旧票末列为税额的布局，除非末三列能核算出金额。
+    if not tax and len(numbers) >= 2:
+        if len(numbers) < 3 or not consistent(*numbers[-3:]):
+            numbers.pop()
+    quantity = price = None
+    amount = numbers[-1]
+    if len(numbers) >= 3 and consistent(*numbers[-3:]):
+        quantity, price, amount = numbers[-3:]
+    elif len(numbers) >= 2:
+        price = numbers[-2]
     return {
         "name": clean(name) or None,
         "quantity": quantity,
@@ -196,12 +223,18 @@ def parse_item(line):
 def parse_invoice_text(text: str):
     text = normalize(text)
     names = [clean(value) for value in NAME.findall(text)]
-    tax_ids = TAX_ID.findall(text)
+    tax_ids = [match.group(1) for match in TAX_ID.finditer(text)]
     number = NUMBER.search(text)
     issued = ISSUED.search(text)
     total = TOTAL.search(text)
     subtotal = SUBTOTAL.search(text)
-    items = [item for item in (parse_item(line) for line in ITEM_LINE.findall(text)) if item]
+    items = []
+    for line in ITEM_LINE.finditer(text):
+        item = parse_item(line.group())
+        if item:
+            items.append(item)
+            if len(items) == MAX_ITEMS:
+                break
     fields = {
         "number": number.group(1) if number else None,
         "issued_on": None,
@@ -209,7 +242,7 @@ def parse_invoice_text(text: str):
         "buyer_tax_id": tax_ids[0] if tax_ids else None,
         "seller_name": names[1] if len(names) > 1 else None,
         "seller_tax_id": tax_ids[1] if len(tax_ids) > 1 else None,
-        "items": items[:MAX_ITEMS],
+        "items": items,
         "amount_cents": cents(subtotal.group(1)) if subtotal else None,
         "tax_cents": cents(subtotal.group(2)) if subtotal else None,
         "total_cents": cents(total.group(1)) if total else None,
@@ -245,15 +278,28 @@ def view(record):
 
 def save_manual(record, body: InvoiceEdit):
     record.source = "manual"
-    record.number = clean(body.number)
-    record.issued_on = body.issued_on.isoformat() if body.issued_on else None
-    record.buyer_name = clean(body.buyer_name)
-    record.buyer_tax_id = clean(body.buyer_tax_id)
-    record.seller_name = clean(body.seller_name)
-    record.seller_tax_id = clean(body.seller_tax_id)
-    record.items = [{
-        "name": clean(body.item_name), "quantity": None,
-        "unit_price": money(body.unit_price), "amount": money(body.total),
-    }] if body.item_name else []
-    record.total_cents = cents(body.total) if body.total is not None else None
+    supplied = body.model_fields_set
+    for key in ("number", "issued_on", "buyer_name", "buyer_tax_id", "seller_name", "seller_tax_id"):
+        if key in supplied:
+            setattr(record, key, clean(getattr(body, key)))
+    for key in ("amount", "tax", "total"):
+        if key in supplied:
+            setattr(record, key + "_cents", cents(getattr(body, key)))
+    if "items" in supplied:
+        record.items = [
+            {"name": clean(line.name), "quantity": format(line.quantity, "f") if line.quantity is not None else None,
+             "unit_price": money(line.unit_price), "amount": money(line.amount)}
+            for line in body.items or []
+        ]
+    elif supplied & {"item_name", "unit_price"}:
+        # 旧客户端只编辑第一行，保留识别出的数量、未税金额和其余项目。
+        lines = record.items or []
+        first = dict(lines[0]) if lines else {
+            "name": None, "quantity": None, "unit_price": None, "amount": money(body.total),
+        }
+        if "item_name" in supplied:
+            first["name"] = clean(body.item_name)
+        if "unit_price" in supplied:
+            first["unit_price"] = money(body.unit_price)
+        record.items = [first, *lines[1:]]
     return record

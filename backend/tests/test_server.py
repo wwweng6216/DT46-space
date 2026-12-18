@@ -1130,6 +1130,120 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(next(item for item in restored if item["id"] == scanned.json()["id"])
                              ["invoice_fields"]["source"], "manual")
 
+    def test_invoice_partial_edit_preserves_all_lines_and_tax_details(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            member = self.auth(client, "ou_456")
+            with patch("app.modules.invoices.extract_text", return_value=self.legacy_invoice_text):
+                claim = self.expense(client, member).json()
+            path = "/api/expenses/" + claim["id"] + "/invoice"
+            original = client.get(path, headers=member).content
+            before = claim["invoice_fields"]
+            changed = client.put(path, headers=member, json={"buyer_name": "新抬头"}).json()
+            self.assertEqual(changed["invoice_fields"], {**before, "source": "manual", "buyer_name": "新抬头"})
+            legacy = client.put(path, headers=captain, json={
+                "item_name": "记事本", "unit_price": "12", "total": "203.40",
+            }).json()["invoice_fields"]
+            lines = before["items"]
+            lines[0]["name"] = "记事本"
+            self.assertEqual(legacy["items"], lines)
+            lines[0]["unit_price"] = None
+            lines[1]["name"] = "黑色中性笔"
+            edit = {"items": lines, "buyer_tax_id": None, "amount": "181", "tax": "22.40"}
+            corrected = client.put(path, headers=member, json=edit).json()["invoice_fields"]
+            self.assertEqual(corrected["items"], lines)
+            self.assertIsNone(corrected["buyer_tax_id"])
+            self.assertEqual(client.get(path, headers=member).content, original)
+            sheet = load_workbook(BytesIO(client.get("/api/expenses/export", headers=captain).content)).active
+            self.assertEqual([cell.value for cell in sheet[2][16:25]], [
+                "记事本；黑色中性笔", "；3.00", 203.4, None, before["seller_tax_id"],
+                "10；20", "120.00；60.00", 181, 22.4,
+            ])
+
+    def test_expense_old_review_cannot_approve_revised_amount(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            member = self.auth(client, "ou_456")
+            claim = self.expense(client, member).json()
+            path = "/api/expenses/" + claim["id"]
+            client.post(path, headers=captain, json={"action": "reject", "reason": "修改金额"}).raise_for_status()
+            with closing(sqlite3.connect(self.db)) as db:
+                db.execute("UPDATE expense_notices SET next_attempt=0")
+                db.commit()
+            revised = client.post(path + "/revise", headers=member, data={
+                "title": "采购", "group": "算法组", "cents": "20340", "version": 2,
+            }).json()
+            stale = client.post(path, headers=captain, json={"action": "approve", "version": 1})
+            self.assertEqual(stale.status_code, 409)
+            self.assertEqual(claim["version"], 1)
+            self.assertEqual(revised["version"], 3)
+            self.assertEqual(client.get(path + "/invoice?version=1", headers=captain).status_code, 409)
+            self.assertEqual(client.put(path + "/invoice", headers=member,
+                                        json={"version": 1, "number": "123"}).status_code, 409)
+            with closing(sqlite3.connect(self.db)) as db:
+                self.assertIsNone(db.execute("SELECT next_attempt FROM expense_notices").fetchone()[0])
+            changed = client.put(path + "/invoice", headers=member, json={"version": 3, "number": "456"}).json()
+            self.assertEqual(client.post(path, headers=captain, json={"action": "approve", "version": 3}).status_code, 409)
+            client.post(path, headers=captain, json={"action": "approve", "version": changed["version"]}).raise_for_status()
+
+    def test_expense_upgrade_preserves_legacy_evidence_and_version_on_restart(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            claim = self.expense(client, captain).json()
+            path = "/api/expenses/" + claim["id"] + "/invoice"
+            original = client.get(path, headers=captain).content
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("ALTER TABLE expenses DROP COLUMN version")
+            db.execute("DROP TABLE invoice_records")
+            db.commit()
+        with self.client() as client:
+            old = client.get("/api/expenses", headers=captain).json()[0]
+            self.assertEqual(old["version"], 1)
+            self.assertTrue(old["invoice"])
+            self.assertIsNone(old["invoice_fields"])
+            client.put(path, headers=captain, json={"version": 1, "number": "00000001"}).raise_for_status()
+        with self.client() as client:
+            self.assertEqual(client.get(path + "?version=2", headers=captain).content, original)
+            self.assertEqual(client.get("/api/expenses", headers=captain).json()[0]["version"], 2)
+
+    def test_invoice_rows_without_tax_rate_keep_amount_before_tax(self):
+        from app.modules.invoices import parse_invoice_text
+
+        lines = parse_invoice_text("""*服务*运费 15.00 0.90
+*服务*设计费 100.00 100.00 6.00
+*五金*螺栓 M6x30 个 5 10.00 50.00""")["items"]
+        self.assertEqual([line["amount"] for line in lines], ["15.00", "100.00", "50.00"])
+        self.assertIsNone(lines[0]["unit_price"])
+        self.assertEqual(lines[2]["quantity"], "5")
+
+    def test_invoice_empty_buyer_id_and_tax_free_line(self):
+        from app.modules.invoices import parse_invoice_text
+
+        fields = parse_invoice_text("""名称：个人 名称：销售公司
+统一社会信用代码/纳税人识别号： 统一社会信用代码/纳税人识别号： 91330782MAKFPQ67X3
+*五金*螺栓 M6x30 个 2 25.00 50.00 免税 ***
+*服务*运费 15.00 免税 ***""")
+        self.assertIsNone(fields["buyer_tax_id"])
+        self.assertEqual(fields["seller_tax_id"], "91330782MAKFPQ67X3")
+        self.assertEqual(fields["items"][0]["amount"], "50.00")
+        self.assertEqual(fields["items"][1]["amount"], "15.00")
+
+    def test_invoice_abnormal_amount_does_not_break_submission(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            text = "*服务*运输费 1 " + "9" * 50 + ".00 6% 1.00\n（小写）¥" + "9" * 50 + ".00"
+            with patch("app.modules.invoices.extract_text", return_value=text):
+                response = self.expense(client, captain)
+            self.assertEqual(response.status_code, 201)
+            self.assertIsNone(response.json()["invoice_fields"]["total_cents"])
+
     def test_rejected_expense_can_be_revised_by_applicant(self):
         from io import BytesIO
         from PIL import Image

@@ -23,6 +23,7 @@ export type InvoiceFields = {
 }
 export type Claim = {
   id: string
+  version: number
   applicant_id: number
   applicant: string
   title: string
@@ -38,6 +39,22 @@ export type Claim = {
   invoice: boolean
   payment: boolean
   invoice_fields: InvoiceFields | null
+}
+
+export function invoiceEdit(data: FormData) {
+  const column = (key: string) => data.getAll(key).map(value => String(value).trim() || null)
+  const quantities = column('quantity')
+  const prices = column('unit_price')
+  const amounts = column('item_amount')
+  const items = column('item_name').map((name, index) => ({
+    name, quantity: quantities[index], unit_price: prices[index], amount: amounts[index],
+  })).filter(line => Object.values(line).some(Boolean))
+  const fields: Record<string, string | null> = {}
+  for (const key of ['number', 'issued_on', 'buyer_name', 'buyer_tax_id', 'seller_name', 'seller_tax_id',
+    'amount', 'tax', 'total']) {
+    if (data.has(key)) fields[key] = String(data.get(key)).trim() || null
+  }
+  return { ...fields, items }
 }
 
 export function useExpenses(user: Profile, enabled: boolean) {

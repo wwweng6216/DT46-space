@@ -1,5 +1,26 @@
 import { expect, test } from 'vitest'
-import { amountInCents, expenseTotals } from './expenses'
+import { amountInCents, expenseTotals, invoiceEdit } from './expenses'
+
+test('逐行提交发票明细，保留空列、零金额，清除空行和已删除的税号', () => {
+  const data = new FormData()
+  data.set('buyer_tax_id', ' ')
+  data.set('total', '203.40')
+  for (const [name, quantity, unit_price, amount] of [
+    ['笔记本', '10', '', '120.00'], ['', '', '', ''], [' 中性笔 ', '20', '3', '0'],
+  ]) {
+    data.append('item_name', name)
+    data.append('quantity', quantity)
+    data.append('unit_price', unit_price)
+    data.append('item_amount', amount)
+  }
+  expect(invoiceEdit(data)).toEqual({
+    buyer_tax_id: null, total: '203.40',
+    items: [
+      { name: '笔记本', quantity: '10', unit_price: null, amount: '120.00' },
+      { name: '中性笔', quantity: '20', unit_price: '3', amount: '0' },
+    ],
+  })
+})
 
 test('报销金额精确到分，拒绝负数、科学计数法与多余小数', () => {
   expect(amountInCents('0.29')).toBe(29)

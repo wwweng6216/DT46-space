@@ -89,6 +89,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 needs_links = not inspect(connection).has_table(ActivityDetail.__tablename__)
                 needs_scopes = not inspect(connection).has_table(TaskScope.__tablename__)
                 Base.metadata.create_all(connection)
+                if "version" not in {column["name"] for column in inspect(connection).get_columns("expenses")}:
+                    connection.exec_driver_sql("ALTER TABLE expenses ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
                 if needs_scopes:
                     migrate_task_scopes(connection)
                 migrate_access(connection)
