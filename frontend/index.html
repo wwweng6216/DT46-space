@@ -4,7 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <meta name="referrer" content="no-referrer" />
-    <link rel="icon" href="/mark.png" />
+    <style>
+      html { color-scheme: light dark; background: light-dark(#f4f7fc, #0c1525); }
+    </style>
+    <script>
+      // Apply an explicit preference before the app bundle loads.
+      try {
+        const saved = localStorage.getItem('dt46.theme')
+        if (saved === 'light' || saved === 'dark') document.documentElement.style.colorScheme = saved
+      } catch {}
+    </script>
+    <link rel="icon" type="image/svg+xml" sizes="any" href="/DT46-vision.svg" />
     <title>DT46 Space · 战队协作空间</title>
   </head>
   <body>

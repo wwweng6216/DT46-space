@@ -42,6 +42,17 @@ export function dueLabel(date: string) {
   return d.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
 }
 
+export function filterTasks(tasks: Task[], status: string, group: string, today = day()) {
+  return tasks.filter((task) => {
+    if (group && task.group !== group) return false
+    if (status === 'done') return task.done
+    if (task.done) return false
+    if (status === 'today') return task.due === today
+    if (status === 'overdue') return task.due < today
+    return true
+  })
+}
+
 export function elapsed(time: number) {
   const minutes = Math.floor((Date.now() - time) / 60000)
   if (minutes < 1) return '刚刚'

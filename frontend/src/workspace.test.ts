@@ -1,5 +1,17 @@
 import { expect, test } from 'vitest'
-import { previewData, changeTask, overview, updateTaskList } from './workspace'
+import { previewData, changeTask, overview, updateTaskList, filterTasks } from './workspace'
+
+test('截止日期筛选只统计对应的待办，已完成任务和小组筛选独立生效', () => {
+  const task = previewData().tasks[0]
+  const overdue = { ...task, id: 'late', due: '2026-12-17' }
+  const today = { ...task, id: 'current', due: '2026-12-18' }
+  const done = { ...overdue, id: 'done', done: true }
+  const tasks = [overdue, today, done, { ...task, due: '2026-12-19' }]
+  expect(filterTasks(tasks, 'today', '', '2026-12-18')).toEqual([today])
+  expect(filterTasks(tasks, 'overdue', '', '2026-12-18')).toEqual([overdue])
+  expect(filterTasks(tasks, 'done', '', '2026-12-18')).toEqual([done])
+  expect(filterTasks(tasks, 'today', '机械组', '2026-12-18')).toEqual([])
+})
 
 test('收到的任务与同 ID 的个人任务分别维护完成状态', () => {
   const own = previewData().tasks[0]

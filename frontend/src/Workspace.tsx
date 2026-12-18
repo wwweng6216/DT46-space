@@ -3,10 +3,12 @@ import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-do
 import {
   Activity,
   Bell,
+  CalendarClock,
   CalendarDays,
   Check,
   ChevronRight,
   ChevronsUpDown,
+  CircleAlert,
   CircleCheckBig,
   CircleDashed,
   ClipboardList,
@@ -14,7 +16,6 @@ import {
   Inbox,
   LayoutDashboard,
   LogOut,
-  Mail,
   PanelLeft,
   Plus,
   ReceiptText,
@@ -22,12 +23,12 @@ import {
   Search,
   SquareCheckBig,
   Users,
-  Wallet,
   type LucideIcon,
 } from 'lucide-react'
 import { errorMessage, type Profile } from './auth'
 import { useMembers, useTasks } from './tasks'
 import { TaskEditor } from './TaskEditor'
+import { ThemePicker } from './ThemePicker'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
 import {
@@ -35,6 +36,7 @@ import {
   day,
   dueLabel,
   elapsed,
+  filterTasks,
   groups,
   overview,
   previewData,
@@ -54,6 +56,12 @@ const links: [string, string, LucideIcon][] = [
 ]
 const storeKey = 'dt46.preview.v1'
 const empty: Data = { tasks: [], events: [], expenses: [] }
+const taskFilters = [
+  { value: '', label: '待完成', Icon: ClipboardList, color: 'color-0' },
+  { value: 'today', label: '今日到期', Icon: CalendarClock, color: 'color-2' },
+  { value: 'overdue', label: '已逾期', Icon: CircleAlert, color: 'late' },
+  { value: 'done', label: '已完成', Icon: CircleCheckBig, color: 'color-1' },
+] as const
 
 function loadPreview() {
   try {
@@ -105,18 +113,19 @@ export function Workspace({ user, preview, logout }: Props) {
   const active = links.find(([path]) => path === pathname) ?? links[0]
   const home = active[0] === '/'
   const group = params.get('group') || ''
-  const completed = params.get('status') === 'done'
+  const filter = taskFilters.find((item) => item.value === params.get('status')) ?? taskFilters[0]
   const inbox = pathname === '/inbox'
   const counts = overview(data)
-  const tasks = data.tasks.filter((t) => t.done === completed && (!group || t.group === group))
+  const tasks = filterTasks(data.tasks, filter.value, group)
   const events = inbox ? data.events.filter((e) => e.avatar !== 0) : data.events
   const role = preview ? '本地预览' : captain ? '队长' : '战队成员'
-  const stats: [string, number, LucideIcon, string][] = [
-    ['待办任务', counts.todo, ClipboardList, '/tasks'],
-    ['已完成任务', counts.done, CircleCheckBig, '/tasks?status=done'],
-    ['待审核报销', counts.pending, Wallet, '/expenses?status=pending'],
-    ['未读消息', counts.unread, Mail, '/inbox'],
-  ]
+  const showProgress = home && !preview && data.tasks.length > 0
+  const stats = {
+    '': counts.todo,
+    today: filterTasks(data.tasks, 'today', '').length,
+    overdue: filterTasks(data.tasks, 'overdue', '').length,
+    done: counts.done,
+  }
 
   useEffect(() => {
     if (!preview) return
@@ -153,7 +162,7 @@ export function Workspace({ user, preview, logout }: Props) {
   }
   function save(task: Task, remove = false) {
     function onSuccess() {
-      if (dialog === 'create' && (!home || completed)) navigate('/tasks')
+      if (dialog === 'create' && (!home || filter.value || group)) navigate('/tasks')
       if (dialog) close()
     }
     if (preview) {
@@ -200,8 +209,8 @@ export function Workspace({ user, preview, logout }: Props) {
   return (
     <div className={'shell' + (collapsed ? ' compact' : '')}>
       <aside>
-        <Link to="/" className="brand">
-          <img src="/mark.png" alt="" />
+        <Link to="/" className="brand" aria-label="DT46 Space">
+          <img className="team-logo" width="40" height="40" src="/DT46-vision.svg" alt="" />
           <span>DT46 Space</span>
         </Link>
         <nav aria-label="主要导航">
@@ -212,23 +221,21 @@ export function Workspace({ user, preview, logout }: Props) {
               title={name}
               aria-current={active[0] === path && !group ? 'page' : undefined}
             >
-              <Icon size={20} />
+              <Icon size={19} />
               <span>{name}</span>
               {path === '/inbox' && counts.unread > 0 && <b>{counts.unread}</b>}
             </Link>
           ))}
         </nav>
-        {preview && (
-          <div className="groups">
-            <h2>我的小组</h2>
-            {groups.map((name, i) => (
-              <Link key={name} to={'/tasks?group=' + name} aria-current={group === name ? 'page' : undefined}>
-                <i className={'color-' + i} />
-                {name}
-              </Link>
-            ))}
-          </div>
-        )}
+        <div className="groups">
+          <h2>按小组查看</h2>
+          {groups.map((name, i) => (
+            <Link key={name} to={'/tasks?group=' + name} aria-current={group === name ? 'page' : undefined}>
+              <i className={'color-' + i} />
+              {name}
+            </Link>
+          ))}
+        </div>
         <button className="profile" onClick={() => setDialog('profile')} aria-label="个人信息">
           <Avatar user={user} />
           <span>
@@ -252,13 +259,14 @@ export function Workspace({ user, preview, logout }: Props) {
             <span>搜索任务、动态…</span>
             <kbd>{navigator.platform.includes('Mac') ? '⌘ K' : 'Ctrl K'}</kbd>
           </button>
-          <button className="bell" aria-label="查看收件箱" onClick={() => navigate('/inbox')}>
+          <ThemePicker />
+          <button className="bell icon-action" aria-label="查看收件箱" onClick={() => navigate('/inbox')}>
             <Bell size={20} />
             {counts.unread > 0 && <i />}
           </button>
-          <Button className="new-task" disabled={change.isPending} onClick={() => setDialog('create')}>
+          <Button className="new-task" aria-label="新建任务" disabled={change.isPending} onClick={() => setDialog('create')}>
             <Plus size={18} />
-            新建任务
+            <span>新建任务</span>
           </Button>
         </header>
         <main className="workspace">
@@ -299,33 +307,33 @@ export function Workspace({ user, preview, logout }: Props) {
             </section>
           )}
           {home && (
-            <>
-              <section className="banner">
-                <h2>
-                  {greeting()}，{user.name} <span>👋</span>
-                </h2>
+            <section className="panel overview" aria-label="工作概览">
+              <div className="banner scenery">
+                <div className="ridgeline" aria-hidden="true" />
                 <p>
+                  <CalendarDays size={15} />
                   {now.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' })}
                   <span>{now.toLocaleDateString('zh-CN', { weekday: 'long' })}</span>
                 </p>
-              </section>
-              <section className="stats" aria-label="工作概览">
-                {stats.map(([label, count, Icon, url], i) => (
-                  <Link className={'panel stat color-' + i} key={label} to={url}>
+                <h2>{greeting()}，{user.name}</h2>
+              </div>
+              <div className="stats">
+                {taskFilters.map(({ value, label, Icon, color }) => (
+                  <Link className={'stat ' + color} key={value} to={value ? '/tasks?status=' + value : '/tasks'}>
                     <span className="stat-icon">
-                      <Icon size={23} />
+                      <Icon size={21} />
                     </span>
                     <div>
                       <span>{label}</span>
-                      <strong>{preview || (url.startsWith('/tasks') && list.data) ? count : '—'}</strong>
+                      <strong>{preview || list.data ? stats[value] : '—'}</strong>
                     </div>
                     <ChevronRight size={16} className="stat-arrow" />
                   </Link>
                 ))}
-              </section>
-            </>
+              </div>
+            </section>
           )}
-          <div className={home ? 'columns' : ''}>
+          <div className={(home && preview) || showProgress ? 'columns' : ''}>
             {(home || pathname === '/tasks') && (
               <section className="panel listing task-list">
                 <div className="section-head">
@@ -348,13 +356,13 @@ export function Workspace({ user, preview, logout }: Props) {
                   )}
                 </div>
                 <div className="tabs">
-                  {['待完成', '已完成'].map((name, i) => (
+                  {taskFilters.map(({ value, label }) => (
                     <button
-                      key={name}
-                      aria-pressed={completed === !!i}
-                      onClick={() => setFilter('status', i ? 'done' : '')}
+                      key={value}
+                      aria-pressed={filter.value === value}
+                      onClick={() => setFilter('status', value)}
                     >
-                      {name}
+                      {label}
                     </button>
                   ))}
                 </div>
@@ -386,19 +394,31 @@ export function Workspace({ user, preview, logout }: Props) {
                         size={15}
                         className={'flag priority-' + task.priority}
                       />
-                      <time dateTime={task.due} title={task.due} className={!task.done && task.due <= day() ? 'urgent' : ''}>
+                      <time dateTime={task.due} title={task.due} className={!task.done && task.due < day() ? 'urgent' : ''}>
                         <CalendarDays size={14} />
+                        {!task.done && task.due < day() && '逾期 · '}
                         {dueLabel(task.due)}
                       </time>
                     </button>
                   </div>
                 ))}
                 {!tasks.length && !list.isError && (
-                  <Empty text={list.isLoading ? '正在加载任务…' : '暂无' + (completed ? '已完成' : '待完成') + '任务'} />
+                  !list.isLoading && !data.tasks.length && !filter.value && !group ? (
+                    <div className="first-task">
+                      <ClipboardList size={30} />
+                      <p>还没有任务</p>
+                      <Button variant="outline" onClick={() => setDialog('create')}>
+                        <Plus size={16} /> 创建第一个任务
+                      </Button>
+                    </div>
+                  ) : (
+                    <Empty text={list.isLoading ? '正在加载任务…' : '暂无' + filter.label + '任务'} />
+                  )
                 )}
               </section>
             )}
-            {(home || inbox || pathname === '/activity') && (
+            {showProgress && <GroupProgress tasks={data.tasks} />}
+            {((home && preview) || inbox || pathname === '/activity') && (
               <section className="panel listing feed">
                 <div className="section-head">
                   <h2>{inbox ? '收件箱' : '团队动态'}</h2>
@@ -535,5 +555,29 @@ function Empty({ text }: { text: string }) {
       <CircleDashed size={26} />
       {text}
     </p>
+  )
+}
+
+function GroupProgress({ tasks }: { tasks: Task[] }) {
+  return (
+    <section className="panel listing progress-list">
+      <div className="section-head">
+        <h2>我的小组进度</h2>
+        <span>已完成 / 总数</span>
+      </div>
+      {groups.map((group, i) => {
+        const items = tasks.filter((task) => task.group === group)
+        if (!items.length) return null
+        const done = items.filter((task) => task.done).length
+        const url = '/tasks?group=' + group + (done === items.length ? '&status=done' : '')
+        return (
+          <Link key={group} className={'group-progress color-' + i} to={url}>
+            <span>{group}</span>
+            <progress value={done} max={items.length} aria-label={group + '完成进度'} />
+            <span>{done} / {items.length}</span>
+          </Link>
+        )
+      })}
+    </section>
   )
 }

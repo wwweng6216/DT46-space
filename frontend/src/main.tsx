@@ -8,16 +8,19 @@ import './style.css'
 import { appId, errorMessage, exchangeCode, getProfile, previewAvailable, signIn, useAuth } from './auth'
 import { Button } from './components/ui/button'
 import { Workspace } from './Workspace'
+import { ThemePicker } from './ThemePicker'
 
 const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 60000 } } })
 
 function LoginFrame({ children }: { children: ReactNode }) {
   return (
-    <main className="login-screen">
-      <section className="panel text-center">
-        <img width="54" className="mx-auto" src="/mark.png" alt="" />
-        <h1 className="mt-3 text-2xl font-bold">DT46 Space</h1>
-        <p className="mt-1 mb-8 text-sm text-slate-500">战队协作空间</p>
+    <main className="login-screen scenery">
+      <div className="ridgeline" aria-hidden="true" />
+      <ThemePicker />
+      <section className="login-card panel text-center">
+        <img className="team-logo mx-auto" width="96" height="96" src="/DT46-vision.svg" alt="District46 队徽" />
+        <h1>DT46 Space</h1>
+        <p className="login-subtitle">District46 战队协作空间</p>
         {children}
       </section>
     </main>
@@ -30,7 +33,7 @@ function Login() {
   const [missing, setMissing] = useState(false)
   return (
     <LoginFrame>
-      <Button className="w-full h-11" onClick={() => (appId ? signIn() : setMissing(true))}>
+      <Button className="login-button w-full" onClick={() => (appId ? signIn() : setMissing(true))}>
         使用飞书登录 <ArrowRight size={17} />
       </Button>
       {missing && (

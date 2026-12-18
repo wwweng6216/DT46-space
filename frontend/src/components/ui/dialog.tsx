@@ -12,7 +12,7 @@ export function Modal({ title, close, children }: { title: string; close: () => 
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-40 bg-slate-900/30" />
+        <Dialog.Overlay className="fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-xs" />
         <Dialog.Content
           aria-describedby={undefined}
           className="modal fixed top-1/2 left-1/2 z-50 w-[min(460px,92vw)] -translate-1/2 rounded-2xl bg-white p-6 shadow-xl"
