@@ -3,18 +3,19 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select
+from sqlalchemy import case, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import Settings
 from app.core.database import Base, create_database
 from app.core.security import issue_token, verify_token
-from app.integrations.feishu import exchange_code, fetch_members
+from app.integrations.feishu import exchange_code
 from app.modules.inbox import inbox_router, record_task_changes
 from app.modules.tasks import task_router
-from app.modules.users.models import DirectoryMember, User
+from app.modules.users.directory import sync_directory
+from app.modules.users.models import DirectoryMember, User, group_names
 from app.scheduler import start_scheduler
 
 
@@ -27,6 +28,16 @@ class Profile(BaseModel):
     name: str
     avatar_url: str
     role: str
+    departments: list[str]
+
+
+class MyProfile(Profile):
+    groups: list[str]
+
+
+def profile(user):
+    return Profile(id=user.id, name=user.name, avatar_url=user.avatar_url, role=user.role,
+                   departments=[department.name for department in user.departments])
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -40,7 +51,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             with engine.connect() as connection:
                 connection.exec_driver_sql("PRAGMA journal_mode=WAL")
             Base.metadata.create_all(engine)
-            if settings.FEISHU_NOTIFICATIONS_ENABLED:
+            if settings.FEISHU_NOTIFICATIONS_ENABLED or settings.FEISHU_DIRECTORY_SYNC_MINUTES:
                 scheduler = start_scheduler(engine, settings)
             yield
         finally:
@@ -69,11 +80,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/auth/feishu")
     def login(body: LoginRequest, db: Session = Depends(session)):
         identity = exchange_code(settings, body.code)
-        # 重复登录只更新飞书资料，保留本地角色和停用状态。
+        # OAuth 只返回默认名，已同步的中文姓名由通讯录维护。
+        synced = User.id.in_(select(DirectoryMember.user_id))
         statement = insert(User).values(**identity.model_dump())
         statement = statement.on_conflict_do_update(
             index_elements=[User.tenant_key, User.open_id],
-            set_={"name": identity.name, "avatar_url": identity.avatar_url},
+            set_={"name": case((synced, User.name), else_=identity.name), "avatar_url": identity.avatar_url},
         ).returning(User.id, User.active)
         user_id, active = db.execute(statement).one()
         if not active:
@@ -91,9 +103,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(403, "此账号无访问权限")
         return user
 
-    @app.get("/api/users/me", response_model=Profile)
-    def me(user: User = Depends(current_user)):
-        return user
+    @app.get("/api/users/me", response_model=MyProfile)
+    def me(user: User = Depends(current_user), db: Session = Depends(session)):
+        return MyProfile(**profile(user).model_dump(), groups=group_names(db, user.tenant_key))
 
     def captain(user: User = Depends(current_user)):
         if user.role != "captain":
@@ -102,28 +114,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/members", response_model=list[Profile])
     def members(user: User = Depends(captain), db: Session = Depends(session)):
-        return db.scalars(
-            select(User).join(DirectoryMember)
+        roster = db.scalars(
+            select(User).join(DirectoryMember).options(selectinload(User.departments))
             .where(User.tenant_key == user.tenant_key, User.active)
             .order_by(User.name, User.id)
         ).all()
+        return [profile(member) for member in roster]
 
     @app.post("/api/members/sync", response_model=list[Profile])
     def sync_members(user: User = Depends(captain), db: Session = Depends(session)):
-        directory = fetch_members(settings)
-        if not any(item.open_id == user.open_id for item in directory):
-            raise HTTPException(502, "通讯录未包含当前队长，请核对飞书应用可用范围。")
-        # 完整读取后再替换可分配名单，保留历史任务、角色和本地停用标志。
-        tenant_users = select(User.id).where(User.tenant_key == user.tenant_key)
-        db.execute(delete(DirectoryMember).where(DirectoryMember.user_id.in_(tenant_users)))
-        for item in directory:
-            statement = insert(User).values(**item.model_dump())
-            user_id = db.scalar(statement.on_conflict_do_update(
-                index_elements=[User.tenant_key, User.open_id],
-                set_={"name": item.name, "avatar_url": item.avatar_url},
-            ).returning(User.id))
-            db.add(DirectoryMember(user_id=user_id))
-        db.commit()
+        sync_directory(db, settings, captain_id=user.id)
         return members(user, db)
 
     app.include_router(task_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED, record_task_changes))

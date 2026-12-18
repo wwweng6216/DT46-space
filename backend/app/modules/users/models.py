@@ -1,5 +1,5 @@
-from sqlalchemy import ForeignKey, UniqueConstraint
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import ForeignKey, UniqueConstraint, select
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
 
@@ -15,8 +15,33 @@ class User(Base):
     avatar_url: Mapped[str] = mapped_column(default="")
     role: Mapped[str] = mapped_column(default="member")
     active: Mapped[bool] = mapped_column(default=True)
+    departments: Mapped[list["Department"]] = relationship(
+        secondary="department_members", viewonly=True, order_by="Department.name"
+    )
 
 
 class DirectoryMember(Base):
     __tablename__ = "directory_members"
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+
+
+class Department(Base):
+    __tablename__ = "departments"
+    __table_args__ = (UniqueConstraint("tenant_key", "open_department_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    tenant_key: Mapped[str]
+    open_department_id: Mapped[str]
+    name: Mapped[str]
+
+
+class DepartmentMember(Base):
+    __tablename__ = "department_members"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    department_id: Mapped[int] = mapped_column(ForeignKey("departments.id", ondelete="CASCADE"), primary_key=True)
+
+
+def group_names(db, tenant_key):
+    return db.scalars(select(Department.name).where(Department.tenant_key == tenant_key)
+                      .distinct().order_by(Department.name)).all()

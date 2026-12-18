@@ -1,4 +1,5 @@
 import json
+from dataclasses import dataclass
 from itertools import batched
 from urllib.parse import quote, urljoin
 
@@ -14,6 +15,13 @@ class FeishuUser(BaseModel):
     open_id: str = Field(min_length=1)
     name: str = Field(min_length=1)
     avatar_url: str = ""
+
+
+@dataclass
+class FeishuDirectory:
+    users: list[FeishuUser]
+    departments: dict[str, str]
+    members: dict[str, set[str]]
 
 
 def _contact_data(response):
@@ -39,7 +47,25 @@ def _pages(client, path, **params):
         params["page_token"] = token
 
 
-def _visible_users(client):
+def _employee_names(client, ids):
+    response = client.post(
+        "https://open.feishu.cn/open-apis/directory/v1/employees/mget",
+        params={"employee_id_type": "open_id"},
+        json={"employee_ids": ids, "required_fields": ["base_info.employee_id", "base_info.name"]},
+    )
+    names = {}
+    for employee in _contact_data(response)["data"]["employees"]:
+        base = employee["base_info"]
+        name = base["name"]["name"]
+        # 通讯录 v3 的 name 只有默认值，中文客户端优先显示多语言姓名。
+        chinese = (name.get("i18n_value") or {}).get("zh_cn") or ""
+        names[base["employee_id"]] = chinese.strip() or name["default_value"].strip()
+    if names.keys() != set(ids):
+        raise ValueError("Incomplete employee names")
+    return names
+
+
+def _directory(client, tenant_key):
     params = {"user_id_type": "open_id", "department_id_type": "open_department_id"}
     users, departments = set(), set()
     for page in _pages(client, "scopes", **params):
@@ -49,16 +75,39 @@ def _visible_users(client):
         path = f"departments/{quote(root, safe='')}/children"
         for page in _pages(client, path, fetch_child="true", department_id_type="open_department_id"):
             departments.update(item["open_department_id"] for item in page.get("items") or [])
+    members = {}
     for dept in departments:
+        members[dept] = set()
         for page in _pages(client, "users/find_by_department", department_id=dept, **params):
-            users.update(item["open_id"] for item in page.get("items") or [])
+            members[dept].update(item["open_id"] for item in page.get("items") or [])
+        users.update(members[dept])
+    # 根节点代表整个组织，只用于发现成员。
+    members.pop("0", None)
+    department_names = {}
+    for batch in batched(sorted(members), 20):
+        response = client.get("https://open.feishu.cn/open-apis/contact/v3/departments/batch",
+                              params={**params, "department_ids": list(batch)})
+        for item in _contact_data(response)["data"]["items"]:
+            department_names[item["open_department_id"]] = item["name"].strip()
+    if department_names.keys() != members.keys() or not all(department_names.values()):
+        raise ValueError("Incomplete department list")
+    profiles = []
     for batch in batched(sorted(users), 50):
         response = client.get("https://open.feishu.cn/open-apis/contact/v3/users/batch",
                               params={**params, "user_ids": list(batch)})
         items = _contact_data(response)["data"]["items"]
         if {item["open_id"] for item in items} != set(batch):
             raise ValueError("Incomplete member list")
-        yield from items
+        people = [item for item in items if not item.get("is_agent")]
+        if not people:
+            continue
+        names = _employee_names(client, [item["open_id"] for item in people])
+        for item in people:
+            profiles.append(FeishuUser(
+                tenant_key=tenant_key, open_id=item["open_id"], name=names[item["open_id"]],
+                avatar_url=(item.get("avatar") or {}).get("avatar_72") or "",
+            ))
+    return FeishuDirectory(profiles, department_names, members)
 
 
 def authorize_app(client, settings: Settings):
@@ -95,17 +144,11 @@ def send_task_card(client, settings, *, recipient, title, due, task_key, heading
     return result["data"]["message_id"]
 
 
-def fetch_members(settings: Settings) -> list[FeishuUser]:
+def fetch_directory(settings: Settings) -> FeishuDirectory:
     try:
         with httpx2.Client(timeout=8) as client:
             authorize_app(client, settings)
-            return [
-                FeishuUser(
-                    tenant_key=settings.FEISHU_TENANT_KEY, open_id=item["open_id"], name=item["name"],
-                    avatar_url=(item.get("avatar") or {}).get("avatar_72") or "",
-                )
-                for item in _visible_users(client) if not item.get("is_agent")
-            ]
+            return _directory(client, settings.FEISHU_TENANT_KEY)
     except (httpx2.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise HTTPException(502, "飞书同步失败，请检查通讯录权限和应用可用范围后重试。") from exc
 

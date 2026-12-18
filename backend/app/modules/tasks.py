@@ -10,7 +10,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, Session, aliased, mapped_column
 
 from app.core.database import Base
-from app.modules.users.models import DirectoryMember, User
+from app.modules.users.models import DirectoryMember, User, group_names
 
 
 class Task(Base):
@@ -50,7 +50,7 @@ class TaskNotice(Base):
 class TaskFields(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     title: str = Field(min_length=1, max_length=80)
-    group: Literal["视觉组", "机械组", "电控组", "运营组", "算法组", "队长团"]
+    group: str = Field(min_length=1)
     priority: Literal["高", "中", "低"]
     due: date
     done: StrictBool
@@ -104,6 +104,12 @@ def visible_tasks(db, user, sequence=None):
             view.assigned_by = sender_name
         result.append(view)
     return result
+
+
+def check_group(db, user, group):
+    available = group_names(db, user.tenant_key) or ["视觉组", "机械组", "电控组", "运营组", "算法组", "队长团"]
+    if group not in available:
+        raise HTTPException(422, "小组已变更，请刷新后重新选择。")
 
 
 def check_assignee(db, user, target):
@@ -178,6 +184,7 @@ def task_router(session, current_user, notifications_enabled, record_changes):
             if existing.model_dump(include=NewTask.model_fields.keys()) != body.model_dump():
                 raise HTTPException(409, conflict)
             return existing
+        check_group(db, user, body.group)
         if body.assignee_id is not None:
             save_assignment(db, sequence, user, body, notifications_enabled)
         return finish(db, user, sequence)
@@ -202,6 +209,8 @@ def task_router(session, current_user, notifications_enabled, record_changes):
         fields = body.model_dump(exclude={"version", "assignee_id"})
         statement = update(Task).values(**fields, version=Task.version + 1)
         before = apply_change(db, statement, user.id, task_id, body.version)
+        if body.group != before.group:
+            check_group(db, user, body.group)
         if "assignee_id" in body.model_fields_set:
             check_assignee(db, user, body.assignee_id)
             save_assignment(db, before.sequence, user, body, notifications_enabled)

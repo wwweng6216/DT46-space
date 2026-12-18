@@ -4,12 +4,14 @@ from time import time
 
 import httpx2
 from apscheduler.schedulers.background import BackgroundScheduler
+from fastapi import HTTPException
 from sqlalchemy import select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session, aliased
 
 from app.integrations.feishu import authorize_app, send_task_card
 from app.modules.tasks import Assignment, Task, TaskNotice
+from app.modules.users.directory import sync_directory
 from app.modules.users.models import DirectoryMember, User
 
 BEIJING = timezone(timedelta(hours=8))
@@ -91,9 +93,23 @@ def dispatch(engine, settings):
                 db.commit()
 
 
+def refresh_directory(engine, settings):
+    with Session(engine) as db:
+        try:
+            sync_directory(db, settings)
+        except HTTPException as exc:
+            logger.warning("Feishu directory sync skipped: %s", exc.detail)
+        else:
+            logger.info("Feishu directory synced")
+
+
 def start_scheduler(engine, settings):
     scheduler = BackgroundScheduler(timezone=BEIJING)
-    scheduler.add_job(enqueue_due, "cron", hour=9, minute=0, args=[engine], misfire_grace_time=60)
-    scheduler.add_job(dispatch, "interval", seconds=10, args=[engine, settings])
+    if settings.FEISHU_NOTIFICATIONS_ENABLED:
+        scheduler.add_job(enqueue_due, "cron", hour=9, minute=0, args=[engine], misfire_grace_time=60)
+        scheduler.add_job(dispatch, "interval", seconds=10, args=[engine, settings])
+    if settings.FEISHU_DIRECTORY_SYNC_MINUTES:
+        scheduler.add_job(refresh_directory, "interval", minutes=settings.FEISHU_DIRECTORY_SYNC_MINUTES,
+                          args=[engine, settings], next_run_time=datetime.now(BEIJING), misfire_grace_time=60)
     scheduler.start()
     return scheduler

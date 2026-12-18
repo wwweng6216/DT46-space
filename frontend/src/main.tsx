@@ -1,4 +1,5 @@
 import { createRoot } from 'react-dom/client'
+import axios from 'axios'
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useEffect, useState, type ReactNode } from 'react'
@@ -105,6 +106,7 @@ function Home() {
     queryKey: ['profile', token],
     queryFn: () => getProfile(token!),
     enabled: !!token,
+    refetchInterval: 60000,
   })
   function logout() {
     setSession(null)
@@ -121,7 +123,8 @@ function Home() {
       />
     )
   if (!token) return <Navigate to={login} replace />
-  if (profile.error)
+  const status = axios.isAxiosError(profile.error) && profile.error.response?.status
+  if (profile.error && (!profile.data || status === 401 || status === 403))
     return (
       <LoginFrame>
         <p role="alert">{errorMessage(profile.error)}</p>

@@ -2,11 +2,12 @@ import { useState } from 'react'
 import type { Profile } from './auth'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
-import { day, groups, priorities, type Task } from './workspace'
+import { day, priorities, type Task } from './workspace'
 
 type EditorProps = {
   task?: Task
   members?: Profile[]
+  groups: string[]
   group: string
   save: (task: Task, remove?: boolean) => void
   busy: boolean
@@ -14,7 +15,7 @@ type EditorProps = {
   close: () => void
 }
 
-export function TaskEditor({ task, members, group, save, busy, error, close }: EditorProps) {
+export function TaskEditor({ task, members, groups, group, save, busy, error, close }: EditorProps) {
   const [title, setTitle] = useState(task?.title ?? '')
   const [id] = useState(() => task?.id ?? crypto.randomUUID())
   const [confirmDelete, setConfirmDelete] = useState(false)
@@ -72,7 +73,9 @@ export function TaskEditor({ task, members, group, save, busy, error, close }: E
                 <option value={task.assignee_id}>{task.assignee_name}（请重新选择）</option>
               )}
               {members.map((member) => (
-                <option key={member.id} value={member.id}>{member.name} · #{member.id}</option>
+                <option key={member.id} value={member.id}>
+                  {[member.name, ...(member.departments ?? []), '#' + member.id].join(' · ')}
+                </option>
               ))}
             </select>
             {!members.length && <span className="mt-2 block text-xs text-slate-500">在「战队成员」同步其他队员后即可分配。</span>}
@@ -81,7 +84,8 @@ export function TaskEditor({ task, members, group, save, busy, error, close }: E
         <div className="grid grid-cols-2 gap-4">
           <label>
             所属小组
-            <select name="group" disabled={busy || confirmDelete} defaultValue={task?.group || group || groups[0]}>
+            <select name="group" disabled={busy || confirmDelete} defaultValue={task?.group || group}>
+              {task && !groups.includes(task.group) && <option value={task.group}>{task.group}（历史）</option>}
               {groups.map((value) => (
                 <option key={value}>{value}</option>
               ))}

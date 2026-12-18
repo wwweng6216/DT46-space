@@ -1,5 +1,13 @@
 import { expect, test } from 'vitest'
-import { previewData, changeTask, overview, updateTaskList, filterTasks } from './workspace'
+import { previewData, changeTask, overview, updateTaskList, filterTasks, taskGroups } from './workspace'
+
+test('筛选包含历史小组，新建只使用飞书部门', () => {
+  const task = { ...previewData().tasks[0], group: '原小组' }
+  expect(taskGroups(['导航组', '视觉组'], [task, task])).toEqual({
+    available: ['导航组', '视觉组'], filters: ['导航组', '视觉组', '原小组'],
+  })
+  expect(taskGroups([], []).available).toContain('视觉组')
+})
 
 test('截止日期筛选只统计对应的待办，已完成任务和小组筛选独立生效', () => {
   const task = previewData().tasks[0]

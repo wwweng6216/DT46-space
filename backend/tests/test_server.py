@@ -158,7 +158,7 @@ class ServerTests(unittest.TestCase):
             db.commit()
         return headers
 
-    def sync_directory(self, client, headers, *, fail=False):
+    def sync_directory(self, client, headers, *, fail=False, moved=False, incomplete=False, scheduled=False):
         def feishu(request):
             path = request.url.path
             if path.endswith("/tenant_access_token/internal"):
@@ -170,21 +170,85 @@ class ServerTests(unittest.TestCase):
                     data = {"department_ids": ["od_1"], "has_more": False}
             elif path.endswith("/children"):
                 data = {"items": [{"open_department_id": "od_2"}], "has_more": False}
+            elif path.endswith("/departments/batch"):
+                self.assertEqual(set(request.url.params.get_list("department_ids")), {"od_1", "od_2"})
+                items = [{"open_department_id": "od_1", "name": "算法组"}]
+                if incomplete != "department":
+                    items.append({"open_department_id": "od_2", "name": "硬件组" if moved else "导航组"})
+                data = {"items": items}
             elif path.endswith("/find_by_department"):
-                items = [{"open_id": "ou_456"}] if request.url.params["department_id"] == "od_2" else []
+                items = [{"open_id": "ou_456"}]
+                if moved and request.url.params["department_id"] == "od_1":
+                    items = []
                 data = {"items": items, "has_more": False}
+            elif path.endswith("/employees/mget"):
+                body = json.loads(request.content)
+                self.assertCountEqual(body["required_fields"], ["base_info.employee_id", "base_info.name"])
+                self.assertEqual(request.url.params["employee_id_type"], "open_id")
+                names = {"ou_123": "", "ou_456": "林同学" if moved else "小林"}
+                data = {"employees": [{"base_info": {
+                    "employee_id": uid, "name": {"name": {
+                        "default_value": "小明" if uid == "ou_123" else "用户123",
+                        "i18n_value": {"zh_cn": names[uid]},
+                    }},
+                }} for uid in reversed(body["employee_ids"])]}
+                if incomplete == "employee":
+                    data["employees"].pop()
             else:
                 self.assertTrue(path.endswith("/users/batch"))
                 if fail:
                     return httpx2.Response(403, json={"code": 99991672})
-                names = {"ou_123": "小明", "ou_456": "小林"}
+                names = {"ou_123": "小明", "ou_456": "用户123"}
                 data = {"items": [{"open_id": uid, "name": names[uid]}
                                   for uid in request.url.params.get_list("user_ids")]}
             return httpx2.Response(200, json={"code": 0, "data": data})
 
         upstream = httpx2.Client(transport=httpx2.MockTransport(feishu))
         with patch("app.integrations.feishu.httpx2.Client", return_value=upstream):
+            if scheduled:
+                from app.core.database import create_database
+                from app.scheduler import refresh_directory
+
+                engine = create_database(self.settings.DATABASE_URL)
+                self.addCleanup(engine.dispose)
+                refresh_directory(engine, self.settings)
+                return client.get("/api/members", headers=headers)
             return client.post("/api/members/sync", headers=headers)
+
+    def test_directory_changes_update_profiles_and_preserve_existing_tasks(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            member = self.auth(client, "ou_456")
+            self.sync_directory(client, captain).raise_for_status()
+            profile = client.get("/api/users/me", headers=member).json()
+            self.assertCountEqual(profile["departments"], ["算法组", "导航组"])
+            task = {**self.task, "group": "导航组", "assignee_id": profile["id"]}
+            client.post("/api/tasks", headers=captain, json=task).raise_for_status()
+            for missing in ("department", "employee"):
+                self.assertEqual(self.sync_directory(client, captain, incomplete=missing).status_code, 502)
+                self.assertEqual(client.get("/api/users/me", headers=member).json(), profile)
+            roster = self.sync_directory(client, captain, moved=True, scheduled=True).json()
+            self.assertEqual(next(m for m in roster if m["id"] == profile["id"])["departments"], ["硬件组"])
+            self.login(client, open_id="ou_456", name="旧昵称").raise_for_status()
+            current = client.get("/api/users/me", headers=member).json()
+            self.assertEqual(current["name"], "林同学")
+            self.assertCountEqual(current["groups"], ["硬件组", "算法组"])
+            existing, = client.get("/api/tasks", headers=captain).json()
+            self.assertEqual(existing["assignee_name"], "林同学")
+            fields = {**task, "done": True, "version": 1}
+            path = "/api/tasks/" + fields.pop("id")
+            self.assertEqual(client.put(path, headers=captain, json=fields).json()["group"], "导航组")
+            self.assertEqual(client.post("/api/tasks", headers=captain, json={"group": "导航组",
+                             "title": "测试", "priority": "中", "due": self.task["due"]}).status_code, 422)
+
+    def test_directory_schedule_runs_without_task_notifications(self):
+        from app.scheduler import start_scheduler
+
+        self.settings.FEISHU_DIRECTORY_SYNC_MINUTES = 30
+        with patch("app.scheduler.BackgroundScheduler") as scheduler:
+            start_scheduler(None, self.settings)
+            scheduler.return_value.add_job.assert_called_once()
+            self.assertEqual(scheduler.return_value.add_job.call_args.kwargs["minutes"], 30)
 
     def test_roster_sync_is_captain_only_and_preserves_roles_and_disabled_users(self):
         with self.client() as client:

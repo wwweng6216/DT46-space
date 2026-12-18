@@ -1,7 +1,14 @@
 import axios from 'axios'
 import { create } from 'zustand'
 
-export type Profile = { id: number; name: string; avatar_url: string; role: string }
+export type Profile = {
+  id: number
+  name: string
+  avatar_url: string
+  role: string
+  departments?: string[]
+  groups?: string[]
+}
 export const appId = import.meta.env.VITE_FEISHU_APP_ID?.trim()
 export const previewAvailable = import.meta.env.DEV
 const tokenKey = 'dt46.session'

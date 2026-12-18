@@ -13,6 +13,7 @@ export function useMembers(user: Profile) {
   const members = useQuery({
     queryKey,
     enabled: user.role === 'captain' && !!token,
+    refetchInterval: 60000,
     queryFn: async ({ signal }) => (await api.get<Profile[]>('/members', { headers, signal })).data,
   })
   const sync = useMutation({
@@ -21,6 +22,8 @@ export function useMembers(user: Profile) {
       await client.cancelQueries({ queryKey })
       client.setQueryData(queryKey, roster)
       void client.invalidateQueries({ queryKey: ['profile'] })
+      void client.invalidateQueries({ queryKey: ['tasks', user.id] })
+      void client.invalidateQueries({ queryKey: ['feed', user.id] })
     },
   })
   return { members, sync }
@@ -34,6 +37,7 @@ export function useTasks(userId: number, preview: boolean) {
   const list = useQuery({
     queryKey,
     enabled: !preview && !!token,
+    refetchInterval: 60000,
     staleTime: 0,
     queryFn: async ({ signal }) => (await api.get<Task[]>('/tasks', { headers, signal })).data,
   })

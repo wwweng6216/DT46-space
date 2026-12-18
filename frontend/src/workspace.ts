@@ -1,4 +1,10 @@
-export const groups = ['视觉组', '机械组', '电控组', '运营组', '算法组', '队长团']
+const defaultGroups = ['视觉组', '机械组', '电控组', '运营组', '算法组', '队长团']
+
+export function taskGroups(departments: string[] | undefined, tasks: Task[]) {
+  const available = departments?.length ? departments : defaultGroups
+  const filters = [...new Set([...available, ...tasks.map((task) => task.group)])]
+  return { available, filters }
+}
 export const priorities = ['高', '中', '低']
 export type Task = {
   id: string

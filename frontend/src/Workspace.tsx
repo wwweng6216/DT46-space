@@ -38,7 +38,7 @@ import {
   dueLabel,
   elapsed,
   filterTasks,
-  groups,
+  taskGroups,
   overview,
   previewData,
   taskKey,
@@ -133,7 +133,9 @@ export function Workspace({ user, preview, logout }: Props) {
   const [now, setNow] = useState(() => new Date())
   const active = links.find(([path]) => path === pathname) ?? links[0]
   const home = active[0] === '/'
-  const group = params.get('group') || ''
+  const { available, filters: groups } = taskGroups(user.groups, data.tasks)
+  const requestedGroup = params.get('group') || ''
+  const group = groups.includes(requestedGroup) ? requestedGroup : ''
   const filter = taskFilters.find((item) => item.value === params.get('status')) ?? taskFilters[0]
   const counts = overview(data)
   const unreadCount = preview ? counts.unread : unread
@@ -178,6 +180,13 @@ export function Workspace({ user, preview, logout }: Props) {
   }, [pathname])
 
   const linkedTask = pathname === '/tasks' && params.get('task')
+  useEffect(() => {
+    if (linkedTask || !requestedGroup || group || (!preview && !list.isSuccess)) return
+    const next = new URLSearchParams(params)
+    next.delete('group')
+    setParams(next, { replace: true })
+  }, [group, requestedGroup, linkedTask, list.isSuccess, preview, params, setParams])
+
   useEffect(() => {
     if (!linkedTask || !list.isSuccess || list.isFetching) return
     const task = list.data.find((item) => taskKey(item) === linkedTask)
@@ -269,9 +278,9 @@ export function Workspace({ user, preview, logout }: Props) {
         <div className="groups">
           <h2>按小组查看</h2>
           {groups.map((name, i) => (
-            <Link key={name} to={'/tasks?group=' + name} aria-current={group === name ? 'page' : undefined}>
-              <i className={'color-' + i} />
-              {name}
+            <Link key={name} to={'/tasks?group=' + encodeURIComponent(name)} aria-current={group === name ? 'page' : undefined}>
+              <i className={'color-' + (i % 6)} />
+              <span className="truncate" title={name}>{name}</span>
             </Link>
           ))}
         </div>
@@ -335,9 +344,12 @@ export function Workspace({ user, preview, logout }: Props) {
                   {roster.map((member) => (
                     <div key={member.id} className="flex items-center gap-3 border-t border-slate-100 py-4">
                       <Avatar user={member} />
-                      <span className="min-w-0 truncate font-medium">{member.name}{member.id === user.id && '（我）'}</span>
-                      <span className="text-xs text-slate-500">#{member.id}</span>
-                      <span className={'ml-auto tag ' + (member.role === 'captain' ? 'color-0' : 'color-1')}>
+                      <div className="min-w-0 break-words">
+                        <span className="font-medium">{member.name}{member.id === user.id && '（我）'}</span>
+                        <span className="ml-2 text-xs text-slate-500">#{member.id}</span>
+                        <p className="mt-1 text-sm text-slate-500">{member.departments?.join(' · ') || '未分配部门'}</p>
+                      </div>
+                      <span className={'ml-auto shrink-0 tag ' + (member.role === 'captain' ? 'color-0' : 'color-1')}>
                         {member.role === 'captain' ? '队长' : '队员'}
                       </span>
                     </div>
@@ -429,7 +441,7 @@ export function Workspace({ user, preview, logout }: Props) {
                         {task.assigned_by && <small className="block truncate text-slate-500">来自 {task.assigned_by}</small>}
                         {task.assignee_name && <small className="block truncate text-slate-500">负责人 {task.assignee_name}</small>}
                       </span>
-                      <span className={'tag color-' + groups.indexOf(task.group)}>{task.group}</span>
+                      <span className={'tag color-' + (groups.indexOf(task.group) % 6)}>{task.group}</span>
                       <Flag
                         aria-label={task.priority + '优先级'}
                         size={15}
@@ -506,7 +518,7 @@ export function Workspace({ user, preview, logout }: Props) {
                     </Button>
                   )}
                 </section>
-                {showProgress && <GroupProgress tasks={data.tasks} />}
+                {showProgress && <GroupProgress tasks={data.tasks} groups={groups} />}
               </div>
             )}
             {pathname === '/expenses' && (
@@ -551,6 +563,7 @@ export function Workspace({ user, preview, logout }: Props) {
             <div>
               <strong>{user.name}</strong>
               <p className="text-sm text-slate-500">{role}</p>
+              {!preview && <p className="mt-1 text-sm text-slate-500">{user.departments?.join(' · ') || '未分配部门'}</p>}
             </div>
           </div>
           {preview && <p className="mb-5 text-sm text-slate-500">示例数据仅保存在当前浏览器中。</p>}
@@ -584,7 +597,8 @@ export function Workspace({ user, preview, logout }: Props) {
         <TaskEditor
           task={dialog === 'create' ? undefined : dialog}
           members={captain ? roster.filter((member) => member.id !== user.id) : undefined}
-          group={group}
+          groups={available}
+          group={available.includes(group) ? group : user.departments?.[0] || available[0]}
           busy={change.isPending}
           error={taskError ?? undefined}
           save={save}
@@ -624,7 +638,7 @@ function Empty({ text }: { text: string }) {
   )
 }
 
-function GroupProgress({ tasks }: { tasks: Task[] }) {
+function GroupProgress({ tasks, groups }: { tasks: Task[]; groups: string[] }) {
   return (
     <section className="panel listing progress-list">
       <div className="section-head">
@@ -635,9 +649,9 @@ function GroupProgress({ tasks }: { tasks: Task[] }) {
         const items = tasks.filter((task) => task.group === group)
         if (!items.length) return null
         const done = items.filter((task) => task.done).length
-        const url = '/tasks?group=' + group + (done === items.length ? '&status=done' : '')
+        const url = '/tasks?group=' + encodeURIComponent(group) + (done === items.length ? '&status=done' : '')
         return (
-          <Link key={group} className={'group-progress color-' + i} to={url}>
+          <Link key={group} className={'group-progress color-' + (i % 6)} to={url}>
             <span>{group}</span>
             <progress value={done} max={items.length} aria-label={group + '完成进度'} />
             <span>{done} / {items.length}</span>

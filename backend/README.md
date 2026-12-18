@@ -26,6 +26,12 @@ uv run --locked python main.py
 uv run --locked python -m unittest discover -s tests -v
 ```
 
+## 飞书通讯录同步
+
+应用身份需要通讯录基本信息、用户基本信息、部门基础信息权限，以及 `directory:employee:read` 和 `directory:employee.base.name.name:read`。员工数据范围需覆盖通讯录可见成员。队长可在「战队成员」点击「同步飞书成员」。在 Compose 项目根目录的 `.env` 设置 `FEISHU_DIRECTORY_SYNC_MINUTES=15` 后运行 `docker compose up -d`，服务启动时和每 15 分钟同步一次。默认值 0 关闭定时同步。
+
+姓名优先使用飞书中文姓名，空值回退到默认姓名。每位成员可以属于多个部门，任务保留创建时的小组分类。同步失败时保留上次成功的名单。
+
 ## 飞书任务通知
 
 默认关闭。发布飞书应用的机器人能力并开通应用身份权限 `im:message:send_as_bot`，确认 `FEISHU_REDIRECT_URI` 指向正式站点。将 Compose 项目根目录的 `.env` 设为 `FEISHU_NOTIFICATIONS_ENABLED=true`，运行 `docker compose up -d`。本地直接运行时使用 `backend/.env`。
