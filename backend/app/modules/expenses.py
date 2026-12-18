@@ -10,6 +10,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from PIL import Image
 from pydantic import BaseModel, Field
+from pypdf import PdfReader
+from pypdf.errors import DependencyError, PyPdfError
 from sqlalchemy import ForeignKey, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
@@ -22,6 +24,7 @@ from app.modules.users.models import DirectoryMember, User
 STATUS = {"pending": "待审核", "approved": "已通过", "rejected": "已驳回", "paid": "已打款"}
 BEIJING = timezone(timedelta(hours=8))
 PRIVATE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+MAX_INVOICE_BYTES = 8 * 1024 * 1024
 
 
 class Expense(Base):
@@ -75,6 +78,26 @@ def describe(item, invoice, payment):
         "payer": item.payer, "paid_at": timestamp(item.paid_at),
         "invoice": invoice, "payment": payment,
     }
+
+
+def read_invoice(upload: UploadFile | None):
+    if upload is None:
+        return None
+    if not (upload.filename or "").lower().endswith(".pdf"):
+        raise HTTPException(422, "发票仅支持 PDF 文件")
+    data = upload.file.read(MAX_INVOICE_BYTES + 1)
+    if len(data) > MAX_INVOICE_BYTES:
+        raise HTTPException(422, "发票 PDF 不能超过 8 MB")
+    if not data.startswith(b"%PDF-") or not data.rstrip().endswith(b"%%EOF"):
+        raise HTTPException(422, "请上传完整的 PDF 发票")
+    try:
+        reader = PdfReader(BytesIO(data))
+        if not reader.pages:
+            raise HTTPException(422, "发票 PDF 没有页面")
+    except (PyPdfError, DependencyError, ValueError, TypeError, LookupError, OSError, RecursionError) as exc:
+        raise HTTPException(422, "无法读取发票，请上传完整且可直接打开的 PDF") from exc
+    # 保留原件字节，避免重新编码破坏电子签章。
+    return data
 
 
 def read_photo(upload):
@@ -168,12 +191,17 @@ def expense_router(session, current_user, notifications_enabled):
         return spreadsheet(rows)
 
     @router.get("/{expense_id}/{kind}")
-    def photo(expense_id: UUID, kind: Literal["invoice", "payment"],
-              user: User = Depends(member), db: Session = Depends(session)):
+    def evidence(expense_id: UUID, kind: Literal["invoice", "payment"],
+                 user: User = Depends(member), db: Session = Depends(session)):
         item = db.scalar(visible(user).where(Expense.id == expense_id))
         content = getattr(item, kind) if item else None
         if not content:
             raise HTTPException(404, "凭证不存在或无权查看")
+        if kind == "invoice" and content.startswith(b"%PDF-"):
+            return Response(content, media_type="application/pdf", headers={
+                **PRIVATE, "Content-Disposition": f'inline; filename="invoice-{expense_id}.pdf"',
+            })
+        # 旧版发票与付款截图均以 JPEG 保存。
         return Response(content, media_type="image/jpeg", headers=PRIVATE)
 
     @router.post("", status_code=201)
@@ -185,9 +213,9 @@ def expense_router(session, current_user, notifications_enabled):
         if not title or any(ord(char) < 32 for char in title):
             raise HTTPException(422, "请填写报销用途")
         if not invoice and not payment:
-            raise HTTPException(422, "请至少上传一张发票或付款截图")
+            raise HTTPException(422, "请上传 PDF 发票或付款截图")
         fields = dict(applicant_id=user.id, tenant_key=user.tenant_key, title=title, group=group, cents=cents,
-                      invoice=read_photo(invoice), payment=read_photo(payment))
+                      invoice=read_invoice(invoice), payment=read_photo(payment))
         created = db.execute(insert(Expense).values(id=id, **fields).on_conflict_do_nothing()).rowcount
         item = db.get(Expense, id)
         if created:

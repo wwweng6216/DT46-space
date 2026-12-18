@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
-import { ChevronRight, Download, ReceiptText } from 'lucide-react'
+import { ChevronRight, Download, FileText, ReceiptText } from 'lucide-react'
 import { api, errorMessage, useAuth, type Profile } from './auth'
 import { amountInCents, expenseTotals, statuses, type Claim, type useExpenses } from './expenses'
 import { Button } from './components/ui/button'
@@ -15,30 +15,41 @@ const evidence = { invoice: '发票', payment: '付款截图' }
 const actions = { approve: '审核通过', reject: '驳回申请', pay: '标记已打款' }
 type Decision = keyof typeof actions
 
-function Photo({ id, kind }: { id: string; kind: keyof typeof evidence }) {
+function Evidence({ id, kind }: { id: string; kind: keyof typeof evidence }) {
   const token = useAuth(state => state.token)
   const [url, setUrl] = useState('')
-  const photo = useQuery({
-    queryKey: ['photo', id, kind],
+  const file = useQuery({
+    queryKey: ['evidence', id, kind],
     gcTime: 0,
     queryFn: async ({ signal }) => (await api.get<Blob>('/expenses/' + id + '/' + kind, {
       responseType: 'blob', signal, headers: { Authorization: 'Bearer ' + token },
     })).data,
   })
   useEffect(() => {
-    if (!photo.data) return
-    const src = URL.createObjectURL(photo.data)
+    if (!file.data) return
+    const src = URL.createObjectURL(file.data)
     setUrl(src)
     return () => URL.revokeObjectURL(src)
-  }, [photo.data])
+  }, [file.data])
   return (
     <div className="min-w-0 flex-1">
       <p className="mb-2 text-sm text-slate-500">{evidence[kind]}</p>
-      {photo.isError && <p role="alert">无法读取凭证</p>}
-      {photo.isLoading && <p role="status">正在加载…</p>}
-      {url && <a href={url} target="_blank" rel="noreferrer" title="查看大图">
-        <img className="h-32 w-full rounded-lg bg-slate-50 object-contain" src={url} alt={evidence[kind]} />
-      </a>}
+      {file.isError && <p role="alert">无法读取凭证</p>}
+      {file.isLoading && <p role="status">正在加载…</p>}
+      {url && (file.data?.type === 'application/pdf' ? (
+        <div className="flex h-32 flex-col items-center justify-center gap-3 rounded-lg bg-slate-50 text-sm">
+          <a href={url} target="_blank" rel="noreferrer" className="text-brand flex items-center gap-1">
+            <FileText size={16} />查看 PDF
+          </a>
+          <a href={url} download={'发票-' + id + '.pdf'} className="flex items-center gap-1 text-slate-600">
+            <Download size={15} />下载原件
+          </a>
+        </div>
+      ) : (
+        <a href={url} target="_blank" rel="noreferrer" title="查看大图">
+          <img className="h-32 w-full rounded-lg bg-slate-50 object-contain" src={url} alt={evidence[kind]} />
+        </a>
+      ))}
     </div>
   )
 }
@@ -62,10 +73,9 @@ function ClaimForm({ groups, initial, submit, busy }: {
         </select></label>
       </div>
       <fieldset className="grid min-w-0 gap-3">
-        <legend className="mb-2 text-sm text-slate-500">至少上传一张凭证，图片将自动压缩</legend>
-        {Object.entries(evidence).map(([key, name]) => (
-          <label key={key}>{name}<input name={key} type="file" accept="image/jpeg,image/png,image/webp" /></label>
-        ))}
+        <legend className="mb-2 text-sm text-slate-500">发票和付款截图至少上传一份</legend>
+        <label>发票（仅 PDF，最大 8 MB）<input name="invoice" type="file" accept=".pdf,application/pdf" /></label>
+        <label>付款截图<input name="payment" type="file" accept="image/jpeg,image/png,image/webp" /></label>
       </fieldset>
       <Button disabled={busy}>{busy ? '正在处理凭证…' : '提交申请'}</Button>
     </form>
@@ -106,12 +116,19 @@ async function submission(data: FormData) {
   if (!String(data.get('title')).trim()) throw new Error('请填写报销用途。')
   data.set('cents', String(cents))
   data.delete('amount')
-  for (const key of Object.keys(evidence)) {
-    const file = data.get(key)
-    if (file instanceof File && file.size) data.set(key, await compressImage(file), key + '.jpg')
-    else data.delete(key)
+  const invoice = data.get('invoice')
+  if (invoice instanceof File && invoice.name) {
+    if (invoice.size > 8 * 1024 * 1024) throw new Error('发票 PDF 不能超过 8 MB。')
+    if (!/\.pdf$/i.test(invoice.name) || await invoice.slice(0, 5).text() !== '%PDF-') {
+      throw new Error('发票仅支持 PDF 文件，请重新选择。')
+    }
+  } else {
+    data.delete('invoice')
   }
-  if (!data.has('invoice') && !data.has('payment')) throw new Error('请上传发票或付款截图。')
+  const payment = data.get('payment')
+  if (payment instanceof File && payment.size) data.set('payment', await compressImage(payment), 'payment.jpg')
+  else data.delete('payment')
+  if (!data.has('invoice') && !data.has('payment')) throw new Error('请上传 PDF 发票或付款截图。')
   return data
 }
 
@@ -131,8 +148,8 @@ function ClaimDetail({ item, review, decide, busy }: {
         <p className="mt-1 text-sm text-slate-500">{item.applicant} · {item.group} · {item.created_at}</p>
       </div>
       <div className="flex gap-3">
-        {item.invoice && <Photo id={item.id} kind="invoice" />}
-        {item.payment && <Photo id={item.id} kind="payment" />}
+        {item.invoice && <Evidence id={item.id} kind="invoice" />}
+        {item.payment && <Evidence id={item.id} kind="payment" />}
       </div>
       {item.reviewed_at && <div className="grid gap-2 rounded-xl bg-slate-50 p-3 text-sm">
         <p>{item.reviewer} {item.status === 'rejected' ? '驳回申请' : '审核通过'} · {item.reviewed_at}</p>

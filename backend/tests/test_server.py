@@ -672,15 +672,49 @@ class ServerTests(unittest.TestCase):
         client.headers.update(captain)
         return engine, {**self.task, "assignee_id": target}, messages, deliver
 
+    def invoice_pdf(self):
+        from io import BytesIO
+        from pypdf import PdfWriter
+
+        data = BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(width=420, height=300)
+        writer.write(data)
+        return data.getvalue()
+
     def expense(self, client, headers, **changes):
+        fields = {"id": str(uuid4()), "title": "=采购", "group": "算法组", "cents": "12345", **changes}
+        return client.post("/api/expenses", headers=headers, data=fields,
+                           files={"invoice": ("test.PDF", self.invoice_pdf(), "application/pdf")})
+
+    def test_invoice_only_accepts_pdf_and_preserves_legacy_jpeg_and_payment(self):
         from io import BytesIO
         from PIL import Image
 
         image = BytesIO()
         Image.new("RGB", (32, 32), "white").save(image, "JPEG")
-        fields = {"id": str(uuid4()), "title": "=采购", "group": "算法组", "cents": "12345", **changes}
-        return client.post("/api/expenses", headers=headers, data=fields,
-                           files={"invoice": ("test.jpg", image.getvalue(), "image/jpeg")})
+        jpeg = image.getvalue()
+        pdf = self.invoice_pdf()
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            fields = {"id": str(uuid4()), "title": "采购", "group": "算法组", "cents": "12345"}
+            for name, data in (("x.jpg", jpeg), ("x.pdf", jpeg), ("x.jpg", pdf), ("x.pdf", pdf[:-10]),
+                               ("x.pdf", b"%PDF-1.7\ninvalid\n%%EOF"), ("x.pdf", pdf + b" " * (8 * 1024**2))):
+                with self.subTest(name=name, size=len(data)):
+                    files = {"invoice": (name, data, "application/pdf"), "payment": ("pay.jpg", jpeg, "image/jpeg")}
+                    self.assertEqual(client.post("/api/expenses", headers=captain, data=fields, files=files).status_code, 422)
+            files = {"payment": ("pay.jpg", jpeg, "image/jpeg")}
+            created = client.post("/api/expenses", headers=captain, data=fields, files=files)
+            self.assertEqual(created.status_code, 201)
+            path = "/api/expenses/" + fields["id"]
+            self.assertEqual(client.get(path + "/payment", headers=captain).content, jpeg)
+            with closing(sqlite3.connect(self.db)) as db:
+                db.execute("UPDATE expenses SET invoice = payment")
+                db.commit()
+            old = client.get(path + "/invoice", headers=captain)
+            self.assertEqual(old.headers["content-type"], "image/jpeg")
+            self.assertEqual(old.content, jpeg)
 
     def test_expense_privacy_roles_and_export(self):
         from io import BytesIO
@@ -708,7 +742,9 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(act(member, "approve").status_code, 403)
             client.put(role, headers=captain, json={"enabled": True}).raise_for_status()
             self.sync_directory(client, captain).raise_for_status()
-            self.assertEqual(client.get(path + "/invoice", headers=member).headers["content-type"], "image/jpeg")
+            invoice = client.get(path + "/invoice", headers=member)
+            self.assertEqual(invoice.headers["content-type"], "application/pdf")
+            self.assertEqual(invoice.content, self.invoice_pdf())
             self.assertEqual(act(member, "pay").status_code, 409)
             self.assertEqual(act(member, "approve").json()["status"], "approved")
             self.assertEqual(act(member, "approve").status_code, 409)
@@ -757,7 +793,7 @@ class ServerTests(unittest.TestCase):
             self.assertIn("/expenses?expense=" + key, messages[0]["content"])
             self.assertNotIn("补充凭证", messages[0]["content"])
 
-    def test_expense_requires_valid_amount_group_and_image(self):
+    def test_expense_requires_valid_amount_group_and_evidence(self):
         with self.client() as client:
             captain = self.captain(client)
             self.sync_directory(client, captain).raise_for_status()
