@@ -2,6 +2,25 @@ import { useQuery } from '@tanstack/react-query'
 import { api, useAuth, type Profile } from './auth'
 
 export const statuses = { pending: '待审核', approved: '已通过', rejected: '已驳回', paid: '已打款' }
+export type InvoiceItem = {
+  name: string | null
+  quantity: string | null
+  unit_price: string | null
+  amount: string | null
+}
+export type InvoiceFields = {
+  source: 'pdf' | 'manual' | 'none'
+  number: string | null
+  issued_on: string | null
+  buyer_name: string | null
+  buyer_tax_id: string | null
+  seller_name: string | null
+  seller_tax_id: string | null
+  items: InvoiceItem[]
+  amount_cents: number | null
+  tax_cents: number | null
+  total_cents: number | null
+}
 export type Claim = {
   id: string
   applicant_id: number
@@ -18,6 +37,7 @@ export type Claim = {
   paid_at: string | null
   invoice: boolean
   payment: boolean
+  invoice_fields: InvoiceFields | null
 }
 
 export function useExpenses(user: Profile, enabled: boolean) {

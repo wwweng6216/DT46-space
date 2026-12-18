@@ -983,3 +983,297 @@ class ServerTests(unittest.TestCase):
     def test_production_rejects_placeholder_secret(self):
         with self.assertRaises(ValueError):
             Settings(_env_file=None, APP_ENV="prod", JWT_SECRET_KEY="change-me-in-production")
+    invoice_text = """电子发票（普通发票）
+发票号码：24312000000123456789
+开票日期：2024年03月15日
+购 名称：哈尔滨工业大学
+买 统一社会信用代码/纳税人识别号：12230000414002191T
+方
+信
+息
+销 名称：哈尔滨市南岗区鑫达五金商店
+售 统一社会信用代码/纳税人识别号：92230103MA1B8XYZ1K
+方
+信
+息
+项目名称 规格型号 单位 数量 单价 金额 税率/征收率 税额
+*五金*螺栓 M6x30 个 50 0.80 40.00 13% 5.20
+合 计 ¥40.00 ¥5.20
+价税合计（大写） 肆拾伍圆贰角整 （小写）¥45.20
+开票人：王芳"""
+
+    legacy_invoice_text = """增值税电子普通发票
+发票代码：011002100311
+发票号码：12345678
+开票日期：2021年03月15日
+购买方 名 称：哈尔滨工业大学 纳税人识别号：12230000414002191T
+销售方 名称：哈尔滨市南岗区鑫达五金商店 纳税人识别号：92230103MA1B8XYZ1K
+货物或应税劳务、服务名称 规格型号 单位 数量 单价 金额 税率 税额
+*文具*笔记本 本 10 12.00 120.00 13% 15.60
+*文具*中性笔 支 20 3.00 60.00 13% 7.80
+合 计 ¥180.00 ¥23.40
+价税合计（大写） 贰佰零叁圆肆角整 （小写）¥203.40"""
+
+    def test_invoice_fields_parse_from_pdf_text_layer(self):
+        from app.modules.invoices import extract_text, has_fields, parse_invoice_text
+
+        self.assertEqual(parse_invoice_text(self.invoice_text), {
+            "number": "24312000000123456789", "issued_on": "2024-03-15",
+            "buyer_name": "哈尔滨工业大学", "buyer_tax_id": "12230000414002191T",
+            "seller_name": "哈尔滨市南岗区鑫达五金商店", "seller_tax_id": "92230103MA1B8XYZ1K",
+            "items": [{"name": "螺栓", "quantity": "50", "unit_price": "0.80", "amount": "40.00"}],
+            "amount_cents": 4000, "tax_cents": 520, "total_cents": 4520,
+        })
+        self.assertEqual(parse_invoice_text(self.legacy_invoice_text), {
+            "number": "12345678", "issued_on": "2021-03-15",
+            "buyer_name": "哈尔滨工业大学", "buyer_tax_id": "12230000414002191T",
+            "seller_name": "哈尔滨市南岗区鑫达五金商店", "seller_tax_id": "92230103MA1B8XYZ1K",
+            "items": [
+                {"name": "笔记本", "quantity": "10", "unit_price": "12.00", "amount": "120.00"},
+                {"name": "中性笔", "quantity": "20", "unit_price": "3.00", "amount": "60.00"},
+            ],
+            "amount_cents": 18000, "tax_cents": 2340, "total_cents": 20340,
+        })
+        # 数量列留空时只取单价和金额。
+        service = parse_invoice_text("*研发和技术服务*技术服务费  1000.00 1000.00 6% 60.00")
+        self.assertEqual(service["items"], [
+            {"name": "技术服务费", "quantity": None, "unit_price": "1000.00", "amount": "1000.00"},
+        ])
+        self.assertFalse(has_fields(parse_invoice_text("")))
+        self.assertFalse(has_fields(parse_invoice_text("无法识别的乱码 0000")))
+        self.assertEqual(extract_text(self.invoice_pdf()), "")
+        with self.assertLogs("pypdf._reader", "WARNING"):
+            self.assertEqual(extract_text(b"not a pdf file"), "")
+
+    def test_expense_invoice_fields_parsing_manual_edit_and_export(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            member = self.auth(client, "ou_456")
+            with patch("app.modules.invoices.extract_text", return_value=self.invoice_text):
+                parsed = self.expense(client, member)
+            self.assertEqual(parsed.status_code, 201)
+            fields = parsed.json()["invoice_fields"]
+            self.assertEqual(fields["source"], "pdf")
+            self.assertEqual(fields["number"], "24312000000123456789")
+            self.assertEqual(fields["buyer_name"], "哈尔滨工业大学")
+            self.assertEqual(fields["seller_name"], "哈尔滨市南岗区鑫达五金商店")
+            self.assertEqual(fields["items"][0]["unit_price"], "0.80")
+            self.assertEqual(fields["total_cents"], 4520)
+
+            # 图片型 PDF 读不到文本层，留给财务补填。
+            scanned = self.expense(client, member)
+            self.assertEqual(scanned.status_code, 201)
+            self.assertEqual(scanned.json()["invoice_fields"]["source"], "none")
+            self.assertIsNone(scanned.json()["invoice_fields"]["number"])
+
+            # 只有付款截图的单据没有发票信息，申请人可以自己补填。
+            image = BytesIO()
+            from PIL import Image
+
+            Image.new("RGB", (32, 32), "white").save(image, "JPEG")
+            paid_only = client.post("/api/expenses", headers=member, data={
+                "id": str(uuid4()), "title": "只有付款截图", "group": "算法组", "cents": "500",
+            }, files={"payment": ("pay.jpg", image.getvalue(), "image/jpeg")})
+            self.assertEqual(paid_only.status_code, 201)
+            self.assertIsNone(paid_only.json()["invoice_fields"])
+            no_invoice = {"number": "12345678", "item_name": "螺栓", "unit_price": "0.80"}
+            own = client.put("/api/expenses/" + paid_only.json()["id"] + "/invoice",
+                             headers=member, json=no_invoice)
+            self.assertEqual(own.status_code, 200)
+            self.assertEqual(own.json()["invoice_fields"]["source"], "manual")
+
+            target = client.get("/api/users/me", headers=member).json()["id"]
+            client.put(f"/api/members/{target}/finance", headers=captain, json={"enabled": True}).raise_for_status()
+            self.sync_directory(client, captain).raise_for_status()
+            edit = {"number": "12345678", "issued_on": "2024-03-15", "buyer_name": "哈尔滨工业大学",
+                    "buyer_tax_id": "12230000414002191T", "seller_name": "鑫达五金商店",
+                    "item_name": "螺栓", "unit_price": "0.8", "total": "45.2"}
+            path = "/api/expenses/" + scanned.json()["id"] + "/invoice"
+            self.assertEqual(client.put(path, headers=member, json={**edit, "unknown": 1}).status_code, 422)
+            self.assertEqual(client.put("/api/expenses/" + str(uuid4()) + "/invoice",
+                                        headers=member, json=edit).status_code, 404)
+            corrected = client.put(path, headers=member, json=edit)
+            self.assertEqual(corrected.status_code, 200)
+            manual = corrected.json()["invoice_fields"]
+            self.assertEqual(manual["source"], "manual")
+            self.assertEqual(manual["number"], "12345678")
+            self.assertEqual(manual["issued_on"], "2024-03-15")
+            self.assertEqual(manual["items"], [
+                {"name": "螺栓", "quantity": None, "unit_price": "0.80", "amount": "45.20"},
+            ])
+            self.assertEqual(manual["total_cents"], 4520)
+            # 重传同一单据是幂等重试，不能覆盖财务已填写的发票信息。
+            retried = self.expense(client, member, id=scanned.json()["id"])
+            self.assertEqual(retried.status_code, 201)
+            self.assertEqual(retried.json()["invoice_fields"]["source"], "manual")
+            self.assertEqual(retried.json()["invoice_fields"]["number"], "12345678")
+
+            report = client.get("/api/expenses/export", headers=member)
+            sheet = load_workbook(BytesIO(report.content)).active
+            header = [cell.value for cell in sheet[1]]
+            self.assertEqual(header[12:19], ["发票号码", "开票日期", "购买方", "销售方", "项目", "单价", "价税合计（元）"])
+            rows = {row[3].value: row for row in sheet.iter_rows(min_row=2)}
+            exported = rows["=采购"]
+            self.assertEqual([cell.value for cell in exported[12:19]], [
+                "24312000000123456789", "2024-03-15", "哈尔滨工业大学", "哈尔滨市南岗区鑫达五金商店",
+                "螺栓", "0.80", 45.2,
+            ])
+
+        with self.client() as client:
+            client.headers.update(self.auth(client, "ou_456"))
+            restored = client.get("/api/expenses").json()
+            self.assertEqual(len(restored), 3)
+            self.assertEqual(next(item for item in restored if item["id"] == scanned.json()["id"])
+                             ["invoice_fields"]["source"], "manual")
+
+    def test_rejected_expense_can_be_revised_by_applicant(self):
+        from io import BytesIO
+        from PIL import Image
+
+        image = BytesIO()
+        Image.new("RGB", (32, 32), "white").save(image, "JPEG")
+        jpeg = image.getvalue()
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            member = self.auth(client, "ou_456")
+            created = self.expense(client, member)
+            key = created.json()["id"]
+            original = client.get(f"/api/expenses/{key}/invoice", headers=member).content
+            revise = {"title": "补齐发票后的采购", "group": "算法组", "cents": "20000"}
+            path = f"/api/expenses/{key}/revise"
+            # 待审核期间不能修改，财务也不能替别人改。
+            self.assertEqual(client.post(path, headers=member, data=revise).status_code, 409)
+            client.post(f"/api/expenses/{key}", headers=captain,
+                        json={"action": "reject", "reason": "金额与发票不符"}).raise_for_status()
+            self.assertEqual(client.post(path, headers=captain, data=revise).status_code, 404)
+            self.assertEqual(client.post(f"/api/expenses/{uuid4()}/revise", headers=member,
+                                         data=revise).status_code, 404)
+            for invalid in ({"title": "  "}, {"title": "a" * 121}, {"group": "陌生组"},
+                            {"cents": "0"}, {"cents": "1.5"}):
+                with self.subTest(invalid=invalid):
+                    self.assertEqual(client.post(path, headers=member,
+                                                 data={**revise, **invalid}).status_code, 422)
+
+            self.assertEqual(client.get("/api/inbox", headers=member).json()["items"][0]["action"], "报销已驳回")
+            with patch("app.modules.invoices.extract_text", return_value=self.invoice_text):
+                revised = client.post(path, headers=member, data={**revise, "title": " 补齐发票后的采购 "},
+                                      files={"invoice": ("new.pdf", self.invoice_pdf(), "application/pdf"),
+                                             "payment": ("new.jpg", jpeg, "image/jpeg")})
+            self.assertEqual(revised.status_code, 200)
+            body = revised.json()
+            self.assertEqual(body["status"], "pending")
+            self.assertEqual(body["title"], "补齐发票后的采购")
+            self.assertEqual(body["cents"], 20000)
+            self.assertIsNone(body["reason"])
+            self.assertIsNone(body["reviewer"])
+            self.assertIsNone(body["reviewed_at"])
+            self.assertTrue(body["payment"])
+            # 重新上传的发票会重新识别，没上传的发票保留原件。
+            self.assertTrue(body["invoice"])
+            self.assertEqual(body["invoice_fields"]["number"], "24312000000123456789")
+            # 驳回记录仍留在收件箱，财务可以重新审核。
+            self.assertEqual(client.get("/api/inbox", headers=member).json()["items"][0]["action"], "报销已驳回")
+            approved = client.post(f"/api/expenses/{key}", headers=captain, json={"action": "approve"})
+            self.assertEqual(approved.status_code, 200)
+            self.assertEqual(approved.json()["status"], "approved")
+
+        with self.client() as client:
+            client.headers.update(self.auth(client, "ou_456"))
+            self.assertEqual(client.get(f"/api/expenses/{key}/invoice").status_code, 200)
+            self.assertTrue(original.startswith(b"%PDF"))
+
+    def test_revise_keeps_original_evidence_when_nothing_is_uploaded(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            member = self.auth(client, "ou_456")
+            created = self.expense(client, member)
+            key = created.json()["id"]
+            original = client.get(f"/api/expenses/{key}/invoice", headers=member).content
+            client.post(f"/api/expenses/{key}", headers=captain,
+                        json={"action": "reject", "reason": "请补充用途说明"}).raise_for_status()
+            revised = client.post(f"/api/expenses/{key}/revise", headers=member,
+                                  data={"title": "补充说明后的采购", "group": "算法组", "cents": "12345"})
+            self.assertEqual(revised.status_code, 200)
+            self.assertEqual(client.get(f"/api/expenses/{key}/invoice", headers=member).content, original)
+            self.assertEqual(revised.json()["invoice_fields"]["source"], "none")
+            self.assertFalse(revised.json()["payment"])
+
+    def test_applicant_can_only_edit_invoice_before_approval(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            member = self.auth(client, "ou_456")
+            key = self.expense(client, member).json()["id"]
+            path = f"/api/expenses/{key}/invoice"
+            edit = {"number": "12345678", "issued_on": "2024-03-15", "buyer_name": "哈尔滨工业大学",
+                    "seller_name": "鑫达五金商店", "item_name": "螺栓", "unit_price": "0.80", "total": "45.20"}
+            # 待审核时可以自己补填，财务也可以修正。
+            self.assertEqual(client.put(path, headers=member, json=edit).status_code, 200)
+            self.assertEqual(client.put(path, headers=captain, json=edit).status_code, 200)
+            client.post(f"/api/expenses/{key}", headers=captain, json={"action": "approve"}).raise_for_status()
+            # 审核通过后申请人不能再改，财务仍可修正。
+            self.assertEqual(client.put(path, headers=member,
+                                        json={**edit, "number": "99999999"}).status_code, 409)
+            self.assertEqual(client.put(path, headers=captain,
+                                        json={**edit, "number": "88888888"}).status_code, 200)
+            client.post(f"/api/expenses/{key}", headers=captain, json={"action": "pay"}).raise_for_status()
+            self.assertEqual(client.put(path, headers=member, json=edit).status_code, 409)
+            self.assertEqual(client.get("/api/expenses", headers=member).json()[0]
+                             ["invoice_fields"]["number"], "88888888")
+
+            # 已驳回的单据在修改重提之前也能先补填发票信息。
+            rejected = self.expense(client, member, id=str(uuid4())).json()["id"]
+            client.post(f"/api/expenses/{rejected}", headers=captain,
+                        json={"action": "reject", "reason": "补充发票信息"}).raise_for_status()
+            filled = client.put(f"/api/expenses/{rejected}/invoice", headers=member, json=edit)
+            self.assertEqual(filled.status_code, 200)
+            self.assertEqual(filled.json()["status"], "rejected")
+            self.assertEqual(filled.json()["invoice_fields"]["number"], "12345678")
+
+    detached_invoice_text = """电子发票（普通发票） 发票号码： 26332000008181031351
+开票日期： 2026年09月22日
+名称： 惠州学院 名称： 义乌市穗野贸易有限公司
+统一社会信用代码/纳税人识别号： 12440000456659188Y 统一社会信用代码/纳税人识别号： 91330782MAKFPQ67X3
+项目名称 规格型号 单 位 数 量 单 价 金 额 税率/征收率 税 额
+*计算机配套产品*鼠标 个 1 33.564356435644 33.56 1% 0.34
+合 计 ¥ 33.56 ¥ 0.34
+价税合计（大写） 叁拾叁圆玖角整 （小写） ¥ 33.90
+开票人： 邹文娟"""
+
+    def test_invoice_fields_parse_detached_label_layout(self):
+        from app.modules.invoices import parse_invoice_text
+
+        # 数电票把标签和数值分开绘制，重建行之后标签和数值在同一行。
+        self.assertEqual(parse_invoice_text(self.detached_invoice_text), {
+            "number": "26332000008181031351", "issued_on": "2026-09-22",
+            "buyer_name": "惠州学院", "buyer_tax_id": "12440000456659188Y",
+            "seller_name": "义乌市穗野贸易有限公司", "seller_tax_id": "91330782MAKFPQ67X3",
+            "items": [{"name": "鼠标", "quantity": "1", "unit_price": "33.56", "amount": "33.56"}],
+            "amount_cents": 3356, "tax_cents": 34, "total_cents": 3390,
+        })
+
+    def test_page_lines_rebuilds_rows_from_coordinates(self):
+        from app.modules.invoices import page_lines
+
+        class Page:
+            def extract_text(self, visitor_text=None):
+                if visitor_text is None:
+                    return "发票号码：\n26332000008181031351"
+                chunks = (("26332000008181031351", 481.9, 357.3), ("发票号码：", 438.0, 357.1),
+                          ("销", 301.8, 296.2), ("名称：", 317.6, 293.3), ("义乌市穗野贸易有限公司", 340.2, 293.3),
+                          ("名称：", 32.7, 293.3), ("惠州学院", 56.7, 293.3))
+                for text, x, y in chunks:
+                    visitor_text(text, (1, 0, 0, 1, 0, 0), (1, 0, 0, 1, x, y), None, 9)
+                return ""
+
+        self.assertEqual(page_lines(Page()), [
+            "发票号码： 26332000008181031351",
+            "名称： 惠州学院 名称： 义乌市穗野贸易有限公司",
+        ])
+

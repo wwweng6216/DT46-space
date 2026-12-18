@@ -480,6 +480,12 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 6px; }
 .task-history article { font-size: 13px; padding: 12px 0; overflow-wrap: anywhere; }
 .task-history article + article { border-top: 1px solid var(--line); }
 .task-history > p { font-size: 13px; color: var(--muted); margin: 10px 0; }
+.invoice-fields { border: 1px solid var(--line); border-radius: 13px; padding: 14px 16px; }
+.invoice-fields dt { color: var(--muted); font-size: 12px; }
+.invoice-fields dd, .invoice-fields td { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.invoice-fields table { border-top: 1px solid var(--line); }
+.invoice-fields thead th { padding: 8px 0 6px; white-space: nowrap; }
+.invoice-fields tbody td { padding: 6px 0; border-top: 1px solid var(--line); vertical-align: top; }
 .task-note { width: 100%; resize: vertical; background: var(--subtle); padding: 12px; border: 1px solid var(--stroke); border-radius: 10px; }
 .task-note:focus { outline-color: var(--focus); }
 @media (max-width: 1160px) {

@@ -12,14 +12,16 @@ from PIL import Image
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
 from pypdf.errors import DependencyError, PyPdfError
-from sqlalchemy import ForeignKey, select
+from sqlalchemy import ForeignKey, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from app.core.database import Base
 from app.modules.inbox import Activity, ExpenseNotice, Notification, next_activity_id
+from app.modules.invoices import InvoiceEdit, InvoiceRecord, has_fields, parse_invoice, save_manual
+from app.modules.invoices import view as invoice_view
 from app.modules.tasks import check_group
-from app.modules.users.access import grants
+from app.modules.users.access import audit, grants
 from app.modules.users.models import DirectoryMember, User
 
 STATUS = {"pending": "待审核", "approved": "已通过", "rejected": "已驳回", "paid": "已打款"}
@@ -70,15 +72,22 @@ def visible(user):
     return query.order_by(Expense.created_at.desc())
 
 
-def describe(item, invoice, payment):
+def describe(item, invoice, payment, fields=None):
     return {
         "id": str(item.id), "title": item.title, "group": item.group, "cents": item.cents,
         "applicant": item.applicant.name, "applicant_id": item.applicant_id,
         "created_at": timestamp(item.created_at), "status": item.status,
         "reviewer": item.reviewer, "reviewed_at": timestamp(item.reviewed_at), "reason": item.reason,
         "payer": item.payer, "paid_at": timestamp(item.paid_at),
-        "invoice": invoice, "payment": payment,
+        "invoice": invoice, "payment": payment, "invoice_fields": fields,
     }
+
+
+def invoice_records(db, ids):
+    if not ids:
+        return {}
+    rows = db.scalars(select(InvoiceRecord).where(InvoiceRecord.expense_id.in_(ids)))
+    return {record.expense_id: record for record in rows}
 
 
 def read_invoice(upload: UploadFile | None):
@@ -122,19 +131,27 @@ def spreadsheet(items):
     detail = book.active
     detail.title = "报销明细"
     detail.append(["提交时间", "申请人", "小组", "用途", "金额（元）", "状态", "审核人", "审核时间",
-                   "驳回原因", "打款登记人", "打款时间", "单据编号"])
+                   "驳回原因", "打款登记人", "打款时间", "单据编号",
+                   "发票号码", "开票日期", "购买方", "销售方", "项目", "单价", "价税合计（元）"])
     totals = defaultdict(int)
     for item in items:
+        fields = item["invoice_fields"] or {}
+        lines = fields.get("items") or []
         detail.append([item["created_at"], item["applicant"], item["group"], item["title"],
                        item["cents"] / 100, STATUS[item["status"]], item["reviewer"], item["reviewed_at"],
-                       item["reason"], item["payer"], item["paid_at"], item["id"]])
+                       item["reason"], item["payer"], item["paid_at"], item["id"],
+                       fields.get("number"), fields.get("issued_on"), fields.get("buyer_name"),
+                       fields.get("seller_name"),
+                       "；".join(line["name"] for line in lines if line.get("name")) or None,
+                       "；".join(line["unit_price"] for line in lines if line.get("unit_price")) or None,
+                       None if fields.get("total_cents") is None else fields["total_cents"] / 100])
         if item["paid_at"]:
             totals[item["paid_at"][:7], item["group"]] += item["cents"]
     summary = book.create_sheet("打款汇总")
     summary.append(["打款月份", "小组", "已打款（元）"])
     for (month, group), cents in sorted(totals.items()):
         summary.append([month, group, cents / 100])
-    for sheet, money_column in ((detail, 5), (summary, 3)):
+    for sheet, money_columns in ((detail, (5, 19)), (summary, (3,))):
         sheet.freeze_panes = "A2"
         sheet.auto_filter.ref = sheet.dimensions
         for cell in sheet[1]:
@@ -146,7 +163,8 @@ def spreadsheet(items):
                 # 申请人、用途等自由文本始终作为纯文本写入。
                 if isinstance(cell.value, str):
                     cell.data_type = "s"
-            row[money_column - 1].number_format = '#,##0.00'
+            for money_column in money_columns:
+                row[money_column - 1].number_format = '#,##0.00'
     buffer = BytesIO()
     book.save(buffer)
     return Response(buffer.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -183,20 +201,25 @@ def expense_router(session, current_user, notifications_enabled):
     @router.get("")
     def listing(response: Response, user: User = Depends(member), db: Session = Depends(session)):
         response.headers.update(PRIVATE)
-        return [describe(*row) for row in db.execute(visible(user))]
+        found = db.execute(visible(user)).all()
+        records = invoice_records(db, [item.id for item, _, _ in found])
+        return [describe(item, invoice, payment, invoice_view(records.get(item.id)))
+                for item, invoice, payment in found]
 
     @router.get("/export")
     def export(month: str = "", group: str = "", status: str = "",
                user: User = Depends(finance), db: Session = Depends(session)):
+        found = db.execute(visible(user)).all()
+        records = invoice_records(db, [item.id for item, _, _ in found])
         rows = []
-        for row in db.execute(visible(user)):
-            item = describe(*row)
-            date = item["paid_at"] if status == "paid" else item["created_at"]
-            if (status and item["status"] != status) or (group and item["group"] != group):
+        for item, invoice, payment in found:
+            report = describe(item, invoice, payment, invoice_view(records.get(item.id)))
+            date = report["paid_at"] if status == "paid" else report["created_at"]
+            if (status and report["status"] != status) or (group and report["group"] != group):
                 continue
             if month and date[:7] != month:
                 continue
-            rows.append(item)
+            rows.append(report)
         return spreadsheet(rows)
 
     @router.get("/{expense_id}/{kind}")
@@ -223,17 +246,65 @@ def expense_router(session, current_user, notifications_enabled):
             raise HTTPException(422, "请填写报销用途")
         if not invoice and not payment:
             raise HTTPException(422, "请上传 PDF 发票或付款截图")
+        data = read_invoice(invoice)
         fields = dict(applicant_id=user.id, tenant_key=user.tenant_key, title=title, group=group, cents=cents,
-                      invoice=read_invoice(invoice), payment=read_photo(payment))
+                      invoice=data, payment=read_photo(payment))
         created = db.execute(insert(Expense).values(id=id, **fields).on_conflict_do_nothing()).rowcount
         item = db.get(Expense, id)
+        record = db.get(InvoiceRecord, id)
         if created:
             check_group(db, user, group)
+            if data:
+                parsed = parse_invoice(data)
+                record = InvoiceRecord(expense_id=id, source="pdf" if has_fields(parsed) else "none", **parsed)
+                db.add(record)
         elif any(getattr(item, key) != value for key, value in fields.items()):
             raise HTTPException(409, "单据编号已使用，请刷新后核对记录")
-        result = describe(item, bool(invoice), bool(payment))
+        result = describe(item, bool(invoice), bool(payment), invoice_view(record))
         db.commit()
         return result
+
+    @router.post("/{expense_id}/revise")
+    def revise(expense_id: UUID, title: Annotated[str, Form(max_length=120)],
+               group: Annotated[str, Form(max_length=120)], cents: Annotated[int, Form(gt=0, le=999999999)],
+               invoice: UploadFile | None = None, payment: UploadFile | None = None,
+               user: User = Depends(member), db: Session = Depends(session)):
+        # 只有申请人可以修改自己被驳回的单据，未重新上传的凭证保留原件。
+        title = title.strip()
+        if not title or any(ord(char) < 32 for char in title):
+            raise HTTPException(422, "请填写报销用途")
+        row = db.execute(visible(user).where(Expense.id == expense_id)).one_or_none()
+        if not row or row[0].applicant_id != user.id:
+            raise HTTPException(404, "报销单不存在")
+        item = row[0]
+        if item.status != "rejected":
+            raise HTTPException(409, "只有已驳回的报销单可以修改重提")
+        check_group(db, user, group)
+        data = read_invoice(invoice)
+        photo = read_photo(payment)
+        values = dict(title=title, group=group, cents=cents, status="pending", reviewer_id=None,
+                      reviewer=None, reviewed_at=None, reason=None)
+        if data:
+            values["invoice"] = data
+        if photo:
+            values["payment"] = photo
+        changed = db.execute(update(Expense).where(
+            Expense.id == expense_id, Expense.status == "rejected",
+        ).values(**values)).rowcount
+        if not changed:
+            raise HTTPException(409, "报销单状态已变化，请刷新后核对")
+        record = db.get(InvoiceRecord, expense_id)
+        if data:
+            parsed = parse_invoice(data)
+            if record is None:
+                record = InvoiceRecord(expense_id=expense_id)
+                db.add(record)
+            record.source = "pdf" if has_fields(parsed) else "none"
+            for key, value in parsed.items():
+                setattr(record, key, value)
+        db.commit()
+        item = db.get(Expense, expense_id)
+        return describe(item, bool(item.invoice), bool(item.payment), invoice_view(record))
 
     @router.post("/{expense_id}")
     def decide(expense_id: UUID, body: Decision, user: User = Depends(finance), db: Session = Depends(session)):
@@ -269,7 +340,25 @@ def expense_router(session, current_user, notifications_enabled):
         db.add(Notification(recipient_id=item.applicant_id, activity_id=event.id))
         db.add(ExpenseNotice(activity_id=event.id, expense_id=item.id,
                              next_attempt=time() if notifications_enabled else None))
-        result = describe(item, invoice, payment)
+        result = describe(item, invoice, payment, invoice_view(db.get(InvoiceRecord, item.id)))
+        db.commit()
+        return result
+
+    @router.put("/{expense_id}/invoice")
+    def invoice_fields(expense_id: UUID, body: InvoiceEdit, user: User = Depends(member),
+                       db: Session = Depends(session)):
+        row = db.execute(visible(user).where(Expense.id == expense_id)).one_or_none()
+        if not row:
+            raise HTTPException(404, "报销单不存在")
+        item, invoice, payment = row
+        # 申请人可以在审核前补填或修改自己单据的发票信息，财务在任何状态都可以。
+        if not grants(user).finance and item.status not in ("pending", "rejected"):
+            raise HTTPException(409, "报销已审核通过，不能再自行修改发票信息，请联系财务")
+        record = db.get(InvoiceRecord, expense_id) or InvoiceRecord(expense_id=expense_id)
+        save_manual(record, body)
+        db.add(record)
+        audit(db, user, "填写发票信息", f"{item.title} · {item.id}")
+        result = describe(item, invoice, payment, invoice_view(record))
         db.commit()
         return result
 
