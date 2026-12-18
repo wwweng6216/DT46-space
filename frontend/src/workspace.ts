@@ -38,6 +38,7 @@ export function workflowActions(task: Task): Action[] {
 }
 export type Activity = {
   id: string
+  expense_id?: string
   thread_id?: string
   count?: number
   text?: string
@@ -57,7 +58,7 @@ export type Activity = {
   time: number
   unread: boolean
 }
-export type Expense = { title: string; amount: number; status: string }
+export type Expense = { id?: string; title: string; amount: number; status: string }
 export type Workspace = { tasks: Task[]; events: Activity[]; expenses: Expense[] }
 
 export function previewFeed(events: Activity[]) {

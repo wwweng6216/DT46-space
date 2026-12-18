@@ -1,0 +1,54 @@
+import { useQuery } from '@tanstack/react-query'
+import { api, useAuth, type Profile } from './auth'
+
+export const statuses = { pending: '待审核', approved: '已通过', rejected: '已驳回', paid: '已打款' }
+export type Claim = {
+  id: string
+  applicant_id: number
+  applicant: string
+  title: string
+  group: string
+  cents: number
+  status: keyof typeof statuses
+  created_at: string
+  reviewer: string | null
+  reviewed_at: string | null
+  reason: string | null
+  payer: string | null
+  paid_at: string | null
+  invoice: boolean
+  payment: boolean
+}
+
+export function useExpenses(user: Profile, enabled: boolean) {
+  const token = useAuth(state => state.token)
+  return useQuery({
+    queryKey: ['expenses', user.id, user.role],
+    enabled: !!token && enabled,
+    gcTime: 0,
+    staleTime: 0,
+    refetchInterval: 30000,
+    queryFn: async ({ signal }) => (await api.get<Claim[]>('/expenses', {
+      signal, headers: { Authorization: 'Bearer ' + token },
+    })).data,
+  })
+}
+
+export function amountInCents(value: string) {
+  if (!/^\d{1,7}(\.\d{1,2})?$/.test(value)) return null
+  const [yuan, fraction = ''] = value.split('.')
+  return Number(yuan) * 100 + Number(fraction.padEnd(2, '0')) || null
+}
+
+export function expenseTotals(rows: Pick<Claim, 'paid_at' | 'group' | 'cents'>[]) {
+  const totals = new Map<string, { month: string; group: string; cents: number }>()
+  for (const { paid_at, group, cents } of rows) {
+    if (!paid_at) continue
+    const month = paid_at.slice(0, 7)
+    const key = month + group
+    const total = totals.get(key)
+    if (total) total.cents += cents
+    else totals.set(key, { month, group, cents })
+  }
+  return [...totals.values()].sort((a, b) => b.month.localeCompare(a.month))
+}

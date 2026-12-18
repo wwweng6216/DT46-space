@@ -9,7 +9,8 @@ from sqlalchemy import select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session, aliased
 
-from app.integrations.feishu import authorize_app, send_task_card
+from app.integrations.feishu import authorize_app, send_expense_card, send_task_card
+from app.modules.inbox import Activity, ExpenseNotice
 from app.modules.tasks import Assignment, Task, TaskNotice, TaskProgress
 from app.modules.users.directory import sync_directory
 from app.modules.users.models import DirectoryMember, User
@@ -73,28 +74,56 @@ def claim_card(engine, settings, notice_id):
         return card
 
 
-def dispatch(engine, settings):
+def claim_expense_card(engine, settings, notice_id):
+    now = time()
     with Session(engine) as db:
-        pending = db.scalars(select(TaskNotice.id).where(TaskNotice.next_attempt <= time())
-                             .order_by(TaskNotice.next_attempt).limit(50)).all()
+        notice = db.scalar(update(ExpenseNotice).where(
+            ExpenseNotice.id == notice_id, ExpenseNotice.next_attempt <= now,
+        ).values(next_attempt=now + 90).returning(ExpenseNotice))
+        if notice is None:
+            return None
+        row = db.execute(
+            select(Activity.action, User.open_id).join(User, User.id == Activity.owner_id)
+            .join(DirectoryMember, DirectoryMember.user_id == User.id)
+            .where(Activity.id == notice.activity_id, Activity.tenant_key == settings.FEISHU_TENANT_KEY,
+                   User.tenant_key == Activity.tenant_key, User.active)
+        ).one_or_none()
+        if not row or now - notice.created_at >= 1800:
+            notice.next_attempt = None
+            db.commit()
+            return None
+        card = dict(recipient=row.open_id, heading=row.action, expense_id=notice.expense_id, message_uuid=notice.id)
+        db.commit()
+        return card
+
+
+def dispatch(engine, settings):
+    deliver(engine, settings, TaskNotice, claim_card, send_task_card)
+    deliver(engine, settings, ExpenseNotice, claim_expense_card, send_expense_card)
+
+
+def deliver(engine, settings, model, claim, send):
+    with Session(engine) as db:
+        pending = db.scalars(select(model.id).where(model.next_attempt <= time())
+                             .order_by(model.next_attempt).limit(50)).all()
     if not pending:
         return
     with httpx2.Client(timeout=8) as client:
         for notice_id in pending:
-            card = claim_card(engine, settings, notice_id)
+            card = claim(engine, settings, notice_id)
             if not card:
                 continue
             try:
                 if "Authorization" not in client.headers:
                     authorize_app(client, settings)
-                send_task_card(client, settings, **card)
+                send(client, settings, **card)
             except (httpx2.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
-                logger.warning("Feishu task card deferred: %s (%s)", notice_id, type(exc).__name__)
+                logger.warning("Feishu card deferred: %s (%s)", notice_id, type(exc).__name__)
                 if "Authorization" not in client.headers:
                     break
                 continue
             with Session(engine) as db:
-                db.execute(update(TaskNotice).where(TaskNotice.id == notice_id).values(next_attempt=None))
+                db.execute(update(model).where(model.id == notice_id).values(next_attempt=None))
                 db.commit()
 
 

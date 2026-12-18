@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   Activity,
@@ -33,6 +33,7 @@ import {
 } from 'lucide-react'
 import { errorMessage, type Profile } from './auth'
 import { useMembers, useTasks } from './tasks'
+import { statuses, useExpenses } from './expenses'
 import { useActivityPages, useInbox, type ActivityAction } from './inbox'
 import { filterRoster, flattenGroups, taskGroupScope, type GroupRow } from './groups'
 import { TaskEditor } from './TaskEditor'
@@ -57,6 +58,8 @@ import {
   type Task,
   type Workspace as Data,
 } from './workspace'
+
+const Expenses = lazy(() => import('./Expenses'))
 
 const links: [string, string, LucideIcon][] = [
   ['/', '工作台', LayoutDashboard],
@@ -136,7 +139,10 @@ export function Workspace({ user, preview, logout }: Props) {
   const [localData, setData] = useState(() => (preview ? loadPreview() : empty))
   const { list, change, invalid } = useTasks(user.id, preview)
   const captain = !preview && user.role === 'captain'
-  const { members, sync } = useMembers(user)
+  const { members, sync, finance } = useMembers(user)
+  const [roleTarget, setRoleTarget] = useState<Profile>()
+  const expensePage = !preview && pathname === '/expenses'
+  const expenses = useExpenses(user, expensePage || dialog === 'search')
   const roster = members.data ?? []
   const inbox = pathname === '/inbox'
   const trash = pathname === '/activity' && params.get('view') === 'trash'
@@ -144,7 +150,12 @@ export function Workspace({ user, preview, logout }: Props) {
   const board = !preview && pathname === '/tasks' && params.get('view') === 'board'
   const { feed, events: remoteEvents, unread, mark, details, manage, complete, clear, completedCount } =
     useInbox(user.id, preview, inbox, trash)
-  const data = preview ? localData : { ...empty, tasks: list.data ?? [], events: remoteEvents }
+  const data = preview ? localData : {
+    tasks: list.data ?? [], events: remoteEvents,
+    expenses: expenses.isError ? [] : (expenses.data ?? []).map(item => ({
+      id: item.id, title: item.title, amount: item.cents / 100, status: statuses[item.status],
+    })),
+  }
   const taskError = invalid
     ? '请检查任务名称、小组、优先级和截止日期。'
     : change.error && errorMessage(change.error)
@@ -178,7 +189,7 @@ export function Workspace({ user, preview, logout }: Props) {
   const checked = trash ? events.filter(item => checkedIds.includes(item.id)) : []
   const allChecked = checked.length > 0 && checked.length === events.length
   const readyToClear = preview ? events.filter(item => item.completed).length : completedCount
-  const role = preview ? '本地预览' : captain ? '队长' : '战队成员'
+  const role = preview ? '本地预览' : captain ? '队长' : user.role === 'finance' ? '财务' : '战队成员'
   const showProgress = home && !preview && data.tasks.length > 0
   const stats = {
     '': counts.todo,
@@ -268,6 +279,11 @@ export function Workspace({ user, preview, logout }: Props) {
   }
   function openEvent(event: Event) {
     if (event.unread) read(event.id)
+    if (event.expense_id) {
+      close()
+      navigate('/expenses?expense=' + event.expense_id)
+      return
+    }
     details.reset()
     setDialog(event)
     if (inbox && event.linked) details.mutate(event.id, { onSuccess: (task) => setDialog(task) })
@@ -344,7 +360,7 @@ export function Workspace({ user, preview, logout }: Props) {
       title: item.title,
       action: () => {
         close()
-        navigate('/expenses')
+        navigate(item.id ? '/expenses?expense=' + item.id : '/expenses')
       },
     })),
   ].filter((item) => item.title.toLowerCase().includes(term))
@@ -400,9 +416,10 @@ export function Workspace({ user, preview, logout }: Props) {
             <Bell size={20} />
             {unreadCount > 0 && <i />}
           </button>
-          <Button className="new-task" aria-label="新建任务" disabled={change.isPending} onClick={() => setDialog('create')}>
+          <Button className="new-task" aria-label={expensePage ? '申请报销' : '新建任务'} disabled={change.isPending}
+            onClick={() => expensePage ? setFilter('expense', 'new') : setDialog('create')}>
             <Plus size={18} />
-            <span>新建任务</span>
+            <span>{expensePage ? '申请报销' : '新建任务'}</span>
           </Button>
         </header>
         <main className="workspace">
@@ -449,8 +466,14 @@ export function Workspace({ user, preview, logout }: Props) {
                         <p className="mt-1 text-sm text-slate-500">{member.departments?.join(' · ') || '未分配部门'}</p>
                       </div>
                       <span className={'ml-auto shrink-0 tag ' + (member.role === 'captain' ? 'color-0' : 'color-1')}>
-                        {member.role === 'captain' ? '队长' : '队员'}
+                        {member.role === 'captain' ? '队长' : member.role === 'finance' ? '财务' : '队员'}
                       </span>
+                      {['member', 'finance'].includes(member.role) && (
+                        <Button variant="outline" className="h-8 px-2" disabled={finance.isPending || sync.isPending}
+                          onClick={() => { finance.reset(); setRoleTarget(member) }}>
+                          {member.role === 'finance' ? '撤销财务' : '设为财务'}
+                        </Button>
+                      )}
                     </div>
                   ))}
                 </>
@@ -706,7 +729,12 @@ export function Workspace({ user, preview, logout }: Props) {
                 {showProgress && <GroupProgress tasks={data.tasks} groups={groups} />}
               </div>
             )}
-            {pathname === '/expenses' && (
+            {expensePage && (
+              <Suspense fallback={<p role="status">正在加载报销管理…</p>}>
+                <Expenses user={user} groups={available} list={expenses} />
+              </Suspense>
+            )}
+            {preview && pathname === '/expenses' && (
               <section className="panel listing">
                 <div className="section-head">
                   <h2>报销记录</h2>
@@ -735,12 +763,27 @@ export function Workspace({ user, preview, logout }: Props) {
                       </span>
                     </div>
                   ))}
-                {!data.expenses.length && <Empty text="报销服务尚未接入" />}
+                {!data.expenses.length && <Empty text="暂无报销记录" />}
               </section>
             )}
           </div>
         </main>
       </div>
+      {roleTarget && (
+        <Modal title={roleTarget.role === 'finance' ? '撤销财务权限' : '授予财务权限'}
+          close={() => { if (!finance.isPending) setRoleTarget(undefined) }}>
+          <p className="break-all">{roleTarget.name}（#{roleTarget.id}）{roleTarget.role === 'finance'
+            ? '将恢复为普通队员，仅可查看自己的报销。'
+            : '将能查看全队报销记录和凭证、审核他人的单据、登记打款并导出明细。'}</p>
+          {finance.isError && <p role="alert">{errorMessage(finance.error)}</p>}
+          <div className="mt-5 flex justify-end gap-2">
+            <Button variant="ghost" disabled={finance.isPending} onClick={() => setRoleTarget(undefined)}>取消</Button>
+            <Button disabled={finance.isPending} onClick={() => finance.mutate(roleTarget, {
+              onSuccess: () => setRoleTarget(undefined),
+            })}>{roleTarget.role === 'finance' ? '确认撤销' : '确认授权'}</Button>
+          </div>
+        </Modal>
+      )}
       {clearRequest && (
         <Modal title="清除已完成消息？" close={() => { if (!clear.isPending) setClearRequest(null) }}>
           <p>将从你的收件箱清除 {clearRequest.count} 条消息，包括手动标为完成的消息和已完成任务的消息。</p>

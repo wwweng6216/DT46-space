@@ -1,6 +1,6 @@
 from time import time
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import BaseModel, Field
@@ -54,6 +54,16 @@ class Notification(Base):
     recipient_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     activity_id: Mapped[int] = mapped_column(ForeignKey("activity_logs.id"), primary_key=True)
     read_at: Mapped[float | None]
+
+
+class ExpenseNotice(Base):
+    __tablename__ = "expense_notices"
+
+    activity_id: Mapped[int] = mapped_column(ForeignKey("activity_logs.id"), primary_key=True)
+    expense_id: Mapped[UUID] = mapped_column(ForeignKey("expenses.id"))
+    id: Mapped[UUID] = mapped_column(default=uuid4, unique=True)
+    created_at: Mapped[float] = mapped_column(default=time)
+    next_attempt: Mapped[float | None] = mapped_column(index=True)
 
 
 class InboxState(Base):
@@ -135,7 +145,7 @@ def record_task_changes(db, actor, before, after, *, action=None, entry_id=None)
 
 
 def visible_activity(user, *, manage=False):
-    scope = Activity.tenant_key == user.tenant_key
+    scope = (Activity.tenant_key == user.tenant_key) & Activity.id.not_in(select(ExpenseNotice.activity_id))
     own = Activity.actor_id == user.id
     if manage and user.role != "captain":
         return scope & own
@@ -182,9 +192,12 @@ def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
     count = literal(1)
     first_id = Activity.id
     completed = task_done = literal(False)
+    expense_id = literal(None)
     if inbox:
         messages = inbox_messages(user)
         query = query.join(messages, messages.c.id == Activity.id)
+        query = query.outerjoin(ExpenseNotice, ExpenseNotice.activity_id == Activity.id)
+        expense_id = ExpenseNotice.expense_id
         completed, task_done = messages.c.completed, messages.c.task_done
     elif trash:
         query = query.join(ActivityTrash, ActivityTrash.activity_id == Activity.id).where(
@@ -203,14 +216,14 @@ def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
         query = query.join(groups, groups.c.latest == Activity.id)
         count = groups.c.total
         first_id = groups.c.first
-    query = query.add_columns(count, first_id, completed, task_done)
+    query = query.add_columns(count, first_id, completed, task_done, expense_id)
     if before is not None:
         query = query.where(Activity.id < before)
     rows = db.execute(query.order_by(Activity.id.desc()).limit(limit + 1)).all()
     if history_id is not None and not rows and before is None:
         raise HTTPException(404, "该动态已移除或当前账号无权查看。")
     items = []
-    for event, name, avatar_url, notice, assignee_id, total, first, is_completed, is_done in rows[:limit]:
+    for event, name, avatar_url, notice, assignee_id, total, first, is_completed, is_done, expense in rows[:limit]:
         participant = event.actor_id == user.id or notice is not None
         items.append({
             "id": str(event.id), "name": name, "avatar_url": avatar_url,
@@ -222,6 +235,8 @@ def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
         })
         if inbox:
             items[-1].update(completed=is_completed, task_done=is_done)
+            if expense:
+                items[-1]["expense_id"] = str(expense)
     if history_id is not None:
         linked = {int(item["id"]): item for item in items if item["linked"]}
         if linked:

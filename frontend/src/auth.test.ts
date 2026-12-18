@@ -1,6 +1,12 @@
 import { expect, test } from 'vitest'
 import { authorizationUrl, callbackCode, taskDestination } from './auth'
 
+test('报销卡片登录后只允许打开对应的站内单据', () => {
+  const id = 'e68ef947-8c55-40f6-a4c7-4297cb4508ff'
+  expect(taskDestination('expense/' + id)).toBe('/expenses?expense=' + id)
+  expect(taskDestination('expense/' + id + '&other=1')).toBe('/')
+})
+
 test('卡片登录后仅返回站内指定任务', () => {
   const id = 'e68ef947-8c55-40f6-a4c7-4297cb4508ff'
   for (const owner of ['me', '1']) {

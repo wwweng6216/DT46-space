@@ -31,8 +31,10 @@ export function authorizationUrl(id: string, origin: string, state: string) {
 }
 
 export function taskDestination(task: string | null) {
-  const valid = /^(me|[1-9]\d*)\/[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/
-  return task && valid.test(task) ? '/tasks?task=' + task : '/'
+  const valid = /^(me|expense|[1-9]\d*)\/([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})$/
+  const match = task?.match(valid)
+  if (!match) return '/'
+  return match[1] === 'expense' ? '/expenses?expense=' + match[2] : '/tasks?task=' + task
 }
 
 export function signIn(task: string | null) {

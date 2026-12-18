@@ -27,7 +27,13 @@ export function useMembers(user: Profile) {
       void client.invalidateQueries({ queryKey: ['board', user.id] })
     },
   })
-  return { members, sync }
+  const finance = useMutation({
+    mutationFn: async (member: Profile) => {
+      await api.put('/members/' + member.id + '/finance', { enabled: member.role !== 'finance' }, { headers })
+    },
+    onSettled: () => client.invalidateQueries({ queryKey }),
+  })
+  return { members, sync, finance }
 }
 
 export function useTasks(userId: number, preview: boolean) {

@@ -1,0 +1,239 @@
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from time import time
+from typing import Annotated, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Form, HTTPException, Response, UploadFile
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
+from PIL import Image
+from pydantic import BaseModel, Field
+from sqlalchemy import ForeignKey, select
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
+
+from app.core.database import Base
+from app.modules.inbox import Activity, ExpenseNotice, Notification, next_activity_id
+from app.modules.tasks import check_group
+from app.modules.users.models import DirectoryMember, User
+
+STATUS = {"pending": "待审核", "approved": "已通过", "rejected": "已驳回", "paid": "已打款"}
+BEIJING = timezone(timedelta(hours=8))
+PRIVATE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+
+
+class Expense(Base):
+    __tablename__ = "expenses"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    tenant_key: Mapped[str] = mapped_column(index=True)
+    applicant_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    applicant: Mapped[User] = relationship(lazy="joined", foreign_keys=[applicant_id])
+    title: Mapped[str]
+    group: Mapped[str]
+    cents: Mapped[int]
+    created_at: Mapped[float] = mapped_column(default=time)
+    status: Mapped[str] = mapped_column(default="pending")
+    reviewer_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    reviewer: Mapped[str | None]
+    reviewed_at: Mapped[float | None]
+    reason: Mapped[str | None]
+    payer_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    payer: Mapped[str | None]
+    paid_at: Mapped[float | None]
+    invoice: Mapped[bytes | None] = mapped_column(deferred=True)
+    payment: Mapped[bytes | None] = mapped_column(deferred=True)
+
+
+class Decision(BaseModel):
+    action: Literal["approve", "reject", "pay"]
+    reason: str = Field(default="", max_length=500)
+
+
+def timestamp(value):
+    if value is not None:
+        return datetime.fromtimestamp(value, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def visible(user):
+    query = select(Expense, Expense.invoice.is_not(None), Expense.payment.is_not(None)).where(
+        Expense.tenant_key == user.tenant_key,
+    )
+    if user.role not in ("finance", "captain"):
+        query = query.where(Expense.applicant_id == user.id)
+    return query.order_by(Expense.created_at.desc())
+
+
+def describe(item, invoice, payment):
+    return {
+        "id": str(item.id), "title": item.title, "group": item.group, "cents": item.cents,
+        "applicant": item.applicant.name, "applicant_id": item.applicant_id,
+        "created_at": timestamp(item.created_at), "status": item.status,
+        "reviewer": item.reviewer, "reviewed_at": timestamp(item.reviewed_at), "reason": item.reason,
+        "payer": item.payer, "paid_at": timestamp(item.paid_at),
+        "invoice": invoice, "payment": payment,
+    }
+
+
+def read_photo(upload):
+    if upload is None:
+        return None
+    data = upload.file.read(300 * 1024 + 1)
+    if len(data) > 300 * 1024:
+        raise HTTPException(422, "凭证图片不能超过 300 KB")
+    try:
+        with Image.open(BytesIO(data), formats=["JPEG"]) as image:
+            if max(image.size) > 2560:
+                raise HTTPException(422, "图片尺寸过大，请重新上传")
+            image.load()
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise HTTPException(422, "请上传完整的 JPEG 凭证图片") from exc
+    return data
+
+
+def spreadsheet(items):
+    book = Workbook()
+    detail = book.active
+    detail.title = "报销明细"
+    detail.append(["提交时间", "申请人", "小组", "用途", "金额（元）", "状态", "审核人", "审核时间",
+                   "驳回原因", "打款登记人", "打款时间", "单据编号"])
+    totals = defaultdict(int)
+    for item in items:
+        detail.append([item["created_at"], item["applicant"], item["group"], item["title"],
+                       item["cents"] / 100, STATUS[item["status"]], item["reviewer"], item["reviewed_at"],
+                       item["reason"], item["payer"], item["paid_at"], item["id"]])
+        if item["paid_at"]:
+            totals[item["paid_at"][:7], item["group"]] += item["cents"]
+    summary = book.create_sheet("打款汇总")
+    summary.append(["打款月份", "小组", "已打款（元）"])
+    for (month, group), cents in sorted(totals.items()):
+        summary.append([month, group, cents / 100])
+    for sheet, money_column in ((detail, 5), (summary, 3)):
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
+        for cell in sheet[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="305EC7")
+            sheet.column_dimensions[cell.column_letter].width = 23
+        for row in sheet.iter_rows(min_row=2):
+            for cell in row:
+                # 申请人、用途等自由文本始终作为纯文本写入。
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
+            row[money_column - 1].number_format = '#,##0.00'
+    buffer = BytesIO()
+    book.save(buffer)
+    return Response(buffer.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={**PRIVATE, "Content-Disposition": 'attachment; filename="DT46-expenses.xlsx"'})
+
+
+def expense_router(session, current_user, notifications_enabled):
+    router = APIRouter(prefix="/api/expenses")
+
+    def member(user: User = Depends(current_user), db: Session = Depends(session)):
+        if not user.active or not db.get(DirectoryMember, user.id):
+            raise HTTPException(403, "请联系队长同步战队成员")
+        return user
+
+    def finance(user: User = Depends(member)):
+        if user.role not in ("captain", "finance"):
+            raise HTTPException(403, "仅队长和财务可操作")
+        return user
+
+    def reviewer(user: User = Depends(current_user), db: Session = Depends(session)):
+        # 在写锁内重查角色。并发审批或撤销权限时，以先提交的变更为准。
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        db.refresh(user)
+        return finance(member(user, db))
+
+    @router.get("")
+    def listing(response: Response, user: User = Depends(member), db: Session = Depends(session)):
+        response.headers.update(PRIVATE)
+        return [describe(*row) for row in db.execute(visible(user))]
+
+    @router.get("/export")
+    def export(month: str = "", group: str = "", status: str = "",
+               user: User = Depends(finance), db: Session = Depends(session)):
+        rows = []
+        for row in db.execute(visible(user)):
+            item = describe(*row)
+            date = item["paid_at"] if status == "paid" else item["created_at"]
+            if (status and item["status"] != status) or (group and item["group"] != group):
+                continue
+            if month and date[:7] != month:
+                continue
+            rows.append(item)
+        return spreadsheet(rows)
+
+    @router.get("/{expense_id}/{kind}")
+    def photo(expense_id: UUID, kind: Literal["invoice", "payment"],
+              user: User = Depends(member), db: Session = Depends(session)):
+        item = db.scalar(visible(user).where(Expense.id == expense_id))
+        content = getattr(item, kind) if item else None
+        if not content:
+            raise HTTPException(404, "凭证不存在或无权查看")
+        return Response(content, media_type="image/jpeg", headers=PRIVATE)
+
+    @router.post("", status_code=201)
+    def submit(id: Annotated[UUID, Form()], title: Annotated[str, Form(max_length=120)],
+               group: Annotated[str, Form(max_length=120)], cents: Annotated[int, Form(gt=0, le=999999999)],
+               invoice: UploadFile | None = None, payment: UploadFile | None = None,
+               user: User = Depends(member), db: Session = Depends(session)):
+        title = title.strip()
+        if not title or any(ord(char) < 32 for char in title):
+            raise HTTPException(422, "请填写报销用途")
+        if not invoice and not payment:
+            raise HTTPException(422, "请至少上传一张发票或付款截图")
+        fields = dict(applicant_id=user.id, tenant_key=user.tenant_key, title=title, group=group, cents=cents,
+                      invoice=read_photo(invoice), payment=read_photo(payment))
+        created = db.execute(insert(Expense).values(id=id, **fields).on_conflict_do_nothing()).rowcount
+        item = db.get(Expense, id)
+        if created:
+            check_group(db, user, group)
+        elif any(getattr(item, key) != value for key, value in fields.items()):
+            raise HTTPException(409, "单据编号已使用，请刷新后核对记录")
+        result = describe(item, bool(invoice), bool(payment))
+        db.commit()
+        return result
+
+    @router.post("/{expense_id}")
+    def decide(expense_id: UUID, body: Decision, user: User = Depends(reviewer), db: Session = Depends(session)):
+        row = db.execute(visible(user).where(Expense.id == expense_id)).one_or_none()
+        if not row:
+            raise HTTPException(404, "报销单不存在")
+        item, invoice, payment = row
+        if item.applicant_id == user.id:
+            raise HTTPException(403, "请由其他财务或队长处理自己的报销")
+        paying = body.action == "pay"
+        if item.status != ("approved" if paying else "pending"):
+            raise HTTPException(409, "报销状态已变化，请刷新后核对")
+        if paying:
+            item.status = "paid"
+            item.payer_id = user.id
+            item.payer, item.paid_at = user.name, time()
+        else:
+            if body.action == "reject":
+                item.reason = body.reason.strip()
+                if not item.reason or any(ord(c) < 32 and c not in "\r\n\t" for c in item.reason):
+                    raise HTTPException(422, "请填写驳回原因")
+                item.status = "rejected"
+            else:
+                item.status = "approved"
+            item.reviewer_id = user.id
+            item.reviewer, item.reviewed_at = user.name, time()
+
+        event = Activity(id=next_activity_id(), tenant_key=user.tenant_key, actor_id=user.id,
+                         owner_id=item.applicant_id, action="报销" + STATUS[item.status], title=item.title,
+                         group=item.group, shared_completion=False)
+        db.add(event)
+        db.flush()
+        db.add(Notification(recipient_id=item.applicant_id, activity_id=event.id))
+        db.add(ExpenseNotice(activity_id=event.id, expense_id=item.id,
+                             next_attempt=time() if notifications_enabled else None))
+        result = describe(item, invoice, payment)
+        db.commit()
+        return result
+
+    return router

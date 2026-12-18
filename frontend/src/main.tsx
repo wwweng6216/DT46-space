@@ -100,7 +100,9 @@ function Callback() {
 function Home() {
   const { preview, token, setSession } = useAuth()
   const { pathname, search } = useLocation()
-  const login = loginPath(pathname === '/tasks' ? new URLSearchParams(search).get('task') : null)
+  const params = new URLSearchParams(search)
+  const login = loginPath(pathname === '/expenses' ? 'expense/' + params.get('expense') :
+    pathname === '/tasks' ? params.get('task') : null)
   const navigate = useNavigate()
   const profile = useQuery({
     queryKey: ['profile', token],

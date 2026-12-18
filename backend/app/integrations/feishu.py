@@ -138,13 +138,22 @@ def authorize_app(client, settings: Settings):
 
 def send_task_card(client, settings, *, recipient, title, due, task_key, heading, message_uuid):
     url = urljoin(settings.FEISHU_REDIRECT_URI, "/tasks?task=" + task_key)
+    return send_card(client, recipient, heading, f"{title}\n截止日期　{due}", url, "查看任务", message_uuid)
+
+
+def send_expense_card(client, settings, *, recipient, heading, expense_id, message_uuid):
+    url = urljoin(settings.FEISHU_REDIRECT_URI, "/expenses?expense=" + str(expense_id))
+    return send_card(client, recipient, heading, "请前往 DT46 Space 查看报销详情。", url, "查看报销单", message_uuid)
+
+
+def send_card(client, recipient, heading, text, url, button, message_uuid):
     card = {
         "header": {"template": "blue", "title": {"tag": "plain_text", "content": heading}},
         "elements": [
-            {"tag": "div", "text": {"tag": "plain_text", "content": f"{title}\n截止日期　{due}"}},
+            {"tag": "div", "text": {"tag": "plain_text", "content": text}},
             {"tag": "action", "actions": [{
                 "tag": "button", "type": "primary", "url": url,
-                "text": {"tag": "plain_text", "content": "查看任务"},
+                "text": {"tag": "plain_text", "content": button},
             }]},
         ],
     }
@@ -157,7 +166,7 @@ def send_task_card(client, settings, *, recipient, title, due, task_key, heading
     response.raise_for_status()
     result = response.json()
     if result["code"] != 0 or not result["data"]["message_id"]:
-        raise ValueError("Feishu rejected the task card")
+        raise ValueError("Feishu rejected the card")
     return result["data"]["message_id"]
 
 

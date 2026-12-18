@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import case, inspect, select
+from sqlalchemy import case, inspect, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
@@ -13,6 +13,7 @@ from app.core.database import Base, create_database
 from app.core.security import issue_token, verify_token
 from app.integrations.feishu import exchange_code
 from app.modules.collaboration import collaboration_router, link_previous_entries
+from app.modules.expenses import expense_router
 from app.modules.inbox import ActivityDetail, inbox_router, record_task_changes
 from app.modules.tasks import task_router
 from app.modules.users.directory import sync_directory
@@ -22,6 +23,10 @@ from app.scheduler import start_scheduler
 
 class LoginRequest(BaseModel):
     code: str = Field(min_length=1, max_length=2048)
+
+
+class FinanceAccess(BaseModel):
+    enabled: bool
 
 
 class Profile(BaseModel):
@@ -148,6 +153,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sync_directory(db, settings, captain_id=user.id)
         return members(user, db)
 
+    @app.put("/api/members/{member_id}/finance", status_code=204)
+    def set_finance(member_id: int, body: FinanceAccess, user: User = Depends(captain),
+                    db: Session = Depends(session)):
+        result = db.execute(update(User).where(
+            User.id == member_id, User.tenant_key == user.tenant_key, User.active,
+            User.id.in_(select(DirectoryMember.user_id)), User.role.in_(("member", "finance")),
+        ).values(role="finance" if body.enabled else "member"))
+        if not result.rowcount:
+            raise HTTPException(404, "成员不存在或角色无法修改")
+        db.commit()
+
+    app.include_router(expense_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED))
     app.include_router(task_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED, record_task_changes))
     app.include_router(inbox_router(session, current_user))
     app.include_router(collaboration_router(session, current_user))

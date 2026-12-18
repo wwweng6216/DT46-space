@@ -672,6 +672,103 @@ class ServerTests(unittest.TestCase):
         client.headers.update(captain)
         return engine, {**self.task, "assignee_id": target}, messages, deliver
 
+    def expense(self, client, headers, **changes):
+        from io import BytesIO
+        from PIL import Image
+
+        image = BytesIO()
+        Image.new("RGB", (32, 32), "white").save(image, "JPEG")
+        fields = {"id": str(uuid4()), "title": "=采购", "group": "算法组", "cents": "12345", **changes}
+        return client.post("/api/expenses", headers=headers, data=fields,
+                           files={"invoice": ("test.jpg", image.getvalue(), "image/jpeg")})
+
+    def test_expense_privacy_roles_and_export(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+
+        with self.client() as client:
+            captain = self.captain(client)
+            member = self.auth(client, "ou_456")
+            self.sync_directory(client, captain).raise_for_status()
+            target = client.get("/api/users/me", headers=member).json()["id"]
+            role = f"/api/members/{target}/finance"
+            created = self.expense(client, captain)
+            self.assertEqual(created.status_code, 201)
+            key = created.json()["id"]
+            path = "/api/expenses/" + key
+            self.assertEqual(self.expense(client, captain, id=key).status_code, 201)
+            self.assertEqual(self.expense(client, captain, id=key, cents="25").status_code, 409)
+            self.assertEqual(client.get("/api/expenses", headers=member).json(), [])
+            self.assertEqual(client.get(path + "/invoice", headers=member).status_code, 404)
+            self.assertEqual(client.get("/api/expenses/export", headers=member).status_code, 403)
+            self.assertEqual(client.put(role, headers=member, json={"enabled": True}).status_code, 403)
+            def act(actor, action):
+                return client.post(path, headers=actor, json={"action": action})
+            self.assertEqual(act(captain, "approve").status_code, 403)
+            self.assertEqual(act(member, "approve").status_code, 403)
+            client.put(role, headers=captain, json={"enabled": True}).raise_for_status()
+            self.sync_directory(client, captain).raise_for_status()
+            self.assertEqual(client.get(path + "/invoice", headers=member).headers["content-type"], "image/jpeg")
+            self.assertEqual(act(member, "pay").status_code, 409)
+            self.assertEqual(act(member, "approve").json()["status"], "approved")
+            self.assertEqual(act(member, "approve").status_code, 409)
+            paid = act(member, "pay").json()
+            self.assertEqual(paid["status"], "paid")
+            self.assertEqual(act(member, "pay").status_code, 409)
+            report = client.get("/api/expenses/export", headers=member,
+                                params={"status": "paid", "month": paid["paid_at"][:7], "group": "算法组"})
+            book = load_workbook(BytesIO(report.content))
+            self.assertEqual(book.active.max_row, 2)
+            self.assertIn(123.45, [c.value for c in book.active[2]])
+            self.assertEqual(next(c.data_type for c in book.active[2] if c.value == "=采购"), "s")
+            self.assertIn(123.45, [c.value for c in book.worksheets[1][2]])
+            client.put(role, headers=captain, json={"enabled": False}).raise_for_status()
+            self.assertEqual(client.get(path + "/invoice", headers=member).status_code, 404)
+            self.assertEqual(len(client.get("/api/inbox", headers=captain).json()["items"]), 2)
+
+    def test_expense_rejection_private_inbox_and_card_retry(self):
+        self.settings.FEISHU_NOTIFICATIONS_ENABLED = True
+        with patch("app.main.start_scheduler"), self.client() as client:
+            engine, _, messages, deliver = self.notification_setup(client, fail_first=True)
+            member = self.auth(client, "ou_456")
+            created = self.expense(client, member)
+            self.assertEqual(created.status_code, 201)
+            key = created.json()["id"]
+            path = "/api/expenses/" + key
+            self.assertEqual(client.post(path, json={"action": "reject"}).status_code, 422)
+            rejected = client.post(path, json={"action": "reject", "reason": "补充凭证"})
+            self.assertEqual(rejected.json()["status"], "rejected")
+            self.assertEqual(client.post(path, json={"action": "approve"}).status_code, 409)
+            self.assertEqual(client.get("/api/expenses", headers=member).json()[0]["reason"], "补充凭证")
+            self.assertEqual(client.get("/api/activity", headers=member).json()["items"], [])
+            self.assertEqual(client.get("/api/activity").json()["items"], [])
+            notice, = client.get("/api/inbox", headers=member).json()["items"]
+            self.assertEqual(notice["expense_id"], key)
+            self.assertTrue(notice["unread"])
+            with self.assertLogs("app.scheduler", level="WARNING"):
+                deliver()
+            deliver()
+            self.assertEqual(len(messages), 1)
+            with engine.begin() as db:
+                db.exec_driver_sql("UPDATE expense_notices SET next_attempt=0")
+            deliver()
+            self.assertEqual(len(messages), 2)
+            self.assertEqual(messages[0]["uuid"], messages[1]["uuid"])
+            self.assertIn("/expenses?expense=" + key, messages[0]["content"])
+            self.assertNotIn("补充凭证", messages[0]["content"])
+
+    def test_expense_requires_valid_amount_group_and_image(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            for change in ({"cents": "0"}, {"cents": "1.23"}, {"group": "虚构"}, {"title": "  "}):
+                self.assertEqual(self.expense(client, captain, **change).status_code, 422)
+            fields = {"id": str(uuid4()), "title": "采购", "group": "算法组", "cents": "12345"}
+            for files in ({}, {"payment": ("x.jpg", b"invalid", "image/jpeg")}):
+                response = client.post("/api/expenses", headers=captain, data=fields, files=files)
+                self.assertEqual(response.status_code, 422)
+            self.assertEqual(client.get("/api/expenses", headers=captain).json(), [])
+
     def test_task_notifications_and_daily_deduplication(self):
         from app.scheduler import enqueue_due
 
