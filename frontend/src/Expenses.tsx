@@ -5,7 +5,7 @@ import { useSearchParams } from 'react-router-dom'
 import { ChevronRight, Download, FileText, ReceiptText, Search } from 'lucide-react'
 import { api, errorMessage, useAuth, type Profile } from './auth'
 import {
-  amountInCents, duplicateInvoices, expenseTotals, invoiceEdit, matchesClaim, statuses, useExpenseSummary,
+  amountInCents, duplicateInvoices, expenseTotals, invoiceEdit, matchesClaim, receiptPrices, statuses, useExpenseSummary,
   type Claim, type InvoiceFields, type useExpenses,
 } from './expenses'
 import { Button } from './components/ui/button'
@@ -15,7 +15,8 @@ const money = (cents: number) => '¥' + (cents / 100).toLocaleString('zh-CN', {
   minimumFractionDigits: 2, maximumFractionDigits: 2,
 })
 const colors = { pending: 'color-2', approved: 'color-0', rejected: 'late', paid: 'color-1' }
-const evidence = { invoice: '发票', payment: '付款截图' }
+const evidence = { invoice: '发票', payment: '付款截图', purchase: '订单截图' }
+const priceLabels = { payment: '支付价', purchase: '购买价' }
 const sources = { pdf: '已从 PDF 识别', manual: '已手动填写', none: '未识别到发票字段' }
 type InvoiceBody = ReturnType<typeof invoiceEdit>
 const decimal = (value?: number | null) => value == null ? '' : (value / 100).toFixed(2)
@@ -198,6 +199,66 @@ function InvoicePanel({ item, canEdit, editing, setEditing, submit, recognize, b
   )
 }
 
+function ReceiptInput({ kind, claim }: { kind: keyof typeof priceLabels; claim?: Claim }) {
+  const token = useAuth(state => state.token)
+  const initial = decimal(claim?.[`${kind}_cents`])
+  const [amount, setAmount] = useState(initial)
+  const [options, setOptions] = useState<string[]>([])
+  const [message, setMessage] = useState('')
+  const [preview, setPreview] = useState('')
+  const request = useRef<AbortController | null>(null)
+  useEffect(() => () => request.current?.abort(), [])
+  useEffect(() => () => URL.revokeObjectURL(preview), [preview])
+
+  async function recognize(file?: File, original = false) {
+    request.current?.abort()
+    const controller = new AbortController()
+    request.current = controller
+    const { signal } = controller
+    setOptions([])
+    setPreview('')
+    setMessage('')
+    if (!original) setAmount(file ? '' : initial)
+    if (!file && !original) return
+    setMessage('正在识别…')
+    try {
+      const image = file ? await compressImage(file) : (await api.get<Blob>(
+        '/expenses/' + claim?.id + '/' + kind, {
+          signal, headers: { Authorization: 'Bearer ' + token }, params: { version: claim?.version }, responseType: 'blob',
+        })).data
+      if (signal.aborted) return
+      setPreview(URL.createObjectURL(image))
+      const { readReceipt } = await import('./receiptOcr')
+      const text = await readReceipt(image, signal)
+      if (signal.aborted) return
+      const prices = receiptPrices(text, kind)
+      setOptions(prices)
+      setMessage(prices.length ? '核对后点选金额' : '未识别到金额，请手填')
+    } catch {
+      if (!signal.aborted) setMessage('识别失败，请核对图片并手填')
+    }
+  }
+
+  return (
+    <div className="grid min-w-0 content-start gap-2">
+      <label>{evidence[kind]}<input type="file" name={kind} accept="image/jpeg,image/png,image/webp"
+        onChange={event => void recognize(event.target.files?.[0])} /></label>
+      {claim?.[kind] && !preview && !message && <button type="button" className="text-left text-sm text-brand"
+        onClick={() => void recognize(undefined, true)}>识别原{evidence[kind]}</button>}
+      {preview && <a href={preview} target="_blank" rel="noreferrer">
+        <img className="h-28 w-full rounded-lg bg-slate-50 object-contain" alt={evidence[kind]} src={preview} />
+      </a>}
+      <label>{priceLabels[kind]}（元）<input name={kind + '_cents'} value={amount} inputMode="decimal"
+        placeholder="选填" onChange={event => setAmount(event.target.value)} /></label>
+      {message && <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500" role="status">
+        {message}
+        {options.map(value => <button key={value} type="button" className="rounded border px-2 py-1 text-sm text-brand"
+          onClick={() => setAmount(value)}>¥{value}</button>)}
+      </div>}
+    </div>
+  )
+}
+
 function ClaimForm({ groups, initial, claim, submit, busy, canResubmit = false }: {
   groups: string[]; initial: string; claim?: Claim; busy: boolean; canResubmit?: boolean
   submit: (data: FormData, resubmit: boolean) => void
@@ -251,7 +312,7 @@ function ClaimForm({ groups, initial, claim, submit, busy, canResubmit = false }
       if (reading || busy) return
       const form = new FormData(event.currentTarget)
       const data = new FormData()
-      for (const key of ['title', 'group', 'payment', 'invoice']) {
+      for (const key of ['title', 'group', 'payment', 'purchase', 'payment_cents', 'purchase_cents', 'invoice']) {
         const value = form.get(key)
         if (value !== null) data.set(key, value)
       }
@@ -278,7 +339,10 @@ function ClaimForm({ groups, initial, claim, submit, busy, canResubmit = false }
         </legend>
         <label>发票（仅 PDF，最大 8 MB）<input name="invoice" type="file" accept=".pdf,application/pdf"
           onChange={event => void preview(event.target.files?.[0])} /></label>
-        <label>付款截图<input name="payment" type="file" accept="image/jpeg,image/png,image/webp" /></label>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <ReceiptInput kind="payment" claim={claim} />
+          <ReceiptInput kind="purchase" claim={claim} />
+        </div>
       </fieldset>
       <section className="invoice-fields grid min-w-0 gap-3" aria-label="发票信息">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -352,9 +416,16 @@ async function submission(data: FormData, keepEvidence = false) {
   } else {
     data.delete('invoice')
   }
-  const payment = data.get('payment')
-  if (payment instanceof File && payment.size) data.set('payment', await compressImage(payment), 'payment.jpg')
-  else data.delete('payment')
+  for (const kind of ['payment', 'purchase'] as const) {
+    const key = kind + '_cents'
+    const value = String(data.get(key) ?? '').trim()
+    const price = amountInCents(value, true)
+    if (value && price == null) throw new Error(priceLabels[kind] + '请填写非负金额，最多 7 位整数、2 位小数。')
+    data.set(key, price == null ? '' : String(price))
+    const photo = data.get(kind)
+    if (photo instanceof File && photo.size) data.set(kind, await compressImage(photo), kind + '.jpg')
+    else data.delete(kind)
+  }
   if (!keepEvidence && !data.has('invoice') && !data.has('payment')) {
     throw new Error('请上传 PDF 发票或付款截图。')
   }
@@ -394,9 +465,15 @@ function ClaimDetail({ item, related, openClaim, review, canEdit, canRemove, rev
           ))}
         </section>
       )}
+      <div className="grid grid-cols-3 gap-2 text-sm">
+        <div>发票价<br />{item.invoice_fields?.total_cents == null ? '—' : money(item.invoice_fields.total_cents)}</div>
+        <div>支付价<br />{item.payment_cents == null ? '—' : money(item.payment_cents)}</div>
+        <div>购买价<br />{item.purchase_cents == null ? '—' : money(item.purchase_cents)}</div>
+      </div>
       <div className="flex gap-3">
         {item.invoice && <Evidence id={item.id} version={item.version} kind="invoice" />}
         {item.payment && <Evidence id={item.id} version={item.version} kind="payment" />}
+        {item.purchase && <Evidence id={item.id} version={item.version} kind="purchase" />}
       </div>
       <InvoicePanel item={item} canEdit={canEdit && !action} editing={editing}
         setEditing={setEditing} submit={editInvoice} recognize={recognize} busy={busy} />

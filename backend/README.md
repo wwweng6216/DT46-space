@@ -54,6 +54,10 @@ uv run --locked python -m unittest discover -s tests -v
 
 财务导出当前筛选结果时，页面向 `POST /api/expenses/export` 提交以单据 UUID 为键、版本号为值的 JSON 对象。服务端核对权限及版本，单据缺失或已更新时返回 409。原有 `GET /api/expenses/export` 仍可按月份、小组和状态导出。
 
+「报销统计」每笔一行，发票价取价税合计，支付价和购买价分别来自填写人核对的付款截图、订单截图。浏览器使用随站点发布的中文识别模型给出候选金额，点选或手填后保存。表单以分提交 `payment_cents` 和 `purchase_cents`，空值清除价格。替换截图时需重新核对对应价格。订单截图 `purchase` 为选填，仍需提供 PDF 发票或付款截图中的至少一项。
+
+首页按可见行汇总，金额总数为三价齐全的各行最低价之和，差价为逐行最高价减最低价。缺价行标黄，计入待补齐笔数，补齐后自动参与计算。申请金额与实际打款按原业务记录统计。财务可在 Excel 中删除「报销明细」和「打款汇总」两张附表，首页公式独立计算。离线改动只保存在该文件中。
+
 ## 飞书任务通知
 
 默认关闭。发布飞书应用的机器人能力并开通应用身份权限 `im:message:send_as_bot`，确认 `FEISHU_REDIRECT_URI` 指向正式站点。将 Compose 项目根目录的 `.env` 设为 `FEISHU_NOTIFICATIONS_ENABLED=true`，运行 `docker compose up -d`。本地直接运行时使用 `backend/.env`。
