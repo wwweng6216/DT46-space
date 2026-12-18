@@ -16,7 +16,9 @@ export type Task = {
 export type Activity = {
   id: string
   name: string
-  avatar: number
+  avatar?: number
+  avatar_url?: string
+  linked?: boolean
   action: string
   title: string
   time: number

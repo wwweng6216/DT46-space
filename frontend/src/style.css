@@ -283,6 +283,8 @@ kbd { margin-left: auto; background: var(--subtle); padding: 2px 6px; border-rad
 .stat:hover :is(strong, .stat-arrow), .section-head a:hover { color: var(--focus); opacity: 1; }
 .stat:focus-visible { outline-offset: -3px; }
 .columns { display: grid; grid-template-columns: minmax(0,1.55fr) minmax(0,1fr); gap: var(--gap); }
+.feed-column { display: grid; min-width: 0; gap: var(--gap); align-content: start; grid-template-columns: minmax(0,1fr); }
+.feed-count { margin-left: 10px; font-size: 13px; color: var(--focus); font-weight: 500; }
 .listing { padding: 0 25px 12px; }
 .first-task { display: grid; justify-items: center; gap: 15px; padding-block: 44px; color: var(--muted); }
 .first-task > svg { color: var(--focus); padding: 13px; width: 56px; height: 56px; background: var(--selected); border-radius: 18px; }
@@ -322,7 +324,7 @@ time { font-size: 12px; color: var(--muted); white-space: nowrap; font-weight: 4
 time.urgent { color: var(--danger); }
 .event { width: 100%; text-align: left; min-height: 73px; gap: 13px; position: relative; }
 .event div { min-width: 0; flex: 1; }
-.event p { color: var(--muted); font-size: 13px; }
+.event p { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .event strong { font-size: 14px; color: var(--ink); font-weight: 600; margin-right: 4px; }
 .event div > span { display: block; font-size: 13px; color: var(--secondary); margin-top: 4px; }
 .event time { align-self: flex-start; margin-top: 16px; }

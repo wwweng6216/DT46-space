@@ -140,17 +140,26 @@ def save_assignment(db, sequence, user, body, notifications_enabled):
             db.add(TaskNotice(task_sequence=sequence, assignee_id=target))
 
 
-def finish(db, user, sequence):
-    view, = visible_tasks(db, user, sequence)
-    if view.done:
-        cancel_notices(db, sequence)
-    db.commit()
-    return view
+def task_snapshot(db, *conditions):
+    return db.execute(
+        select(Task.sequence, Task.owner_id, Task.title, Task.group, Task.priority, Task.due,
+               Task.done, Assignment.assignee_id)
+        .outerjoin(Assignment, Assignment.task_sequence == Task.sequence)
+        .where(*conditions)
+    ).one_or_none()
 
 
-def task_router(session, current_user, notifications_enabled=False):
+def task_router(session, current_user, notifications_enabled, record_changes):
     router = APIRouter(prefix="/api/tasks")
     conflict = "任务已在其他页面修改，请刷新任务列表后重试。"
+
+    def finish(db, user, sequence, before=None):
+        view, = visible_tasks(db, user, sequence)
+        if view.done:
+            cancel_notices(db, sequence)
+        record_changes(db, user, before, task_snapshot(db, Task.sequence == sequence))
+        db.commit()
+        return view
 
     @router.get("", response_model=list[TaskView], response_model_exclude_none=True)
     def list_tasks(user: User = Depends(current_user), db: Session = Depends(session)):
@@ -176,12 +185,15 @@ def task_router(session, current_user, notifications_enabled=False):
     def apply_change(db: Session, statement, owner_id: int, task_id: UUID, version: int, *constraints):
         # 在同一条写语句中校验归属与版本，避免并发覆盖。
         owned = (Task.owner_id == owner_id, Task.id == task_id, *constraints)
+        before = task_snapshot(db, *owned, Task.version == version)
         result = db.scalar(statement.where(*owned, Task.version == version).returning(Task.sequence))
         if result is None:
             if db.scalar(select(Task.id).where(*owned)) is None:
                 raise HTTPException(404, "任务不存在或已删除")
             raise HTTPException(409, conflict)
-        return result
+        if before is None or before.sequence != result:
+            raise HTTPException(409, conflict)
+        return before
 
     @router.put("/{task_id}", response_model=TaskView, response_model_exclude_none=True)
     def update_task(
@@ -189,11 +201,11 @@ def task_router(session, current_user, notifications_enabled=False):
     ):
         fields = body.model_dump(exclude={"version", "assignee_id"})
         statement = update(Task).values(**fields, version=Task.version + 1)
-        sequence = apply_change(db, statement, user.id, task_id, body.version)
+        before = apply_change(db, statement, user.id, task_id, body.version)
         if "assignee_id" in body.model_fields_set:
             check_assignee(db, user, body.assignee_id)
-            save_assignment(db, sequence, user, body, notifications_enabled)
-        return finish(db, user, sequence)
+            save_assignment(db, before.sequence, user, body, notifications_enabled)
+        return finish(db, user, before.sequence, before)
 
     @router.patch("/{task_id}/status", response_model=TaskView, response_model_exclude_none=True)
     def set_status(
@@ -201,15 +213,16 @@ def task_router(session, current_user, notifications_enabled=False):
     ):
         assigned = select(Assignment.task_sequence).where(Assignment.assignee_id == user.id)
         statement = update(Task).values(done=body.done, version=Task.version + 1)
-        sequence = apply_change(db, statement, body.sender_id, task_id, body.version, Task.sequence.in_(assigned))
-        return finish(db, user, sequence)
+        before = apply_change(db, statement, body.sender_id, task_id, body.version, Task.sequence.in_(assigned))
+        return finish(db, user, before.sequence, before)
 
     @router.delete("/{task_id}", status_code=204)
     def delete_task(
         task_id: UUID, version: int = Query(ge=1),
         user: User = Depends(current_user), db: Session = Depends(session),
     ):
-        apply_change(db, delete(Task), user.id, task_id, version)
+        before = apply_change(db, delete(Task), user.id, task_id, version)
+        record_changes(db, user, before, None)
         db.commit()
 
     return router

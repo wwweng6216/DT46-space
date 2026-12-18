@@ -61,6 +61,7 @@ export function useTasks(userId: number, preview: boolean) {
     },
     onSettled() {
       void client.invalidateQueries({ queryKey })
+      void client.invalidateQueries({ queryKey: ['feed', userId] })
     },
   })
   const invalid = axios.isAxiosError(change.error) && change.error.response?.status === 422

@@ -12,6 +12,7 @@ from app.core.config import Settings
 from app.core.database import Base, create_database
 from app.core.security import issue_token, verify_token
 from app.integrations.feishu import exchange_code, fetch_members
+from app.modules.inbox import inbox_router, record_task_changes
 from app.modules.tasks import task_router
 from app.modules.users.models import DirectoryMember, User
 from app.scheduler import start_scheduler
@@ -125,5 +126,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db.commit()
         return members(user, db)
 
-    app.include_router(task_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED))
+    app.include_router(task_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED, record_task_changes))
+    app.include_router(inbox_router(session, current_user))
     return app

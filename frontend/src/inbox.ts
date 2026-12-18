@@ -1,0 +1,57 @@
+import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useRef } from 'react'
+import { api, useAuth } from './auth'
+import type { Activity, Task } from './workspace'
+
+type FeedPage = { items: Activity[]; unread: number; has_more: boolean }
+type ReadRequest = { id: string } | { through: string }
+
+export function useInbox(userId: number, preview: boolean, inbox: boolean) {
+  const token = useAuth((state) => state.token)
+  const client = useQueryClient()
+  const headers = { Authorization: 'Bearer ' + token }
+  const key = ['feed', userId]
+  const source = inbox ? '/inbox' : '/activity'
+  const feed = useInfiniteQuery({
+    queryKey: [...key, source],
+    enabled: !preview && !!token,
+    initialPageParam: undefined as string | undefined,
+    staleTime: 0,
+    refetchInterval: 15000,
+    queryFn: async ({ signal, pageParam }) =>
+      (await api.get<FeedPage>(source, { headers, signal, params: { before: pageParam } })).data,
+    getNextPageParam: (page) => page.has_more ? page.items.at(-1)?.id : undefined,
+  })
+  // 收到其他成员的操作时，同步任务列表和首页统计。已读状态变化无需重拉任务。
+  const newest = feed.data?.pages[0].items[0]?.id
+  const lastSeen = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (!feed.isSuccess) return
+    if (lastSeen.current !== undefined && newest && Number(newest) > Number(lastSeen.current)) {
+      void client.invalidateQueries({ queryKey: ['tasks', userId] })
+    }
+    lastSeen.current = newest ?? '0'
+  }, [client, userId, newest, feed.isSuccess])
+  const mark = useMutation({
+    mutationFn: async (request: ReadRequest) => {
+      if ('id' in request) {
+        await api.put('/inbox/' + request.id + '/read', null, { headers })
+      } else {
+        await api.put('/inbox/read-all', null, { headers, params: request })
+      }
+    },
+    onSuccess: () => client.invalidateQueries({ queryKey: key }),
+  })
+  const details = useMutation({
+    mutationFn: async (id: string) =>
+      (await api.get<Task>('/activity/' + id + '/task', { headers })).data,
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: ['tasks', userId] })
+    },
+  })
+  return {
+    feed, mark, details,
+    events: feed.data?.pages.flatMap((page) => page.items) ?? [],
+    unread: feed.data?.pages[0].unread ?? 0,
+  }
+}

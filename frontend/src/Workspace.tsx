@@ -27,6 +27,7 @@ import {
 } from 'lucide-react'
 import { errorMessage, type Profile } from './auth'
 import { useMembers, useTasks } from './tasks'
+import { useInbox } from './inbox'
 import { TaskEditor } from './TaskEditor'
 import { ThemePicker } from './ThemePicker'
 import { Button } from './components/ui/button'
@@ -80,12 +81,29 @@ function greeting() {
   return '下午好'
 }
 
-function Avatar({ user }: { user: Profile }) {
+function Avatar({ user }: { user: Pick<Profile, 'name' | 'avatar_url'> }) {
   const [failed, setFailed] = useState(false)
   return user.avatar_url && !failed ? (
     <img className="avatar" alt="" src={user.avatar_url} onError={() => setFailed(true)} />
   ) : (
     <span className="avatar">{user.name.slice(0, 1)}</span>
+  )
+}
+
+function EventAvatar({ event }: { event: Event }) {
+  const url = event.avatar === undefined ? event.avatar_url : '/member-' + event.avatar + '.webp'
+  return <Avatar key={url} user={{ name: event.name, avatar_url: url ?? '' }} />
+}
+
+function EventTime({ time, compact }: { time: number; compact: boolean }) {
+  const date = new Date(time)
+  const stamp = date.toLocaleString('zh-CN', {
+    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  })
+  return (
+    <time dateTime={date.toISOString()} title={date.toLocaleString('zh-CN')}>
+      {compact ? elapsed(time) : stamp}
+    </time>
   )
 }
 
@@ -105,7 +123,9 @@ export function Workspace({ user, preview, logout }: Props) {
   const captain = !preview && user.role === 'captain'
   const { members, sync } = useMembers(user)
   const roster = members.data ?? []
-  const data = preview ? localData : { ...empty, tasks: list.data ?? [] }
+  const inbox = pathname === '/inbox'
+  const { feed, events: remoteEvents, unread, mark, details } = useInbox(user.id, preview, inbox)
+  const data = preview ? localData : { ...empty, tasks: list.data ?? [], events: remoteEvents }
   const taskError = invalid
     ? '请检查任务名称、小组、优先级和截止日期。'
     : change.error && errorMessage(change.error)
@@ -115,10 +135,10 @@ export function Workspace({ user, preview, logout }: Props) {
   const home = active[0] === '/'
   const group = params.get('group') || ''
   const filter = taskFilters.find((item) => item.value === params.get('status')) ?? taskFilters[0]
-  const inbox = pathname === '/inbox'
   const counts = overview(data)
+  const unreadCount = preview ? counts.unread : unread
   const tasks = filterTasks(data.tasks, filter.value, group)
-  const events = inbox ? data.events.filter((e) => e.avatar !== 0) : data.events
+  const events = inbox && preview ? data.events.filter((e) => e.avatar !== 0) : data.events
   const role = preview ? '本地预览' : captain ? '队长' : '战队成员'
   const showProgress = home && !preview && data.tasks.length > 0
   const stats = {
@@ -168,6 +188,7 @@ export function Workspace({ user, preview, logout }: Props) {
 
   function close() {
     change.reset()
+    details.reset()
     setDialog(null)
     setQuery('')
   }
@@ -184,14 +205,21 @@ export function Workspace({ user, preview, logout }: Props) {
     }
   }
   function read(id?: string) {
+    if (!preview) {
+      if (id) mark.mutate({ id })
+      else if (events.length) mark.mutate({ through: events[0].id })
+      return
+    }
     setData((current) => ({
       ...current,
       events: current.events.map((item) => (!id || item.id === id ? { ...item, unread: false } : item)),
     }))
   }
   function openEvent(event: Event) {
-    read(event.id)
+    if (event.unread) read(event.id)
+    details.reset()
     setDialog(event)
+    if (event.linked) details.mutate(event.id, { onSuccess: (task) => setDialog(task) })
   }
   function setFilter(key: string, value: string) {
     const next = new URLSearchParams(params)
@@ -234,7 +262,7 @@ export function Workspace({ user, preview, logout }: Props) {
             >
               <Icon size={19} />
               <span>{name}</span>
-              {path === '/inbox' && counts.unread > 0 && <b>{counts.unread}</b>}
+              {path === '/inbox' && unreadCount > 0 && <b>{unreadCount}</b>}
             </Link>
           ))}
         </nav>
@@ -271,9 +299,9 @@ export function Workspace({ user, preview, logout }: Props) {
             <kbd>{navigator.platform.includes('Mac') ? '⌘ K' : 'Ctrl K'}</kbd>
           </button>
           <ThemePicker />
-          <button className="bell icon-action" aria-label="查看收件箱" onClick={() => navigate('/inbox')}>
+          <button className="bell icon-action" aria-label="查看收件箱" title={unreadCount + ' 条未读'} onClick={() => navigate('/inbox')}>
             <Bell size={20} />
-            {counts.unread > 0 && <i />}
+            {unreadCount > 0 && <i />}
           </button>
           <Button className="new-task" aria-label="新建任务" disabled={change.isPending} onClick={() => setDialog('create')}>
             <Plus size={18} />
@@ -282,6 +310,7 @@ export function Workspace({ user, preview, logout }: Props) {
         </header>
         <main className="workspace">
           {storageError && <p role="alert">浏览器无法保存预览数据，刷新后更改可能丢失。</p>}
+          {mark.isError && <p role="alert">标记已读失败，{errorMessage(mark.error)}</p>}
           {pathname === '/members' && (
             <section className="panel listing">
               {!captain ? (
@@ -344,7 +373,7 @@ export function Workspace({ user, preview, logout }: Props) {
               </div>
             </section>
           )}
-          <div className={(home && preview) || showProgress ? 'columns' : ''}>
+          <div className={home ? 'columns' : ''}>
             {(home || pathname === '/tasks') && (
               <section className="panel listing task-list">
                 <div className="section-head">
@@ -429,38 +458,56 @@ export function Workspace({ user, preview, logout }: Props) {
                 )}
               </section>
             )}
-            {showProgress && <GroupProgress tasks={data.tasks} />}
-            {((home && preview) || inbox || pathname === '/activity') && (
-              <section className="panel listing feed">
-                <div className="section-head">
-                  <h2>{inbox ? '收件箱' : '团队动态'}</h2>
-                  {home && (
-                    <Link to="/activity">
-                      查看全部 <ChevronRight size={15} />
-                    </Link>
-                  )}
-                  {inbox && counts.unread > 0 && (
-                    <button onClick={() => read()}>
-                      <Check size={15} />
-                      全部已读
+            {(home || inbox || pathname === '/activity') && (
+              <div className="feed-column">
+                <section className="panel listing feed">
+                  <div className="section-head">
+                    <h2>
+                      {inbox ? '收件箱' : '团队动态'}
+                      {inbox && unreadCount > 0 && <span className="feed-count">{unreadCount} 条未读</span>}
+                    </h2>
+                    {home && (
+                      <Link to="/activity">
+                        查看全部 <ChevronRight size={15} />
+                      </Link>
+                    )}
+                    {inbox && unreadCount > 0 && (
+                      <button disabled={mark.isPending} onClick={() => read()}>
+                        <Check size={15} />
+                        全部已读
+                      </button>
+                    )}
+                  </div>
+                  {events.slice(0, home ? 5 : undefined).map((event) => (
+                    <button key={event.id} className="event" onClick={() => openEvent(event)}>
+                      <EventAvatar event={event} />
+                      <div>
+                        <p>
+                          <strong>{event.name}</strong> {event.action}
+                        </p>
+                        <span>{event.title}</span>
+                      </div>
+                      <EventTime time={event.time} compact={home} />
+                      {inbox && event.unread && <i aria-label="未读" />}
                     </button>
-                  )}
-                </div>
-                {events.slice(0, home ? 5 : undefined).map((event) => (
-                  <button key={event.id} className="event" onClick={() => openEvent(event)}>
-                    <img src={'/member-' + event.avatar + '.webp'} alt="" />
-                    <div>
-                      <p>
-                        <strong>{event.name}</strong> {event.action}
-                      </p>
-                      <span>{event.title}</span>
+                  ))}
+                  {feed.isError && (
+                    <div role="alert" className="flex items-center justify-between gap-2 py-4 text-sm">
+                      {errorMessage(feed.error)}
+                      <Button variant="outline" onClick={() => feed.refetch()}>重试</Button>
                     </div>
-                    <time>{elapsed(event.time)}</time>
-                    {inbox && event.unread && <i aria-label="未读" />}
-                  </button>
-                ))}
-                {!events.length && <Empty text={preview ? '暂无消息' : '动态服务尚未接入'} />}
-              </section>
+                  )}
+                  {!events.length && !feed.isError && (
+                    <Empty text={feed.isLoading ? '正在加载…' : inbox ? '暂无消息' : '暂无动态'} />
+                  )}
+                  {!home && feed.hasNextPage && (
+                    <Button variant="ghost" className="w-full" disabled={feed.isFetching} onClick={() => feed.fetchNextPage()}>
+                      {feed.isFetchingNextPage ? '加载中…' : '加载更多'}
+                    </Button>
+                  )}
+                </section>
+                {showProgress && <GroupProgress tasks={data.tasks} />}
+              </div>
             )}
             {pathname === '/expenses' && (
               <section className="panel listing">
@@ -547,7 +594,7 @@ export function Workspace({ user, preview, logout }: Props) {
       {dialog && typeof dialog === 'object' && 'action' in dialog && (
         <Modal title="动态详情" close={close}>
           <div className="flex items-center gap-3">
-            <img className="avatar" src={'/member-' + dialog.avatar + '.webp'} alt="" />
+            <EventAvatar event={dialog} />
             <p>
               {dialog.name} {dialog.action}
               <br />
@@ -555,6 +602,13 @@ export function Workspace({ user, preview, logout }: Props) {
             </p>
           </div>
           <p className="my-5 break-all rounded-lg bg-slate-50 p-4">{dialog.title}</p>
+          {details.isPending && <p role="status">正在打开任务…</p>}
+          {details.isError && <p role="alert">{errorMessage(details.error)}</p>}
+          {!preview && !dialog.linked && (
+            <p className="text-sm text-slate-500">
+              {dialog.action === '删除了任务' ? '任务已删除' : dialog.action === '撤回了任务' ? '任务已撤回' : '当前无法查看该任务的详情。'}
+            </p>
+          )}
         </Modal>
       )}
     </div>

@@ -205,6 +205,86 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(len(self.sync_directory(client, captain).json()), 1)
             self.assertEqual(client.get("/api/tasks", headers=member).status_code, 403)
 
+    def test_inbox_assignment_completion_and_read_scope(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            member = self.auth(client, "ou_456")
+            other = self.auth(client, "ou_789")
+            roster = self.sync_directory(client, captain).json()
+            target = next(m["id"] for m in roster if m["role"] == "member")
+            owner = next(m["id"] for m in roster if m["role"] == "captain")
+            task = {**self.task, "assignee_id": target}
+            for _ in range(2):
+                client.post("/api/tasks", headers=captain, json=task).raise_for_status()
+            inbox = client.get("/api/inbox", headers=member)
+            self.assertEqual(inbox.status_code, 200)
+            first, = inbox.json()["items"]
+            self.assertEqual(first["action"], "分配了任务")
+            self.assertTrue(first["unread"])
+            self.assertEqual(client.get("/api/inbox", headers=captain).json()["unread"], 0)
+            self.assertEqual(client.get("/api/activity", headers=other).json()["items"], [])
+            link = f"/api/activity/{first['id']}/task"
+            self.assertEqual(client.get(link, headers=member).json()["sender_id"], owner)
+            self.assertEqual(client.get(link, headers=other).status_code, 404)
+            read = f"/api/inbox/{first['id']}/read"
+            self.assertEqual(client.put(read, headers=other).status_code, 404)
+            self.assertEqual(client.get("/api/inbox", headers=member).json()["unread"], 1)
+            for _ in range(2):
+                self.assertEqual(client.put(read, headers=member).status_code, 204)
+            path = "/api/tasks/" + task["id"]
+            status = {"sender_id": owner, "done": True, "version": 1}
+            client.patch(path + "/status", headers=member, json=status).raise_for_status()
+            self.assertEqual(client.patch(path + "/status", headers=member, json=status).status_code, 409)
+            feedback, = client.get("/api/inbox", headers=captain).json()["items"]
+            self.assertEqual(feedback["action"], "完成了任务")
+            self.assertEqual(feedback["title"], task["title"])
+            with closing(sqlite3.connect(self.db)) as db:
+                db.execute("INSERT INTO directory_members SELECT id FROM users WHERE open_id='ou_789'")
+                db.commit()
+            public, = client.get("/api/activity", headers=other).json()["items"]
+            self.assertEqual(public["title"], task["group"])
+            self.assertFalse(public["linked"])
+            self.assertEqual(client.get(f"/api/activity/{public['id']}/task", headers=other).status_code, 404)
+            client.patch(path + "/status", headers=member, json={**status, "done": False, "version": 2}).raise_for_status()
+            client.put("/api/inbox/read-all", params={"through": feedback["id"]}, headers=captain).raise_for_status()
+        with self.client() as client:
+            self.assertEqual(client.get("/api/inbox", headers=member).json()["unread"], 0)
+            latest = client.get("/api/inbox?limit=1", headers=captain).json()
+            self.assertEqual(latest["unread"], 1)
+            self.assertTrue(latest["has_more"])
+            cursor = latest["items"][0]["id"]
+            older = client.get(f"/api/inbox?before={cursor}", headers=captain).json()
+            self.assertFalse(older["items"][0]["unread"])
+            self.assertEqual(older["items"][0]["id"], feedback["id"])
+
+    def test_activity_privacy_changes_revocation_and_deletion(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            member = self.auth(client, "ou_456")
+            roster = self.sync_directory(client, captain).json()
+            target = next(m["id"] for m in roster if m["role"] == "member")
+            client.post("/api/tasks", headers=captain, json=self.task).raise_for_status()
+            self.assertEqual(client.get("/api/activity", headers=member).status_code, 200)
+            self.assertEqual(client.get("/api/activity", headers=member).json()["items"], [])
+            fields = {**self.task, "done": False, "assignee_id": target}
+            path = "/api/tasks/" + fields.pop("id")
+            for version, changes in enumerate([{}, {}, {"title": "联调变更"},
+                                                {"title": "私人修改", "assignee_id": None}], 1):
+                client.put(path, headers=captain, json={**fields, **changes, "version": version}).raise_for_status()
+            events = client.get("/api/inbox", headers=member).json()["items"]
+            self.assertEqual([e["action"] for e in events], ["撤回了任务", "更新了任务", "分配了任务"])
+            self.assertEqual(events[0]["title"], "联调变更")
+            self.assertFalse(any(e["linked"] for e in events))
+            client.put(path, headers=captain, json={**fields, "version": 5}).raise_for_status()
+            client.delete(path + "?version=6", headers=captain).raise_for_status()
+            client.post("/api/tasks", headers=captain, json={**self.task, "assignee_id": target}).raise_for_status()
+            old_link = f"/api/activity/{events[-1]['id']}/task"
+            self.assertEqual(client.get(old_link, headers=member).status_code, 404)
+            inbox = client.get("/api/inbox", headers=member).json()
+            self.assertEqual(inbox["items"][1]["action"], "删除了任务")
+            self.assertTrue(inbox["items"][0]["linked"])
+            self.assertEqual(client.get("/api/inbox").status_code, 401)
+
     def notification_setup(self, client, *, fail_first=False):
         from app.core.database import create_database
         from app.scheduler import dispatch
