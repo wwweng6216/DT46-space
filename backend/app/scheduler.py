@@ -10,7 +10,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session, aliased
 
 from app.integrations.feishu import authorize_app, send_task_card
-from app.modules.tasks import Assignment, Task, TaskNotice
+from app.modules.tasks import Assignment, Task, TaskNotice, TaskProgress
 from app.modules.users.directory import sync_directory
 from app.modules.users.models import DirectoryMember, User
 
@@ -18,12 +18,17 @@ BEIJING = timezone(timedelta(hours=8))
 logger = logging.getLogger(__name__)
 
 
+def awaiting_work():
+    review = select(TaskProgress.task_sequence).where(TaskProgress.stage == "review")
+    return Task.done.is_(False) & Task.sequence.not_in(review)
+
+
 def enqueue_due(engine, today: date | None = None):
     today = today or datetime.now(BEIJING).date()
     with Session(engine) as db:
         assignments = db.execute(
             select(Assignment.task_sequence, Assignment.assignee_id)
-            .join(Task).where(Task.due == today, Task.done.is_(False))
+            .join(Task).where(Task.due == today, awaiting_work())
         )
         rows = [dict(row, reminder_date=today) for row in assignments.mappings()]
         if rows:
@@ -47,7 +52,7 @@ def claim_card(engine, settings, notice_id):
             .join(User, User.id == Assignment.assignee_id).join(DirectoryMember, DirectoryMember.user_id == User.id)
             .join(owner, owner.id == Task.owner_id)
             .where(Task.sequence == notice.task_sequence, Assignment.assignee_id == notice.assignee_id,
-                   Task.done.is_(False), User.active, User.tenant_key == settings.FEISHU_TENANT_KEY,
+                   awaiting_work(), User.active, User.tenant_key == settings.FEISHU_TENANT_KEY,
                    owner.tenant_key == User.tenant_key)
         ).one_or_none()
         # 重试窗口短于飞书的 1 小时去重期，过期消息关闭，避免重启后补发。

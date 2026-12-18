@@ -3,9 +3,11 @@ import type { Profile } from './auth'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
 import { day, priorities, type Task } from './workspace'
+import { TaskDetail } from './TaskDetail'
 
 type EditorProps = {
   task?: Task
+  userId: number
   members?: Profile[]
   groups: string[]
   group: string
@@ -15,22 +17,14 @@ type EditorProps = {
   close: () => void
 }
 
-export function TaskEditor({ task, members, groups, group, save, busy, error, close }: EditorProps) {
+export function TaskEditor({ task, userId, members, groups, group, save, busy, error, close }: EditorProps) {
   const [title, setTitle] = useState(task?.title ?? '')
   const [id] = useState(() => task?.id ?? crypto.randomUUID())
   const [confirmDelete, setConfirmDelete] = useState(false)
-  if (task?.sender_id) {
-    return (
-      <Modal title="分配给我的任务" close={() => !busy && close()}>
-        <h3 className="break-all text-lg font-semibold">{task.title}</h3>
-        <p className="mt-2 text-sm text-slate-600">{task.assigned_by} 分配 · {task.group} · {task.priority}优先级</p>
-        <p className="my-4 text-sm">截止日期　{task.due}</p>
-        {error && <p role="alert" className="mb-3 text-sm text-red-600">{error}</p>}
-        <Button className="w-full" disabled={busy} onClick={() => save({ ...task, done: !task.done })}>
-          {task.done ? '重新打开任务' : '标记完成'}
-        </Button>
-      </Modal>
-    )
+  const [editing, setEditing] = useState(false)
+  const [assignee, setAssignee] = useState(task?.assignee_id?.toString() ?? '')
+  if (task?.version && !editing) {
+    return <TaskDetail task={task} userId={userId} close={close} edit={() => setEditing(true)} />
   }
   return (
     <Modal title={task ? '编辑任务' : '新建任务'} close={() => !busy && close()}>
@@ -44,6 +38,7 @@ export function TaskEditor({ task, members, groups, group, save, busy, error, cl
             id,
             version: task?.version,
             assignee_id: members ? Number(fields.get('assignee')) || null : undefined,
+            shared: members ? fields.has('shared') : undefined,
             title: title.trim(),
             group: String(fields.get('group')),
             due: String(fields.get('due')),
@@ -67,7 +62,8 @@ export function TaskEditor({ task, members, groups, group, save, busy, error, cl
         {members && (
           <label>
             负责人
-            <select name="assignee" disabled={busy || confirmDelete} defaultValue={task?.assignee_id ?? ''}>
+            <select name="assignee" disabled={busy || confirmDelete} value={assignee}
+              onChange={(event) => setAssignee(event.target.value)}>
               <option value="">本人（个人任务）</option>
               {task?.assignee_id && !members.some((member) => member.id === task.assignee_id) && (
                 <option value={task.assignee_id}>{task.assignee_name}（请重新选择）</option>
@@ -79,6 +75,12 @@ export function TaskEditor({ task, members, groups, group, save, busy, error, cl
               ))}
             </select>
             {!members.length && <span className="mt-2 block text-xs text-slate-500">在「战队成员」同步其他队员后即可分配。</span>}
+          </label>
+        )}
+        {members && assignee && (
+          <label className="share-choice">
+            <input type="checkbox" name="shared" disabled={busy || confirmDelete} defaultChecked={task?.shared} />
+            在所属小组公开任务卡片
           </label>
         )}
         <div className="grid grid-cols-2 gap-4">

@@ -7,6 +7,7 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs
+from uuid import uuid4
 
 import httpx2
 from fastapi.testclient import TestClient
@@ -235,7 +236,7 @@ class ServerTests(unittest.TestCase):
             self.assertCountEqual(current["groups"], ["硬件组", "算法组"])
             existing, = client.get("/api/tasks", headers=captain).json()
             self.assertEqual(existing["assignee_name"], "林同学")
-            fields = {**task, "done": True, "version": 1}
+            fields = {**task, "done": False, "version": 1, "title": "调整历史任务"}
             path = "/api/tasks/" + fields.pop("id")
             self.assertEqual(client.put(path, headers=captain, json=fields).json()["group"], "导航组")
             self.assertEqual(client.post("/api/tasks", headers=captain, json={"group": "导航组",
@@ -269,6 +270,92 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(len(self.sync_directory(client, captain).json()), 1)
             self.assertEqual(client.get("/api/tasks", headers=member).status_code, 403)
 
+    def entry(self, client, headers, owner, kind, version, text="", file=None, key=None):
+        path = f"/api/tasks/{owner}/{self.task['id']}/entries"
+        return client.post(path, headers=headers, data={
+            "request_id": str(key or uuid4()), "kind": kind, "version": version, "text": text,
+        }, files={"file": file} if file else None)
+
+    def test_personal_progress_survives_edit_and_history_is_private(self):
+        with self.client() as client:
+            user = self.auth(client)
+            other = self.auth(client, "ou_other")
+            owner = client.get("/api/users/me", headers=user).json()["id"]
+            client.post("/api/tasks", headers=user, json=self.task).raise_for_status()
+            self.entry(client, user, owner, "start", 1).raise_for_status()
+            edit = {**self.task, "done": False, "title": "修改任务名称", "version": 2}
+            path = "/api/tasks/" + edit.pop("id")
+            self.assertEqual(client.put(path, headers=user, json=edit).json()["stage"], "doing")
+            self.assertEqual(client.get("/api/tasks/board", headers=other).json()["cards"], [])
+            too_big = ("large.dat", bytes(8 * 1024 * 1024 + 1))
+            self.assertEqual(self.entry(client, user, owner, "submit", 3, file=too_big).status_code, 413)
+            result = self.entry(client, user, owner, "submit", 3, file=("成果.txt", b"result"))
+            self.assertTrue(result.json()["done"])
+            entries = f"/api/tasks/{owner}/{self.task['id']}/entries"
+            history = client.get(entries, headers=user).json()
+            self.assertEqual(len(history), 2)
+            download = entries + "/" + history[-1]["id"] + "/file"
+            self.assertEqual(client.get(download, headers=other).status_code, 404)
+            client.delete(path + "?version=4", headers=user).raise_for_status()
+            client.post("/api/tasks", headers=user, json=self.task).raise_for_status()
+            self.assertEqual(client.get(download, headers=user).status_code, 404)
+            self.assertEqual(client.get(entries, headers=user).json(), [])
+
+    def test_board_reviews_and_private_attachments(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            member = self.auth(client, "ou_456")
+            other = self.auth(client, "ou_789")
+            self.sync_directory(client, captain).raise_for_status()
+            owner = client.get("/api/users/me", headers=captain).json()["id"]
+            target = client.get("/api/users/me", headers=member).json()["id"]
+            task = {**self.task, "assignee_id": target, "shared": True, "due": "2000-01-01"}
+            client.post("/api/tasks", headers=captain, json=task).raise_for_status()
+            board = "/api/tasks/board"
+            self.assertEqual(client.get(board, headers=other).json()["cards"], [])
+            with closing(sqlite3.connect(self.db)) as db:
+                db.execute("INSERT INTO directory_members SELECT id FROM users WHERE open_id='ou_789'")
+                db.execute("INSERT INTO department_members SELECT u.id,d.id FROM users u, departments d "
+                           "WHERE u.open_id='ou_789' AND d.name='算法组'")
+                db.commit()
+            shared = client.get(board, headers=other).json()
+            self.assertEqual(shared["cards"][0]["title"], task["title"])
+            self.assertFalse(shared["cards"][0]["participant"])
+            self.assertNotIn("summary", shared)
+            self.assertEqual(client.get("/api/tasks", headers=other).json(), [])
+            self.assertEqual(client.get(board, headers=captain).json()["summary"][0]["overdue"], 1)
+            path = f"/api/tasks/{owner}/{task['id']}/entries"
+            self.assertEqual(client.get(path, headers=other).status_code, 404)
+            self.assertEqual(self.entry(client, other, owner, "comment", 1, "越权").status_code, 404)
+            self.assertEqual(self.entry(client, member, owner, "submit", 1, "提前提交").status_code, 409)
+            self.assertEqual(self.entry(client, member, owner, "start", 1).json()["stage"], "doing")
+            self.assertEqual(self.entry(client, member, owner, "submit", 2).status_code, 422)
+            key = uuid4()
+            for _ in range(2):
+                self.entry(client, captain, owner, "comment", 2, "请附上日志", key=key).raise_for_status()
+            result = self.entry(client, member, owner, "submit", 2, "第一版", ("日志.txt", b"ok"))
+            self.assertEqual(result.json()["stage"], "review")
+            history = client.get(path, headers=captain).json()
+            self.assertEqual([item["kind"] for item in history], ["start", "comment", "submit"])
+            download = path + "/" + history[-1]["id"] + "/file"
+            self.assertEqual(client.get(download, headers=other).status_code, 404)
+            self.assertEqual(client.get(download, headers=captain).content, b"ok")
+            self.assertEqual(self.entry(client, member, owner, "approve", 3).status_code, 403)
+            self.assertEqual(self.entry(client, captain, owner, "return", 3, "补充数据").json()["stage"], "doing")
+            self.entry(client, member, owner, "submit", 4, "更新结果").raise_for_status()
+            self.assertEqual(self.entry(client, captain, owner, "approve", 3).status_code, 409)
+            self.assertTrue(self.entry(client, captain, owner, "approve", 5).json()["done"])
+            summary = client.get(board, headers=captain).json()["summary"][0]
+            self.assertEqual((summary["done"], summary["overdue"]), (1, 0))
+        with self.client() as client:
+            self.assertEqual(client.get(download, headers=member).content, b"ok")
+            self.entry(client, captain, owner, "reopen", 6).raise_for_status()
+            fields = {**self.task, "version": 7, "assignee_id": None, "done": False}
+            client.put("/api/tasks/" + fields.pop("id"), json=fields, headers=captain).raise_for_status()
+            self.assertEqual(client.get(download, headers=member).status_code, 404)
+            self.assertEqual(client.get(board, headers=other).json()["cards"], [])
+            self.assertEqual(client.get(board, headers=captain).json()["summary"], [])
+
     def test_inbox_assignment_completion_and_read_scope(self):
         with self.client() as client:
             captain = self.captain(client)
@@ -297,11 +384,14 @@ class ServerTests(unittest.TestCase):
                 self.assertEqual(client.put(read, headers=member).status_code, 204)
             path = "/api/tasks/" + task["id"]
             status = {"sender_id": owner, "done": True, "version": 1}
-            client.patch(path + "/status", headers=member, json=status).raise_for_status()
             self.assertEqual(client.patch(path + "/status", headers=member, json=status).status_code, 409)
-            feedback, = client.get("/api/inbox", headers=captain).json()["items"]
-            self.assertEqual(feedback["action"], "完成了任务")
+            self.entry(client, member, owner, "start", 1).raise_for_status()
+            self.entry(client, member, owner, "submit", 2, "已完成").raise_for_status()
+            feedback = client.get("/api/inbox", headers=captain).json()["items"][0]
+            self.assertEqual(feedback["action"], "提交了验收")
             self.assertEqual(feedback["title"], task["title"])
+            self.entry(client, captain, owner, "approve", 3).raise_for_status()
+            self.assertEqual(client.get("/api/inbox", headers=member).json()["items"][0]["action"], "验收通过")
             with closing(sqlite3.connect(self.db)) as db:
                 db.execute("INSERT INTO directory_members SELECT id FROM users WHERE open_id='ou_789'")
                 db.commit()
@@ -309,10 +399,10 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(public["title"], task["group"])
             self.assertFalse(public["linked"])
             self.assertEqual(client.get(f"/api/activity/{public['id']}/task", headers=other).status_code, 404)
-            client.patch(path + "/status", headers=member, json={**status, "done": False, "version": 2}).raise_for_status()
+            self.entry(client, member, owner, "comment", 4, "收到").raise_for_status()
             client.put("/api/inbox/read-all", params={"through": feedback["id"]}, headers=captain).raise_for_status()
         with self.client() as client:
-            self.assertEqual(client.get("/api/inbox", headers=member).json()["unread"], 0)
+            self.assertEqual(client.get("/api/inbox", headers=member).json()["unread"], 1)
             latest = client.get("/api/inbox?limit=1", headers=captain).json()
             self.assertEqual(latest["unread"], 1)
             self.assertTrue(latest["has_more"])
@@ -444,12 +534,16 @@ class ServerTests(unittest.TestCase):
             client.put(path, json={**edit, "version": 1, "assignee_id": None}).raise_for_status()
             deliver()
             client.put(path, json={**edit, "version": 2}).raise_for_status()
-            client.put(path, json={**edit, "version": 3, "done": True}).raise_for_status()
+            self.assertEqual(client.put(path, json={**edit, "version": 3, "done": True}).status_code, 409)
+            member = self.auth(client, "ou_456")
+            owner = client.get("/api/users/me").json()["id"]
+            self.entry(client, member, owner, "start", 3).raise_for_status()
+            self.entry(client, member, owner, "submit", 4, "成果").raise_for_status()
             enqueue_due(engine, date.fromisoformat(task["due"]))
             deliver()
             self.assertEqual(messages, [])
-            client.put(path, json={**edit, "version": 4, "assignee_id": None}).raise_for_status()
-            client.put(path, json={**edit, "version": 5}).raise_for_status()
+            client.put(path, json={**edit, "version": 5, "assignee_id": None}).raise_for_status()
+            client.put(path, json={**edit, "version": 6}).raise_for_status()
             deliver()
             self.assertEqual(len(messages), 1)
 
@@ -482,9 +576,9 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(client.delete(path + "?version=1", headers=member).status_code, 404)
             status = {"version": 1, "done": True, "sender_id": received["sender_id"]}
             self.assertEqual(client.patch(path + "/status", headers=other, json=status).status_code, 404)
-            self.assertEqual(client.patch(path + "/status", headers=member, json=status).status_code, 200)
+            self.entry(client, member, received["sender_id"], "start", 1).raise_for_status()
             self.assertEqual(client.patch(path + "/status", headers=member, json=status).status_code, 409)
-            self.assertTrue(client.get("/api/tasks", headers=captain).json()[0]["done"])
+            self.assertFalse(client.get("/api/tasks", headers=captain).json()[0]["done"])
             revoked = client.put(path, headers=captain, json={**edit, "version": 2, "assignee_id": None})
             self.assertEqual(revoked.status_code, 200)
             self.assertEqual(client.get("/api/tasks", headers=member).json(), [])

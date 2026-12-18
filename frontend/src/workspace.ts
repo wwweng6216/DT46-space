@@ -6,8 +6,13 @@ export function taskGroups(departments: string[] | undefined, tasks: Task[]) {
   return { available, filters }
 }
 export const priorities = ['高', '中', '低']
+export const stages = { todo: '待开始', doing: '进行中', review: '待验收', done: '已完成' }
+export type Stage = keyof typeof stages
+export type Action = 'start' | 'comment' | 'submit' | 'approve' | 'return' | 'reopen'
 export type Task = {
   id: string
+  shared?: boolean
+  stage?: Stage
   version?: number
   assignee_id?: number | null
   assignee_name?: string
@@ -18,6 +23,18 @@ export type Task = {
   priority: string
   due: string
   done: boolean
+}
+
+export function taskStage(task: Task): Stage {
+  return task.done ? 'done' : task.stage ?? 'todo'
+}
+
+export function workflowActions(task: Task): Action[] {
+  const stage = taskStage(task)
+  if (stage === 'done') return task.sender_id ? [] : ['reopen']
+  if (task.assignee_id) return stage === 'review' ? ['approve', 'return'] : []
+  if (stage === 'todo') return ['start']
+  return stage === 'doing' ? ['submit'] : []
 }
 export type Activity = {
   id: string

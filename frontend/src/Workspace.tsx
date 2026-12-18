@@ -14,6 +14,7 @@ import {
   ClipboardList,
   Flag,
   Inbox,
+  Kanban,
   LayoutDashboard,
   LogOut,
   PanelLeft,
@@ -29,6 +30,7 @@ import { errorMessage, type Profile } from './auth'
 import { useMembers, useTasks } from './tasks'
 import { useInbox } from './inbox'
 import { TaskEditor } from './TaskEditor'
+import { TaskBoard } from './TaskBoard'
 import { ThemePicker } from './ThemePicker'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
@@ -39,6 +41,8 @@ import {
   elapsed,
   filterTasks,
   taskGroups,
+  stages,
+  taskStage,
   overview,
   previewData,
   taskKey,
@@ -124,6 +128,7 @@ export function Workspace({ user, preview, logout }: Props) {
   const { members, sync } = useMembers(user)
   const roster = members.data ?? []
   const inbox = pathname === '/inbox'
+  const board = !preview && pathname === '/tasks' && params.get('view') === 'board'
   const { feed, events: remoteEvents, unread, mark, details } = useInbox(user.id, preview, inbox)
   const data = preview ? localData : { ...empty, tasks: list.data ?? [], events: remoteEvents }
   const taskError = invalid
@@ -203,7 +208,8 @@ export function Workspace({ user, preview, logout }: Props) {
   }
   function save(task: Task, remove = false) {
     function onSuccess() {
-      if (dialog === 'create' && (!home || filter.value || group)) navigate('/tasks')
+      if (dialog === 'create' && board && group && task.group !== group) setFilter('group', '')
+      if (dialog === 'create' && !board && (!home || filter.value || group)) navigate('/tasks')
       if (dialog) close()
     }
     if (preview) {
@@ -278,7 +284,7 @@ export function Workspace({ user, preview, logout }: Props) {
         <div className="groups">
           <h2>按小组查看</h2>
           {groups.map((name, i) => (
-            <Link key={name} to={'/tasks?group=' + encodeURIComponent(name)} aria-current={group === name ? 'page' : undefined}>
+            <Link key={name} to={(board ? '/tasks?view=board&group=' : '/tasks?group=') + encodeURIComponent(name)} aria-current={group === name ? 'page' : undefined}>
               <i className={'color-' + (i % 6)} />
               <span className="truncate" title={name}>{name}</span>
             </Link>
@@ -386,10 +392,19 @@ export function Workspace({ user, preview, logout }: Props) {
             </section>
           )}
           <div className={home ? 'columns' : ''}>
-            {(home || pathname === '/tasks') && (
+            {board && (
+              <TaskBoard userId={user.id} refresh={async () => (await list.refetch()).data} groups={groups} group={group}
+                select={(value) => setFilter('group', value)} showList={() => setFilter('view', '')} open={setDialog} />
+            )}
+            {(home || (pathname === '/tasks' && !board)) && (
               <section className="panel listing task-list">
                 <div className="section-head">
                   <h2>我的任务</h2>
+                  {!home && !preview && (
+                    <button className="view-switch" onClick={() => setFilter('view', 'board')}>
+                      <Kanban size={16} />小组看板
+                    </button>
+                  )}
                   {home ? (
                     <Link to="/tasks">
                       查看全部 <ChevronRight size={15} />
@@ -428,13 +443,17 @@ export function Workspace({ user, preview, logout }: Props) {
                 {!dialog && taskError && <p role="alert" className="my-4 text-sm text-red-700">{taskError}</p>}
                 {tasks.slice(0, home ? 5 : undefined).map((task) => (
                   <div className="task" key={taskKey(task)}>
-                    <input
+                    {task.sender_id || task.assignee_id ? (
+                      <button className={'stage-label stage-' + taskStage(task)} onClick={() => setDialog(task)}>
+                        {stages[taskStage(task)]}
+                      </button>
+                    ) : <input
                       aria-label={(task.done ? '重新打开任务 ' : '标记完成 ') + task.title}
                       type="checkbox"
                       disabled={change.isPending}
                       checked={task.done}
                       onChange={() => save({ ...task, done: !task.done })}
-                    />
+                    />}
                     <button className="task-main" disabled={change.isPending} onClick={() => setDialog(task)}>
                       <span>
                         <span className={task.done ? 'line-through text-slate-400' : ''}>{task.title}</span>
@@ -595,6 +614,7 @@ export function Workspace({ user, preview, logout }: Props) {
       )}
       {(dialog === 'create' || (dialog && typeof dialog === 'object' && 'done' in dialog)) && (
         <TaskEditor
+          userId={user.id}
           task={dialog === 'create' ? undefined : dialog}
           members={captain ? roster.filter((member) => member.id !== user.id) : undefined}
           groups={available}

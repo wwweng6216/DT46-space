@@ -1,5 +1,14 @@
 import { expect, test } from 'vitest'
-import { previewData, changeTask, overview, updateTaskList, filterTasks, taskGroups } from './workspace'
+import { previewData, changeTask, overview, updateTaskList, filterTasks, taskGroups, taskStage, workflowActions } from './workspace'
+
+test('历史任务状态兼容，提交与验收分属负责人和分配人', () => {
+  const task = previewData().tasks[0]
+  expect(taskStage(task)).toBe('todo')
+  expect(taskStage({ ...task, done: true })).toBe('done')
+  expect(workflowActions({ ...task, sender_id: 1, stage: 'doing' })).toEqual(['submit'])
+  expect(workflowActions({ ...task, sender_id: 1, stage: 'review' })).toEqual([])
+  expect(workflowActions({ ...task, assignee_id: 2, stage: 'review' })).toEqual(['approve', 'return'])
+})
 
 test('筛选包含历史小组，新建只使用飞书部门', () => {
   const task = { ...previewData().tasks[0], group: '原小组' }

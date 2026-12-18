@@ -12,6 +12,7 @@ from app.core.config import Settings
 from app.core.database import Base, create_database
 from app.core.security import issue_token, verify_token
 from app.integrations.feishu import exchange_code
+from app.modules.collaboration import collaboration_router
 from app.modules.inbox import inbox_router, record_task_changes
 from app.modules.tasks import task_router
 from app.modules.users.directory import sync_directory
@@ -128,4 +129,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(task_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED, record_task_changes))
     app.include_router(inbox_router(session, current_user))
+    app.include_router(collaboration_router(session, current_user))
     return app

@@ -44,11 +44,7 @@ export function useTasks(userId: number, preview: boolean) {
 
   const change = useMutation({
     async mutationFn({ task, remove }: TaskChange) {
-      const { id, version, title, group, due, priority, done, assignee_id, sender_id } = task
-      if (sender_id) {
-        const status = { sender_id, version, done }
-        return (await api.patch<Task>('/tasks/' + id + '/status', status, { headers })).data
-      }
+      const { id, version, title, group, due, priority, done, assignee_id, shared } = task
       if (remove) {
         await api.delete('/tasks/' + id, { headers, params: { version: task.version } })
         return task
@@ -56,7 +52,7 @@ export function useTasks(userId: number, preview: boolean) {
       if (task.version === undefined) {
         return (await api.post<Task>('/tasks', task, { headers })).data
       }
-      const fields = { title, group, due, priority, done, version, assignee_id }
+      const fields = { title, group, due, priority, done, version, assignee_id, shared }
       return (await api.put<Task>('/tasks/' + id, fields, { headers })).data
     },
     async onSuccess(task, { remove }) {
@@ -66,6 +62,7 @@ export function useTasks(userId: number, preview: boolean) {
     onSettled() {
       void client.invalidateQueries({ queryKey })
       void client.invalidateQueries({ queryKey: ['feed', userId] })
+      void client.invalidateQueries({ queryKey: ['board', userId] })
     },
   })
   const invalid = axios.isAxiosError(change.error) && change.error.response?.status === 422

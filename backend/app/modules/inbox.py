@@ -39,9 +39,9 @@ class Notification(Base):
     read_at: Mapped[float | None]
 
 
-def record_task_changes(db, actor, before, after):
+def record_task_changes(db, actor, before, after, *, action=None):
     """Record the change and its recipient in the task's own transaction."""
-    if before == after:
+    if before == after and not action:
         return
 
     def record(task, action, *, completed=False):
@@ -57,6 +57,9 @@ def record_task_changes(db, actor, before, after):
             db.flush()
             db.add(Notification(recipient_id=recipient, activity_id=activity.id))
 
+    if action:
+        record(after, action, completed=after.done and not before.done)
+        return
     if after is None:
         record(before, "删除了任务")
         return
