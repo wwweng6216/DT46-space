@@ -32,6 +32,7 @@ export type Project = {
   version: number
   access: Member['access'] | null
   members: Member[]
+  roles: { discipline: string; user_id: number; name: string }[]
   condition: ProjectCondition
   milestones: Milestone[]
   tasks: LinkedTask[]
@@ -120,7 +121,13 @@ function ProjectCard({ project, user, roster, edit, openTask, initialTab, focuse
   const { members, condition, access, task_count, done_count } = project
   const admin = user.role === 'captain'
   const lead = members.find(member => member.lead)
-  const canRequest = admin || (access && lead?.user_id === user.id)
+  const canRequest = admin || lead?.user_id === user.id || project.roles.some(role => role.user_id === user.id)
+  const disciplines = new Map<string, string[]>()
+  for (const role of project.roles) {
+    const names = disciplines.get(role.discipline) ?? []
+    names.push(role.name)
+    disciplines.set(role.discipline, names)
+  }
   const milestones = project.milestones
   const next = milestones.find(item => !item.actual)
   const owner = members.find(member => member.user_id === condition.owner_id)
@@ -145,9 +152,9 @@ function ProjectCard({ project, user, roster, edit, openTask, initialTab, focuse
             {project.name}<ChevronRight size={17} />
           </Link>}</h2>
           <div className="project-owner">
-            <p>负责人 · {lead?.name || '暂缺'}</p>
+            <p>总负责人 · {lead?.name || '暂缺'}</p>
             {admin && <div className="project-controls">
-              <button onClick={() => edit({ kind: 'rename', project })}>修改</button>
+              <button className="text-brand" onClick={() => edit({ kind: 'edit', project })}>修改</button>
               <button onClick={() => edit({ kind: 'remove', project })}>删除</button>
             </div>}
           </div>
@@ -161,6 +168,11 @@ function ProjectCard({ project, user, roster, edit, openTask, initialTab, focuse
           <progress aria-label="项目任务完成进度" value={done_count} max={task_count || 1} />
         </div>
       </div>
+      {disciplines.size > 0 && <dl className="project-roles" aria-label="分工负责人">
+        {Array.from(disciplines, ([discipline, names]) => <div key={discipline}>
+          <dt>{discipline}</dt><dd>{names.join('、')}</dd>
+        </div>)}
+      </dl>}
       {focused && <div className="project-brief">
         <TaskReminder tasks={tasks} user={user} openTab={openTab} openTask={openTask} />
         <NextSession project={project} user={user} openTab={openTab} />
@@ -240,7 +252,7 @@ function ProjectCard({ project, user, roster, edit, openTask, initialTab, focuse
           {!members.length && <p className="research-empty">暂无项目成员</p>}
           {members.map(member => <div className="research-row research-item" key={member.user_id}>
             <strong className="min-w-0 flex-1">{member.name} <small>#{member.user_id}</small></strong>
-            {member.lead && <span className="tag color-0">负责人</span>}
+            {member.lead && <span className="tag color-0">总负责人</span>}
             <span>{permissions[member.access]}</span>
             {admin && <button className="text-brand" onClick={() => edit({ kind: 'member', project, member })}>
               编辑授权

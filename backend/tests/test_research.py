@@ -61,7 +61,8 @@ class ResearchTests(unittest.TestCase):
         return next(p for p in self.call("GET", "research", actor)["projects"] if p["id"] == self.pid)
 
     def change(self, method, path, actor="队长", expected=200, **fields):
-        fields.setdefault("version", self.project()["version"])
+        if "version" not in fields:
+            fields["version"] = self.project()["version"]
         return self.call(method, f"research/projects/{self.pid}/{path}", actor, expected, json=fields)
 
     def grant(self, name, access="coordinate", **kwargs):
@@ -197,6 +198,86 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(result["origin_name"], project["name"])
         self.assertTrue(result["parts"][0]["task_id"])
         self.assertEqual(self.project()["task_count"], 0)
+
+    def edit_team(self, actor="队长", expected=200, *, version=None, changes=None, **team):
+        data = dict(name="步兵改", version=version or self.project()["version"], team=dict(**team, changes=changes or []))
+        return self.call("PUT", f"research/projects/{self.pid}", actor, expected, json=data)
+
+    def test_project_team_updates_are_atomic(self):
+        uid = self.ids["队员"]
+        self.edit_team(expected=422, lead_id=uid, roles=[], changes=[dict(user_id=self.ids["组长"], access="manage")])
+        self.assertEqual(self.project()["name"], "全向步兵")
+        self.assertEqual(self.project()["members"], [])
+        self.edit_team(lead_id=uid, roles=[], changes=[dict(user_id=uid, access="coordinate")])
+        self.assertEqual(self.project()["name"], "步兵改")
+        self.assertTrue(self.project()["members"][0]["lead"])
+        self.edit_team(lead_id=None, roles=[], changes=[dict(user_id=uid, access="manage")])
+        self.assertEqual(self.project("队员")["access"], "manage")
+        self.edit_team(lead_id=None, roles=[], changes=[dict(user_id=uid, access=None)])
+        self.assertEqual(self.project()["members"], [])
+
+    def test_discipline_leads_can_request_only_for_their_project(self):
+        self.grant("负责人", lead=True)
+        self.grant("协调员")
+        uid = self.ids["队员"]
+        roles = [dict(discipline=" 机械 ", user_id=uid), dict(discipline="自定义分工", user_id=uid)]
+        roles.append(dict(discipline="机械", user_id=self.ids["组长"]))
+        changes = [dict(user_id=uid, access="coordinate"), dict(user_id=self.ids["组长"], access="dispatch")]
+        body = dict(lead_id=self.ids["协调员"], roles=roles, changes=changes)
+        version = self.project()["version"]
+        self.edit_team("负责人", 403, **body)
+        self.edit_team(expected=422, lead_id=uid, roles=[])
+        self.edit_team(expected=422, lead_id=None, roles=roles + [dict(discipline="机械", user_id=uid)])
+        self.edit_team(expected=404, lead_id=None, roles=[dict(discipline="硬件", user_id=999)])
+        self.edit_team(version=version, **body)
+        self.edit_team(expected=409, version=version, **body)
+        project = self.project("队员")
+        self.assertEqual(project["access"], "coordinate")
+        self.assertEqual(self.project("组长")["access"], "dispatch")
+        self.assertEqual([r["discipline"] for r in project["roles"]], ["机械", "自定义分工", "机械"])
+        self.assertEqual([m["name"] for m in project["members"] if m["lead"]], ["协调员"])
+        self.change("PUT", "status", "队员", 403, status="ready")
+        self.change("POST", "tasks", "队员", 403, **self.task)
+        target = self.call("GET", "users/me")["group_tree"][0]["id"]
+
+        def request(actor, expected, pid=self.pid):
+            self.call("POST", "requests", actor, expected, data=dict(
+                id=str(uuid4()), project_id=pid, target_ids=[target], title="联调",
+                description="复测", priority="中", due="2027-01-01"))
+
+        request("队员", 201)
+        request("队员", 403, self.create("2028"))
+        request("负责人", 403)
+        request("协调员", 201)
+        self.edit_team(lead_id=None, roles=[dict(discipline="机械", user_id=self.ids["负责人"])])
+        request("队员", 403)
+        request("负责人", 201)
+        self.grant("负责人", None)
+        request("负责人", 403)
+        self.assertEqual(self.project()["roles"], [])
+        self.edit_team(lead_id=None, roles=roles[:2])
+        with Session(self.engine) as db:
+            db.delete(db.get(DirectoryMember, uid))
+            db.commit()
+        request("队员", 403)
+        self.assertEqual(self.project()["roles"], [])
+        self.edit_team(expected=404, lead_id=None, roles=roles)
+
+    def test_discipline_leads_follow_trash_restore_and_purge(self):
+        from app.modules.research import ProjectRole
+
+        self.grant("队员")
+        self.edit_team(lead_id=None, roles=[dict(discipline="导航", user_id=self.ids["队员"])])
+        path = f"research/projects/{self.pid}"
+        for action in ("restore", "purge"):
+            version = self.project()["version"]
+            self.call("DELETE", path, json=dict(version=version))
+            self.edit_team(expected=404, version=version + 1, lead_id=None, roles=[])
+            self.change("POST" if action == "restore" else "DELETE", action, version=version + 1)
+            if action == "restore":
+                self.assertEqual(self.project()["roles"][0]["name"], "队员")
+        with Session(self.engine) as db:
+            self.assertIsNone(db.scalar(select(ProjectRole)))
 
     def test_project_lead_request_uses_existing_acceptance_workflow(self):
         self.grant("协调员", lead=True)

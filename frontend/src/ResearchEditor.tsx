@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
+import { X } from 'lucide-react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import axios from 'axios'
 import { api, errorMessage, useAuth, type Profile } from './auth'
@@ -15,7 +16,7 @@ export const statuses = { pending: '待验证', blocked: '受阻', retest: '待�
 export type Editor =
   | { kind: 'season' }
   | { kind: 'project'; season: { id: number; name: string } }
-  | { kind: 'rename' | 'remove'; project: Project }
+  | { kind: 'edit' | 'remove'; project: Project }
   | { kind: 'restore'; item: TrashedProject }
   | { kind: 'purge'; item: TrashedProject; season: string }
   | { kind: 'status'; project: Project }
@@ -25,7 +26,7 @@ export type Editor =
 
 const titles = {
   season: '新建赛季', project: '新建兵种项目', status: '更新车况',
-  rename: '修改兵种项目', remove: '删除兵种项目', restore: '恢复兵种项目',
+  edit: '修改兵种项目', remove: '删除兵种项目', restore: '恢复兵种项目',
   purge: '彻底删除兵种项目',
   member: '项目成员授权', milestone: '项目里程碑', assign: '派发任务', link: '关联任务',
 }
@@ -50,11 +51,28 @@ function writeRequest(editor: Editor, fields: FormData, requestId: string, task?
     method, url: '/research/projects/' + project.id + path, data: { ...data, version: project.version },
   })
   switch (editor.kind) {
-    case 'rename':
-      if (!name) throw new Error('请输入兵种名称。')
-      return write('put', '', { name })
     case 'remove':
       return write('delete', '', {})
+    case 'edit': {
+      if (!name) throw new Error('请输入兵种名称。')
+      const owners = fields.getAll('roleOwner')
+      const roles = fields.getAll('discipline').flatMap((value, index) => {
+        const discipline = String(value).trim()
+        const user_id = Number(owners[index])
+        if (!user_id) return []
+        if (!discipline) throw new Error('请为已选的负责人填写分工。')
+        return [{ discipline, user_id }]
+      })
+      const previous = new Map(project.members.map(member => [member.user_id, member.access]))
+      const selected = fields.getAll('projectMember').map(Number)
+      const changes = selected.filter(id => field('access-' + id) !== previous.get(id))
+        .map(user_id => ({ user_id, access: field('access-' + user_id) }))
+      const removed = project.members.filter(member => !selected.includes(member.user_id))
+        .map(({ user_id }) => ({ user_id, access: null }))
+      return write('put', '', { name, team: {
+        lead_id: Number(field('lead')) || null, roles, changes: [...changes, ...removed],
+      } })
+    }
     case 'status':
       return write('put', '/status', {
         status: field('status'), note: field('note'), owner_id: Number(field('owner')) || null,
@@ -105,6 +123,95 @@ function StatusFields({ condition, members }: { condition: ProjectCondition; mem
   </>
 }
 
+const commonRoles = ['机械', '硬件', '电控', '视觉', '导航']
+
+function ProjectFields({ project, roster }: { project: Project; roster: Profile[] }) {
+  const [showMembers, setShowMembers] = useState(false)
+  const [lead, setLead] = useState(project.members.find(member => member.lead)?.user_id ?? 0)
+  const [rows, setRows] = useState(() => project.roles.length
+    ? project.roles.map(({ discipline, user_id }, key) => ({ key, discipline, owner: user_id }))
+    : commonRoles.slice(0, 3).map((discipline, key) => ({ key, discipline, owner: 0 })))
+  const nextKey = useRef(rows.length)
+  const [members, setMembers] = useState(() => project.members.map(member => member.user_id))
+  const owners = new Set([lead, ...rows.map(row => row.owner)].filter(Boolean))
+  const selected = new Set([...members, ...owners])
+  const candidates = new Map(roster.map(person => [person.id,
+    [person.name, ...(person.departments ?? []), '#' + person.id].join(' · ')]))
+  // 通讯录加载过程中也保留项目里的原选项。
+  for (const member of project.members) {
+    if (!candidates.has(member.user_id)) candidates.set(member.user_id, member.name + ' · #' + member.user_id)
+  }
+  const options = Array.from(candidates, ([id, label]) => <option key={id} value={id}>{label}</option>)
+  function add(discipline: string) {
+    setRows([...rows, { key: nextKey.current++, discipline, owner: 0 }])
+  }
+  function removeMember(id: number) {
+    setMembers(members.filter(member => member !== id))
+    if (lead === id) setLead(0)
+    setRows(rows.filter(row => row.owner !== id))
+  }
+  return <>
+    <label>兵种名称<input name="name" required maxLength={80} defaultValue={project.name} /></label>
+    <div className="project-edit-tabs">
+      <button type="button" aria-pressed={!showMembers} onClick={() => setShowMembers(false)}>负责人分工 · {owners.size}</button>
+      <button type="button" aria-pressed={showMembers} onClick={() => setShowMembers(true)}>项目成员 · {selected.size}</button>
+    </div>
+    <div hidden={showMembers}>
+      <label>项目总负责人
+        <select name="lead" value={lead} onChange={event => setLead(Number(event.target.value))}>
+          <option value={0}>暂不指定</option>
+          {options}
+        </select>
+      </label>
+      <div className="mt-4 grid gap-2">
+        <div className="role-fields text-sm"><span>负责部分</span><span>负责人</span></div>
+        {rows.map(({ key, discipline, owner }, index) => <div className="role-fields" key={key}>
+          <input aria-label={'分工 ' + (index + 1)} name="discipline" maxLength={32} placeholder="填写分工"
+            value={discipline} onChange={event => setRows(rows.map(row => row.key === key
+              ? { ...row, discipline: event.target.value } : row))} />
+          <select aria-label={(discipline || '分工 ' + (index + 1)) + '负责人'} name="roleOwner" value={owner}
+            onChange={event => setRows(rows.map(row => row.key === key
+              ? { ...row, owner: Number(event.target.value) } : row))}>
+            <option value={0}>选择成员</option>
+            {options}
+          </select>
+          <button type="button" aria-label={'移除' + (discipline || '分工 ' + (index + 1))}
+            onClick={() => setRows(rows.filter(row => row.key !== key))}><X size={17} /></button>
+        </div>)}
+        {rows.length < 64 && <div className="role-add">
+          <button type="button" onClick={() => add('')}>+ 添加负责人</button>
+          {commonRoles.filter(name => !rows.some(row => row.discipline.trim() === name)).map(name =>
+            <button key={name} type="button" onClick={() => add(name)}>+ {name}</button>)}
+        </div>}
+      </div>
+      <p className="mt-3 text-sm text-slate-500">同一分工可填多人。负责人可发起跨组需求，新加入的成员默认拥有协调权限。</p>
+    </div>
+    <div hidden={!showMembers}>
+      <label>添加成员
+        <select value="" onChange={event => setMembers([...members, Number(event.target.value)])}>
+          <option value="" disabled>从战队中选择成员</option>
+          {Array.from(candidates, ([id, label]) => !selected.has(id) && <option key={id} value={id}>{label}</option>)}
+        </select>
+      </label>
+      <div className="mt-4 grid gap-2">
+        {Array.from(selected, id => {
+          const member = project.members.find(item => item.user_id === id)
+          const name = candidates.get(id)
+          return <div className="role-fields project-grant" key={id}>
+            <input type="hidden" name="projectMember" value={id} />
+            <span>{name}{owners.has(id) && <small className="block text-brand">负责人</small>}</span>
+            <select aria-label={name + '的项目权限'} name={'access-' + id} defaultValue={member?.access ?? 'coordinate'}>
+              {Object.entries(permissions).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+            <button type="button" aria-label={'移出项目 ' + name} onClick={() => removeMember(id)}><X size={17} /></button>
+          </div>
+        })}
+      </div>
+      <p className="mt-3 text-sm text-slate-500">移出成员会同时撤销其项目权限和负责的分工。</p>
+    </div>
+  </>
+}
+
 function MemberFields({ member, candidates, lead }: { member?: Member; candidates: Profile[]; lead?: Member }) {
   const [access, setAccess] = useState<string>(member?.access ?? 'coordinate')
   return <>
@@ -123,9 +230,9 @@ function MemberFields({ member, candidates, lead }: { member?: Member; candidate
       </select>
     </label>
     {access ? <label className="share-choice">
-      <input type="checkbox" name="lead" defaultChecked={member?.lead} />设为项目负责人
+      <input type="checkbox" name="lead" defaultChecked={member?.lead} />设为项目总负责人
       {lead && lead.user_id !== member?.user_id && '（接替' + lead.name + '）'}
-    </label> : <p className="text-red-600">保存后，该成员将失去本项目的授权。</p>}
+    </label> : <p className="text-red-600">保存后，该成员的项目授权和负责的分工将一并移除。</p>}
   </>
 }
 
@@ -198,8 +305,8 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
       if (editor.kind === 'season') onSeason(result.id)
       if (editor.kind === 'remove') onSeason(editor.project.season_id)
       if (editor.kind === 'restore') onSeason(editor.item.season_id)
-      if (editor.kind === 'rename') void client.invalidateQueries({ queryKey: ['requests', user.id] })
-      if (editor.kind === 'assign' || editor.kind === 'link' || editor.kind === 'member' || editor.kind === 'purge') {
+      if (editor.kind === 'edit') void client.invalidateQueries({ queryKey: ['requests', user.id] })
+      if (editor.kind === 'assign' || editor.kind === 'link' || editor.kind === 'member' || editor.kind === 'edit' || editor.kind === 'purge') {
         for (const key of ['tasks', 'board', 'feed']) void client.invalidateQueries({ queryKey: [key, user.id] })
       }
       close()
@@ -218,16 +325,14 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
         if (!busy) save.mutate(new FormData(event.currentTarget))
       }}>
         <fieldset className="grid min-w-0 gap-4" disabled={busy}>
-          {project && editor.kind !== 'rename' && editor.kind !== 'remove' && <p className="text-sm break-all text-slate-500">
+          {project && editor.kind !== 'edit' && editor.kind !== 'remove' && <p className="text-sm break-all text-slate-500">
             {project.name}
           </p>}
           {editor.kind === 'season' && <label>赛季名称<input name="name" required maxLength={80} placeholder="例如 2027 赛季" /></label>}
           {editor.kind === 'project' && <label>兵种名称 · {editor.season.name}
             <input name="name" required maxLength={80} placeholder="例如 全向步兵" />
           </label>}
-          {editor.kind === 'rename' && <label>兵种名称
-            <input name="name" required maxLength={80} defaultValue={editor.project.name} />
-          </label>}
+          {editor.kind === 'edit' && <ProjectFields project={editor.project} roster={roster} />}
           {editor.kind === 'remove' && <>
             <p>将「{editor.project.name}」移入回收站？</p>
             <p className="text-sm text-slate-500">项目会从兵种列表和风险提醒中隐藏。成员、车况、任务、联调和跨组需求记录都会保留，可在本赛季的回收站恢复。</p>

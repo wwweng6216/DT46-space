@@ -25,6 +25,21 @@
 .project-controls button { min-height: 32px; padding: 0 8px; border-radius: 6px; }
 .project-controls button:hover { background: var(--hover); }
 .project-controls button:last-child:hover { color: var(--danger); }
+.project-roles, .project-roles div, .role-add { display: flex; flex-wrap: wrap; align-items: center; }
+.project-roles { gap: 8px 22px; margin: -8px 0 18px; font-size: 14px; }
+.project-roles div { gap: 6px; min-width: 0; }
+.project-roles dt { color: var(--muted); font-size: 13px; }
+.project-roles dd { font-weight: 550; }
+.role-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) 36px; gap: 8px; align-items: center; }
+.project-grant { grid-template-columns: minmax(0, 1fr) 116px 36px; font-size: 14px; }
+.project-edit-tabs { display: flex; padding: 4px; background: var(--hover); border-radius: 10px; }
+.project-edit-tabs button { flex: 1; padding: 9px 0; font-size: 14px; border-radius: 7px; color: var(--secondary); }
+.project-edit-tabs button[aria-pressed=true] { color: var(--focus); background: var(--surface); font-weight: 600; box-shadow: 0 1px 4px #0f172a12; }
+.role-fields :is(input, select) { min-width: 0; margin: 0; text-overflow: ellipsis; }
+.role-fields button { display: grid; place-items: center; height: 42px; color: var(--muted); border-radius: 8px; }
+.role-fields button:hover { color: var(--danger); background: var(--hover); }
+.role-add { gap: 4px 8px; }
+.role-add button { color: var(--focus); background: var(--hover); font-size: 13px; padding: 8px 10px; border-radius: 8px; }
 .research-heading p, .research-item p { margin-top: 3px; }
 .research-next { color: var(--secondary); text-align: left; }
 .research-next svg { color: var(--focus); }
@@ -98,7 +113,8 @@
 }
 @media (max-width: 900px) {
   .project-controls button { min-height: 40px; min-width: 44px; }
-  .project-controls { margin-left: -8px; }
+  .project-controls { margin-left: -8px; flex-wrap: wrap; }
+  .project-roles { gap: 6px 16px; }
   .project-brief { grid-template-columns: minmax(0, 1fr); gap: 8px; margin-bottom: 12px; }
   .brief-link { padding: 10px 12px; gap: 8px; }
   .brief-link strong { display: inline; font-size: 14px; margin-left: 9px; }
@@ -113,4 +129,12 @@
   .research-note:empty { display: none; }
   .research-actions, .research-item { gap: 10px; }
   .research-editor input[type=date] { min-width: 0; }
+}
+@media (max-width: 540px) {
+  .research-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 10px; }
+  .research-heading > div:first-child, .project-owner { display: contents; }
+  .research-heading h2, .project-owner p { grid-column: 1; }
+  .research-progress { grid-area: 1 / 2 / 3 / 3; }
+  .project-controls, .research-next { grid-column: 1 / -1; }
+  .research-next { margin-top: 8px; }
 }

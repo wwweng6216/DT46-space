@@ -63,6 +63,16 @@ class ProjectMember(Base):
     lead: Mapped[bool]
 
 
+class ProjectRole(Base):
+    __tablename__ = "project_roles"
+    __table_args__ = (UniqueConstraint("project_id", "discipline", "user_id"),)
+
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    position: Mapped[int] = mapped_column(primary_key=True)
+    discipline: Mapped[str]
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+
+
 class Vehicle(Base):
     __tablename__ = "vehicles"
     __table_args__ = (UniqueConstraint("tenant_key", "code"),)
@@ -138,13 +148,30 @@ class ProjectChange(ResearchInput):
     version: Id
 
 
-class ProjectRename(ProjectChange):
-    name: Name
-
-
 class MemberChange(ProjectChange):
     access: Access | None
     lead: StrictBool = False
+
+
+class DisciplineLead(ResearchInput):
+    discipline: str = Field(min_length=1, max_length=32)
+    user_id: Id
+
+
+class ProjectGrant(ResearchInput):
+    user_id: Id
+    access: Access | None
+
+
+class ProjectTeam(ResearchInput):
+    lead_id: Id | None
+    roles: list[DisciplineLead] = Field(max_length=64)
+    changes: list[ProjectGrant] = Field(max_length=500)
+
+
+class ProjectEdit(ProjectChange):
+    name: Name
+    team: ProjectTeam | None = None
 
 
 class NewVehicle(ProjectChange):
@@ -256,6 +283,66 @@ def project_owner(db, user, project_id, owner_id):
     return owner
 
 
+def can_request_for_project(db, user, project_id):
+    if user.role == "captain":
+        return True
+    if not db.get(DirectoryMember, user.id):
+        return False
+    member = db.get(ProjectMember, (project_id, user.id))
+    if not member:
+        return False
+    if member.lead:
+        return True
+    return db.scalar(select(ProjectRole.user_id).filter_by(project_id=project_id, user_id=user.id)) is not None
+
+
+def update_project_team(db, user, project, team):
+    pairs = {(role.discipline.casefold(), role.user_id) for role in team.roles}
+    if len(pairs) != len(team.roles):
+        raise HTTPException(422, "同一分工中不能重复选择同一成员。")
+    if any(role.discipline in {"总负责人", "项目总负责人"} for role in team.roles):
+        raise HTTPException(422, "请在项目总负责人一栏设置总负责人。")
+    changes = {grant.user_id: grant.access for grant in team.changes}
+    if len(changes) != len(team.changes):
+        raise HTTPException(422, "请勿重复设置同一成员的权限。")
+    owners = {role.user_id for role in team.roles}
+    if team.lead_id:
+        owners.add(team.lead_id)
+    ids = owners.union(changes)
+    names = dict(db.execute(select(User.id, User.name).join(DirectoryMember).where(
+        User.tenant_key == user.tenant_key, User.active, User.id.in_(ids),
+    )).all())
+    if names.keys() != ids:
+        raise HTTPException(404, "成员不存在或已停用，请刷新后重新选择。")
+
+    members = {m.user_id: m for m in db.scalars(select(ProjectMember).filter_by(project_id=project.id))}
+    details = []
+    for uid, access in changes.items():
+        if access is None:
+            if uid in owners or uid not in members:
+                raise HTTPException(422, "请检查移出的成员及其负责的分工。")
+            db.delete(members.pop(uid))
+        elif uid in members:
+            members[uid].access = access
+        else:
+            members[uid] = ProjectMember(project_id=project.id, user_id=uid, access=access)
+            db.add(members[uid])
+        details.append(f"{names[uid]} (#{uid}) → {ACCESS_NAMES.get(access, '移出项目')}")
+    if not owners.issubset(members):
+        raise HTTPException(422, "请将负责人加入项目成员。")
+    for member in members.values():
+        member.lead = member.user_id == team.lead_id
+    if team.lead_id:
+        details.append(f"总负责人：{names[team.lead_id]} (#{team.lead_id})")
+    else:
+        details.append("暂未指定总负责人")
+    db.execute(delete(ProjectRole).where(ProjectRole.project_id == project.id))
+    for index, role in enumerate(team.roles):
+        db.add(ProjectRole(project_id=project.id, position=index, **role.model_dump()))
+        details.append(f"{role.discipline}：{names[role.user_id]} (#{role.user_id})")
+    return "、".join(details)
+
+
 def project_registration(db, user, project_id):
     # 旧版车况和故障表必须引用登记记录。空编号保留给项目本身，不参与实体车登记。
     unit = db.scalar(select(Vehicle).filter_by(tenant_key=user.tenant_key, code=""))
@@ -307,7 +394,7 @@ def overview(db, user):
     ).order_by(Project.id.desc())):
         projects[p.id] = dict(id=p.id, season_id=p.season_id, name=p.name, version=p.version,
                               access="manage" if user.role == "captain" else None, members=[], vehicles=[], condition=condition(),
-                              milestones=[], tasks=[], task_count=0, done_count=0)
+                              roles=[], milestones=[], tasks=[], task_count=0, done_count=0)
     result["projects"] = list(projects.values())
     if not projects:
         return result
@@ -321,6 +408,12 @@ def overview(db, user):
         p["members"].append(dict(user_id=user_id, name=name, access=access, lead=lead))
         if user_id == user.id and user.role != "captain":
             p["access"] = access
+
+    roles = select(ProjectRole, User.name).join(User).join(DirectoryMember).where(
+        ProjectRole.project_id.in_(projects), User.tenant_key == user.tenant_key, User.active,
+    ).order_by(ProjectRole.project_id, ProjectRole.position)
+    for role, name in db.execute(roles):
+        projects[role.project_id]["roles"].append(dict(discipline=role.discipline, user_id=role.user_id, name=name))
 
     latest = select(func.max(VehicleLog.id)).group_by(VehicleLog.registration_id).correlate(None)
     vehicles = (
@@ -397,7 +490,7 @@ def research_router(session, current_user, notifications_enabled):
         return finish(db, user, created, "创建项目", season.name)
 
     @router.put("/projects/{project_id}")
-    def rename(project_id: Id, body: ProjectRename, user: User = Depends(current_user), db: Session = Depends(session)):
+    def edit_project(project_id: Id, body: ProjectEdit, user: User = Depends(current_user), db: Session = Depends(session)):
         from app.modules.requests import CooperationRequest
 
         require_captain(user)
@@ -405,12 +498,16 @@ def research_router(session, current_user, notifications_enabled):
         if db.scalar(select(Project.id).where(Project.season_id == item.season_id,
                                               Project.name == body.name, Project.id != project_id)):
             raise HTTPException(409, "该赛季已有同名项目，请检查项目列表和回收站。")
-        previous = item.name
-        item.name = body.name
-        db.execute(update(CooperationRequest).where(
-            CooperationRequest.tenant_key == user.tenant_key, CooperationRequest.origin_id == f"project:{project_id}",
-        ).values(origin_name=body.name))
-        return finish(db, user, item, "修改项目名称", f"原名称：{previous}")
+        details = []
+        if item.name != body.name:
+            details.append(f"原名称：{item.name}")
+            item.name = body.name
+            db.execute(update(CooperationRequest).where(
+                CooperationRequest.tenant_key == user.tenant_key, CooperationRequest.origin_id == f"project:{project_id}",
+            ).values(origin_name=body.name))
+        if body.team is not None:
+            details.append(update_project_team(db, user, item, body.team))
+        return finish(db, user, item, "修改兵种项目", " · ".join(details))
 
     @router.delete("/projects/{project_id}")
     def remove(project_id: Id, body: ProjectChange, user: User = Depends(current_user), db: Session = Depends(session)):
@@ -454,6 +551,7 @@ def research_router(session, current_user, notifications_enabled):
         if body.access is None:
             if not member:
                 raise HTTPException(404, "该成员未加入项目。")
+            db.execute(delete(ProjectRole).filter_by(project_id=project_id, user_id=user_id))
             db.delete(member)
             after = "移出项目"
         else:

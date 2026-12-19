@@ -301,15 +301,14 @@ def request_router(session, current_user, notifications_enabled):
                origin_id: Annotated[str, Form()] = "",
                project_id: Annotated[int | None, Form(gt=0, le=2**63 - 1)] = None,
                file: UploadFile | None = None, user: User = Depends(current_user), db: Session = Depends(session)):
-        from app.modules.research import ProjectMember, get_project
+        from app.modules.research import can_request_for_project, get_project
 
         scopes = scope_ids(db, user)
         groups = department_map(db, user.tenant_key)
         if project_id is not None:
             project = get_project(db, user, project_id)
-            member = db.get(ProjectMember, (project_id, user.id))
-            if user.role != "captain" and not (member and member.lead and db.get(DirectoryMember, user.id)):
-                raise HTTPException(403, "仅项目负责人或管理员可发起项目需求。")
+            if not can_request_for_project(db, user, project_id):
+                raise HTTPException(403, "仅项目总负责人、分工负责人或管理员可发起项目需求。")
             origin_id = f"project:{project_id}"
             origin_name = project.name
         else:
