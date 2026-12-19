@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import * as Drawer from '@radix-ui/react-dialog'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   Activity,
@@ -19,7 +20,8 @@ import {
   Kanban,
   LayoutDashboard,
   LogOut,
-  PanelLeft,
+  Menu,
+  PanelLeftClose,
   Paperclip,
   Plus,
   ReceiptText,
@@ -29,6 +31,7 @@ import {
   Trash2,
   Undo2,
   Users,
+  X,
   type LucideIcon,
 } from 'lucide-react'
 import { errorMessage, type Profile } from './auth'
@@ -137,13 +140,24 @@ function EventTime({ time, compact }: { time: number; compact: boolean }) {
 }
 
 type Props = { user: Profile; preview: boolean; logout: () => void }
-type Dialog = 'scope' | 'profile' | 'search' | 'create' | Task | Event | null
+const mobileScreen = window.matchMedia('(max-width: 760px)')
+
+type Dialog = 'navigation' | 'scope' | 'profile' | 'search' | 'create' | Task | Event | null
 
 export function Workspace({ user, preview, logout }: Props) {
   const { pathname } = useLocation()
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
-  const [collapsed, setCollapsed] = useState(false)
+  const [mobile, setMobile] = useState(mobileScreen.matches)
+  const swipeStart = useRef<React.Touch | null>(null)
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem('dt46.sidebar') === 'closed'
+    } catch {
+      return false
+    }
+  })
+  const sidebarLabel = collapsed ? '展开侧边栏' : '收起侧边栏'
   const [confirmEvent, setConfirmEvent] = useState<{ items: Event[]; action: 'remove' | 'purge' } | null>(null)
   const [checkedIds, setCheckedIds] = useState<string[]>([])
   const [clearRequest, setClearRequest] = useState<{ through: string; count: number } | null>(null)
@@ -245,8 +259,32 @@ export function Workspace({ user, preview, logout }: Props) {
   }, [preview, localData])
 
   useEffect(() => {
+    function resize() {
+      setMobile(mobileScreen.matches)
+      setDialog(current => current === 'navigation' ? null : current)
+    }
+    mobileScreen.addEventListener('change', resize)
+    return () => mobileScreen.removeEventListener('change', resize)
+  }, [])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('dt46.sidebar', collapsed ? 'closed' : 'open')
+    } catch {
+      // The current session can still toggle the sidebar with storage disabled.
+    }
+  }, [collapsed])
+
+  useEffect(() => {
     const timer = setInterval(() => setNow(new Date()), 60000)
     function keydown(event: KeyboardEvent) {
+      if ((event.ctrlKey || event.metaKey) && event.code === 'Backslash' &&
+        !event.repeat && !event.defaultPrevented && !mobileScreen.matches &&
+        !document.querySelector('[role="dialog"]') &&
+        !(event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]'))) {
+        event.preventDefault()
+        setCollapsed(value => !value)
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault()
         setDialog((current) => current ?? 'search')
@@ -419,45 +457,78 @@ export function Workspace({ user, preview, logout }: Props) {
     })),
   ].filter((item) => item.title.toLowerCase().includes(term))
 
-  return (
-    <div className={'shell' + (collapsed ? ' compact' : '')}>
-      <aside>
-        <Link to="/" className="brand" aria-label="DT46 Space">
+  const closeNavigation = mobile ? () => setDialog(null) : undefined
+  const navigation = (
+    <>
+      <div className="sidebar-heading">
+        <Link to="/" className="brand" aria-label="DT46 Space" onClick={closeNavigation}>
           <img className="team-logo" width="40" height="40" src="/DT46-vision.svg" alt="" />
           <span>DT46 Space</span>
         </Link>
+        {mobile && <Drawer.Close className="icon-action" aria-label="收起侧边栏"><X size={20} /></Drawer.Close>}
+      </div>
+      <div className="sidebar-links">
         <nav aria-label="主要导航">
           {links.filter(([path]) => !preview || !['/members', '/research'].includes(path)).map(([path, name, Icon]) => (
             <Link
               key={path}
               to={path}
+              onClick={closeNavigation}
               title={name}
               aria-current={active[0] === path && !group && !projectId ? 'page' : undefined}
             >
               <Icon size={19} />
-              <span>{name}</span><span className="short-nav">{name.replace(/^(我的|团队|战队)/, '').replace(/管理|中心/, '')}</span>
+              <span>{name}</span>
               {path === '/inbox' && unreadCount > 0 && <b>{unreadCount}</b>}
             </Link>
           ))}
         </nav>
-        <ScopeMenu {...scopeProps} key={onRoster ? 'members' : projectId || (group ? 'groups' : 'home')} />
-        <button className="profile" onClick={() => setDialog('profile')} aria-label="个人信息">
-          <Avatar user={user} />
-          <span>
-            <strong>{user.name}</strong>
-            <small>{role}</small>
-          </span>
-          <ChevronsUpDown size={16} />
-        </button>
-      </aside>
+        <ScopeMenu {...scopeProps} close={closeNavigation} key={onRoster ? 'members' : projectId || (group ? 'groups' : 'home')} />
+      </div>
+      <button className="profile" onClick={() => setDialog('profile')} aria-label="个人信息">
+        <Avatar user={user} />
+        <span>
+          <strong>{user.name}</strong>
+          <small>{role}</small>
+        </span>
+        <ChevronsUpDown size={16} />
+      </button>
+    </>
+  )
+
+  return (
+    <div className={'shell' + (collapsed ? ' compact' : '')}>
+      {!mobile && <aside id="workspace-sidebar">{navigation}</aside>}
       <div className="content">
         <header>
-          <button className="sidebar-toggle" aria-label="切换侧边栏" onClick={() => setCollapsed(!collapsed)}>
-            <PanelLeft size={19} />
-          </button>
-          <button className="mobile-user" onClick={() => setDialog('profile')} aria-label="个人信息">
-            <Avatar user={user} />
-          </button>
+          {mobile ? <Drawer.Root open={dialog === 'navigation'}
+            onOpenChange={open => setDialog(open ? 'navigation' : null)}>
+            <Drawer.Trigger className="sidebar-toggle" aria-label="展开侧边栏"><Menu size={22} /></Drawer.Trigger>
+            <Drawer.Portal>
+              <Drawer.Overlay className="drawer-backdrop" />
+              <Drawer.Content asChild aria-describedby={undefined}>
+                <aside className="mobile-drawer"
+                  onTouchStart={event => {
+                    swipeStart.current = event.touches.length === 1 ? event.touches[0] : null
+                  }}
+                  onTouchEnd={event => {
+                    const start = swipeStart.current
+                    swipeStart.current = null
+                    if (!start) return
+                    const end = event.changedTouches[0]
+                    const distance = start.clientX - end.clientX
+                    if (distance > 64 && distance > Math.abs(start.clientY - end.clientY) * 1.5) setDialog(null)
+                  }}>
+                  <Drawer.Title className="sr-only">战队导航</Drawer.Title>
+                  {navigation}
+                </aside>
+              </Drawer.Content>
+            </Drawer.Portal>
+          </Drawer.Root> : <button className="sidebar-toggle" aria-label={sidebarLabel} aria-controls="workspace-sidebar"
+            aria-expanded={!collapsed} title={sidebarLabel + (navigator.platform.includes('Mac') ? ' (⌘\\)' : ' (Ctrl+\\)')}
+            onClick={() => setCollapsed(!collapsed)}>
+            <PanelLeftClose size={20} className={collapsed ? 'rotate-180' : undefined} />
+          </button>}
           <h1>
             <span>{requests ? '跨组需求' : group || (board ? '小组看板' : active[1])}</span>
             {!preview && <button className="scope-trigger" onClick={() => setDialog('scope')}

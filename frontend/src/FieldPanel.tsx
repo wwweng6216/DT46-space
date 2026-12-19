@@ -1,14 +1,14 @@
-import { useInfiniteQuery } from '@tanstack/react-query'
+import { sessionSchedule, useField } from './useField'
 import { CalendarPlus, ExternalLink, Wrench } from 'lucide-react'
-import { api, errorMessage, useAuth, type Profile } from './auth'
-import { colors, type Project, type Vehicle } from './Research'
+import { errorMessage, type Profile } from './auth'
+import { colors, type Project } from './Research'
 import { statuses } from './ResearchEditor'
 import type { FieldEdit } from './FieldEditor'
 
 const actions = { quick: '现场快记', open: '转为工单', edit: '编辑工单', fix: '提交修复', pass: '复测通过', fail: '复测失败，重新打开' }
 const states = { quick: '待转工单', open: '待修复', retest: '待复测', closed: '已关闭' }
 const accents = { quick: 'color-0', open: 'late', retest: 'color-2', closed: 'color-1' }
-type RecordInfo = { actor: string; created_at: number; note: string }
+export type RecordInfo = { actor: string; created_at: number; note: string }
 export type Fault = {
   id: number
   vehicle_id: number
@@ -33,13 +33,6 @@ export type Session = {
   actor: string
   issues: Pick<Fault, 'id' | 'vehicle_id' | 'description' | 'status'>[]
 }
-type FieldData = {
-  version: number
-  next: number | null
-  faults: Fault[]
-  sessions: Session[]
-  logs: (RecordInfo & { vehicle_id: number; status: Vehicle['status']; owner_id: number | null })[]
-}
 type Props = {
   tab: '联调' | '故障' | '车况'
   project: Project
@@ -50,19 +43,8 @@ type Props = {
 }
 
 const time = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short' })
-const views = { '故障': 'faults', '联调': 'sessions', '车况': 'logs' }
-
 export default function FieldPanel({ tab, project, user, roster, openTask, edit }: Props) {
-  const token = useAuth(state => state.token)
-  const query = useInfiniteQuery({
-    queryKey: ['research', user.id, 'field', project.id, project.version, tab],
-    gcTime: 0,
-    initialPageParam: { offset: 0, version: project.version },
-    getNextPageParam: (last: FieldData) => last.next === null ? undefined : { offset: last.next, version: last.version },
-    queryFn: async ({ signal, pageParam }) => (await api.get<FieldData>('/research/projects/' + project.id + '/field', {
-      signal, params: { view: views[tab], ...pageParam }, headers: { Authorization: 'Bearer ' + token },
-    })).data,
-  })
+  const query = useField(project, user.id, tab)
   if (query.isError) return <p role="alert">{errorMessage(query.error)} <button className="text-brand"
     onClick={() => query.refetch()}>重试</button></p>
   if (!query.data) return <p role="status" className="research-empty">正在读取现场记录…</p>
@@ -92,7 +74,8 @@ export default function FieldPanel({ tab, project, user, roster, openTask, edit 
   </>
 
   if (tab === '联调') {
-    const sessions = pages.flatMap(page => page.sessions)
+    const { upcoming, history } = sessionSchedule(pages, Date.now())
+    const sessions = [...upcoming, ...history]
     return <>
       {manage && !!codes.size && <div className="research-actions research-row">
         <button onClick={() => edit({ kind: 'schedule', version })}><CalendarPlus size={16} />预约联调</button>

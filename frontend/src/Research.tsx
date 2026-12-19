@@ -1,10 +1,11 @@
-import { lazy, Suspense, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useResearch } from './useResearch'
-import { ChevronDown, ChevronRight, Flag, Layers, Plus, Wrench } from 'lucide-react'
+import { sessionSchedule, useField } from './useField'
+import { CalendarClock, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Flag, Layers, Plus, Wrench } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { errorMessage, type Profile } from './auth'
 import { Button } from './components/ui/button'
-import { day, priorities, stages, taskStage, type Task } from './workspace'
+import { day, dueLabel, priorities, stages, taskStage, type Task } from './workspace'
 import { permissions, ResearchEditor, statuses, type Editor } from './ResearchEditor'
 import type { FieldEdit } from './FieldEditor'
 import './research.css'
@@ -75,7 +76,7 @@ export default function Research({ user, roster, openTask }: Props) {
         {admin && !season && <button onClick={() => edit({ kind: 'season' })}>新建赛季</button>}
       </section>}
       {current.map(project => <ProjectCard key={project.id + '/' + params.get('tab')} project={project} user={user} edit={edit}
-        initialTab={focus ? params.get('tab') : null}
+        focused={!!focus} initialTab={focus ? params.get('tab') : null}
         roster={roster} openTask={openTask} />)}
       {editor && <ResearchEditor editor={editor} user={user} roster={roster} close={() => edit(undefined)}
         onCreated={select} />}
@@ -83,10 +84,10 @@ export default function Research({ user, roster, openTask }: Props) {
   )
 }
 
-type CardProps = Props & { project: Project; edit: (editor: Editor) => void; initialTab: string | null }
+type CardProps = Props & { project: Project; edit: (editor: Editor) => void; initialTab: string | null; focused: boolean }
 type Tab = '任务' | '联调' | '故障' | '车况' | '计划' | '里程碑' | '成员'
 
-function ProjectCard({ project, user, roster, edit, openTask, initialTab }: CardProps) {
+function ProjectCard({ project, user, roster, edit, openTask, initialTab, focused }: CardProps) {
   const [tab, setTab] = useState<Tab>(() => {
     if (initialTab === 'plan') return '计划'
     if (initialTab === 'sessions') return '联调'
@@ -94,6 +95,7 @@ function ProjectCard({ project, user, roster, edit, openTask, initialTab }: Card
     return '任务'
   })
   const [expanded, expand] = useState(true)
+  const tabBar = useRef<HTMLDivElement>(null)
   const [vehicleId, filter] = useState<number>()
   const [fieldEdit, editField] = useState<FieldEdit>()
   const { members, vehicles, access, task_count, done_count } = project
@@ -107,6 +109,12 @@ function ProjectCard({ project, user, roster, edit, openTask, initialTab }: Card
   tasks.sort(({ task: a }, { task: b }) => Number(a.done) - Number(b.done) ||
     a.due.localeCompare(b.due) || priorities.indexOf(a.priority) - priorities.indexOf(b.priority))
   const today = day()
+  function openTab(target: Tab) {
+    expand(true)
+    setTab(target)
+    filter(undefined)
+    requestAnimationFrame(() => tabBar.current?.scrollIntoView({ block: 'nearest' }))
+  }
   const tabs: [Tab, number?][] = [
     ['任务', project.tasks.length], ['联调'], ['故障'], ['车况'], ['计划'], ['里程碑', milestones.length], ['成员', members.length],
   ]
@@ -115,18 +123,24 @@ function ProjectCard({ project, user, roster, edit, openTask, initialTab }: Card
     <section className="research-project panel listing" aria-label={project.name}>
       <div className="research-row research-heading">
         <div className="min-w-0">
-          <h2>{project.name}</h2>
+          <h2>{focused ? project.name : <Link to={'/research?project=' + project.id}>
+            {project.name}<ChevronRight size={17} />
+          </Link>}</h2>
           <p>负责人 · {lead?.name || '暂缺'}</p>
         </div>
-        <button className="research-next" onClick={() => { expand(true); setTab('里程碑') }}>
+        <button className="research-next" onClick={() => openTab('里程碑')}>
           <Flag size={15} />
           {next ? next.name + ' · ' + next.planned : milestones.length ? '里程碑已全部完成' : '暂未安排里程碑'}
         </button>
         <div className="research-progress color-0">
-          <p>项目任务完成 {done_count} / {task_count}</p>
+          <p>任务完成 {done_count} / {task_count}{task_count > 0 && <strong>{Math.round(done_count / task_count * 100)}%</strong>}</p>
           <progress aria-label="项目任务完成进度" value={done_count} max={task_count || 1} />
         </div>
       </div>
+      {focused && <div className="project-brief">
+        <ProjectIssues project={project} user={user} openTab={openTab} openTask={openTask} />
+        <NextSession project={project} user={user} openTab={openTab} />
+      </div>}
       {vehicles.map(vehicle => {
         const owner = members.find(member => member.user_id === vehicle.owner_id)
         return <div key={vehicle.id} className="research-row research-car">
@@ -144,7 +158,7 @@ function ProjectCard({ project, user, roster, edit, openTask, initialTab }: Card
             {vehicle.updated_at && <small>{vehicle.updated_by} · {new Date(vehicle.updated_at).toLocaleString('zh-CN')}</small>}
           </div>
           <span className="research-owner">{owner ? '负责人 · ' + owner.name : '暂未指定'}</span>
-          {vehicle.locked ? <button className="text-brand" onClick={() => { expand(true); setTab('故障') }}>
+          {vehicle.locked ? <button className="text-brand" onClick={() => openTab('故障')}>
             查看故障
           </button> : access === 'manage' && <button className="text-brand" aria-label={vehicle.code + ' 更新车况'}
             onClick={() => edit({ kind: 'status', project, vehicle })}>更新车况</button>}
@@ -161,7 +175,7 @@ function ProjectCard({ project, user, roster, edit, openTask, initialTab }: Card
         </button>
       </div>
       {expanded && <>
-        <div className="tabs">
+        <div className="tabs" ref={tabBar}>
           {tabs.map(([name, count]) => <button key={name} aria-pressed={tab === name}
             onClick={() => { setTab(name); filter(undefined) }}>{name}{count !== undefined && <span> {count}</span>}</button>)}
         </div>
@@ -237,4 +251,73 @@ function ProjectCard({ project, user, roster, edit, openTask, initialTab }: Card
       </Suspense>}
     </section>
   )
+}
+
+type BriefProps = { project: Project; user: Profile; openTab: (tab: Tab) => void }
+
+function ProjectIssues({ project, user, openTab, openTask }: BriefProps & Pick<Props, 'openTask'>) {
+  const blocked = project.vehicles.filter(car => car.status === 'blocked')
+  const retests = project.vehicles.filter(car => car.status === 'retest')
+  const today = day()
+  const late = project.tasks.filter(({ task }) => !task.done && task.due < today)
+    .sort((a, b) => a.task.due.localeCompare(b.task.due))
+  const car = blocked[0] ?? retests[0]
+  const owner = project.members.find(member => member.user_id === car?.owner_id)
+  const issue = late[0]
+  const counts = [
+    blocked.length && blocked.length + ' 台受阻',
+    retests.length && retests.length + ' 台待复测',
+    late.length && late.length + ' 项逾期',
+  ].filter(Boolean)
+  function inspect() {
+    if (car) openTab(car.locked ? '故障' : '车况')
+    else if (issue) openTask(issue.owner_id, issue.task.id)
+    else openTab('任务')
+  }
+  return <button className={'brief-link' + (counts.length ? ' attention' : '')} onClick={inspect}>
+    {counts.length ? <CircleAlert size={18} /> : <CircleCheck size={18} />}
+    <span>
+      <small>当前卡点</small>
+      <strong>{counts.join(' · ') || '暂无可见卡点'}</strong>
+      <span className="brief-note">{car
+        ? [car.code, owner?.name ?? '暂未指定', car.note].filter(Boolean).join(' · ')
+        : issue ? (issue.task.assignee_name || user.name) + ' · ' + issue.task.title
+          : '查看项目任务'}</span>
+    </span>
+    <ChevronRight size={16} />
+  </button>
+}
+
+const sessionTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' })
+
+function NextSession({ project, user, openTab }: BriefProps) {
+  const query = useField(project, user.id, '联调')
+  const now = Date.now()
+  const pages = query.data?.pages ?? []
+  const oldest = pages.at(-1)?.sessions.at(-1)
+  const needsMore = query.hasNextPage && (oldest?.starts_at ?? 0) >= now
+  const { fetchNextPage, isFetching, isError } = query
+  useEffect(() => {
+    if (needsMore && !isFetching && !isError) void fetchNextPage()
+  }, [needsMore, pages.length, isFetching, isError, fetchNextPage])
+  const next = sessionSchedule(pages, now).upcoming[0]
+  let title = '暂未预约'
+  let note = project.access === 'manage' && project.vehicles.length ? '去预约联调' : '查看联调记录'
+  if (isError) {
+    title = '联调加载失败'
+    note = '点击重试'
+  } else if (!query.data || needsMore) {
+    title = '正在读取…'
+    note = ''
+  } else if (next) {
+    const date = new Date(next.starts_at + 8 * 3600000).toISOString().slice(0, 10)
+    title = dueLabel(date) + ' ' + sessionTime.format(next.starts_at)
+    const cars = project.vehicles.filter(car => next.vehicle_ids.includes(car.id))
+    note = cars.map(car => car.code).join('、') + ' · ' + next.items
+  }
+  return <button className="brief-link" onClick={() => isError ? query.refetch() : openTab('联调')}>
+    <CalendarClock size={18} />
+    <span><small>下次联调</small><strong>{title}</strong><span className="brief-note">{note}</span></span>
+    <ChevronRight size={16} />
+  </button>
 }
