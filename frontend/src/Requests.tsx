@@ -1,8 +1,8 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useSearchParams } from 'react-router-dom'
+import { useSearchParams } from 'react-router-dom'
 import axios from 'axios'
-import { CalendarDays, Download, Flag, List, Network, Paperclip, Plus } from 'lucide-react'
+import { CalendarDays, Download, Flag, Network, Paperclip } from 'lucide-react'
 import { api, errorMessage, useAuth, type Profile } from './auth'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
@@ -129,23 +129,24 @@ function RequestForm({ user, groups, busy, submit, project }: {
 function RequestCard({ item, open }: { item: WorkRequest; open: () => void }) {
   const stage = item.status === 'pending' ? 'todo' : item.status
   return (
-    <button className={'board-card stage-' + stage} onClick={open}>
+    <button className={'board-card request-card stage-' + stage} onClick={open}>
       <span className="flex items-center gap-2">
         <span className="stage-label">{statuses[item.status]}</span>
-        <span className="truncate">{item.origin_name} · {item.requester_name}</span>
+        <span className="truncate" title={item.origin_name + ' · ' + item.requester_name}>{item.origin_name} · {item.requester_name}</span>
         {item.filename && <Paperclip aria-label="含附件" size={14} />}
         <Flag className={'ml-auto flag priority-' + item.priority} aria-label={item.priority + '优先级'} size={15} />
       </span>
       <strong>{item.title}</strong>
-      <span className="grid gap-2">
+      <span className="request-parts">
         {item.parts.map(part => (
-          <span className="flex items-center justify-between gap-2" key={part.target_id}>
-            <span className="truncate">{part.target_name}{part.assignee_name && ' · ' + part.assignee_name}</span>
-            <span className="shrink-0">{part.stage ? stages[part.stage] : responses[part.status]}</span>
+          <span className="request-part" key={part.target_id}>
+            <span className="truncate">{part.target_name}</span>
+            <span className="truncate">{part.assignee_name || '待分配'}</span>
+            <span className={'part-state stage-' + (part.stage ?? 'todo')}>{part.stage ? stages[part.stage] : responses[part.status]}</span>
           </span>
         ))}
       </span>
-      <time className="mt-4 border-t border-slate-100 pt-3 text-slate-500" dateTime={item.due}>
+      <time dateTime={item.due}>
         <CalendarDays size={14} />期望截止 {item.due}
       </time>
     </button>
@@ -344,13 +345,6 @@ export default function Requests({ user, roster, openTask }: Props) {
   })
   return (
     <section className="board">
-      <div className="board-toolbar">
-        <h2>跨组需求</h2>
-        <Link className="view-switch" to="/tasks"><List size={16} />任务列表</Link>
-        {canCreate && <Button onClick={() => setParams({ view: 'requests', create: '1' }, { replace: true })}>
-          <Plus size={16} />发起需求
-        </Button>}
-      </div>
       {list.isLoading && <p role="status">正在加载需求…</p>}
       {list.isError && <p role="alert">{errorMessage(list.error)}
         <button className="text-brand ml-3" onClick={() => list.refetch()}>重试</button>

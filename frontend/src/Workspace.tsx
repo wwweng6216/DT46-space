@@ -19,6 +19,7 @@ import {
   Inbox,
   Kanban,
   LayoutDashboard,
+  List,
   LogOut,
   Menu,
   PanelLeftClose,
@@ -534,6 +535,11 @@ export function Workspace({ user, preview, logout }: Props) {
             {!preview && <button className="scope-trigger" onClick={() => setDialog('scope')}
               aria-label="切换小组或兵种" aria-haspopup="dialog"><ChevronDown size={17} /></button>}
           </h1>
+          {requests && (
+            <Link className="view-switch request-back" aria-label="任务列表" title="任务列表" to="/tasks">
+              <List size={16} /><span>任务列表</span>
+            </Link>
+          )}
           <button className="search" aria-label="搜索" onClick={() => setDialog('search')}>
             <Search size={17} />
             <span>搜索任务、动态…</span>
