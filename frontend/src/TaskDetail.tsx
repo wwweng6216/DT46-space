@@ -18,19 +18,33 @@ type Entry = {
 const labels = {
   start: '开始任务', comment: '评论', submit: '提交成果', approve: '验收通过', return: '退回修改', reopen: '重新打开',
 }
-type Props = { task: Task; userId: number; close: () => void; edit: () => void }
+type Props = { task: Task; userId: number; close: () => void; edit?: () => void }
 
 export function TaskDetail({ task, userId, close, edit }: Props) {
+  const quick = !edit
   const token = useAuth((state) => state.token)
   const client = useQueryClient()
   const [text, setText] = useState('')
   const [file, setFile] = useState<File>()
+  const [dragOver, setDragOver] = useState(false)
+  const [uploadError, setUploadError] = useState('')
+  function chooseFile(files: FileList | null) {
+    setDragOver(false)
+    if (!files?.length) return
+    if (files.length > 1 || !files[0].size || files[0].size > 8 * 1024 * 1024) {
+      setUploadError(files.length > 1 ? '一次只能添加一个附件。' : '请选择非空且不超过 8 MB 的文件。')
+      return
+    }
+    setUploadError('')
+    setFile(files[0])
+  }
   const upload = useRef<HTMLInputElement>(null)
   const [requestId, setRequestId] = useState(() => crypto.randomUUID())
   const headers = { Authorization: 'Bearer ' + token }
   const path = '/tasks/' + (task.sender_id ?? userId) + '/' + task.id + '/entries'
   const key = ['entries', userId, path]
   const history = useQuery({
+    enabled: !quick,
     queryKey: key,
     staleTime: 0,
     refetchInterval: 15000,
@@ -66,6 +80,8 @@ export function TaskDetail({ task, userId, close, edit }: Props) {
         client.invalidateQueries({ queryKey: ['board', userId] }),
         client.invalidateQueries({ queryKey: ['requests', userId] }),
         client.invalidateQueries({ queryKey: ['feed', userId] }),
+        client.invalidateQueries({ queryKey: ['research', userId] }),
+        client.invalidateQueries({ queryKey: ['portfolio', userId] }),
       ])
       if (kind !== 'comment') close()
     },
@@ -74,23 +90,22 @@ export function TaskDetail({ task, userId, close, edit }: Props) {
     },
   })
   const stage = taskStage(task)
-  const actions = workflowActions(task)
+  const actions = workflowActions(task).filter(action => !quick || action === 'submit')
   const hasContent = Boolean(text.trim() || file)
-  const tooLarge = file && file.size > 8 * 1024 * 1024
-  const busy = send.isPending || history.isLoading || history.isError || !!tooLarge
+  const busy = send.isPending || (!quick && (history.isLoading || history.isError)) || !!uploadError
   const prompt = stage === 'review' && task.assignee_id
     ? '填写验收意见，退回时请说明原因'
-    : stage === 'doing' && !task.assignee_id ? '填写成果说明或添加附件，也可以单独评论' : '写评论或添加附件'
+    : actions.includes('submit') ? '写一句成果说明、粘贴链接或添加附件' : '写评论或添加附件'
   return (
-    <Modal title="任务详情" close={() => !send.isPending && close()}>
-      <div className="flex items-center justify-between gap-2">
+    <Modal title={quick ? '提交成果' : '任务详情'} close={() => !send.isPending && close()}>
+      {!quick && <div className="flex items-center justify-between gap-2">
         <span className={'stage-label stage-' + stage}>{stages[stage]}</span>
         {!task.request_id && (task.can_manage ?? !task.sender_id) && (
           <Button variant="ghost" className="h-8 px-2" disabled={send.isPending} onClick={edit}>
             <Pencil size={14} /> 编辑任务
           </Button>
         )}
-      </div>
+      </div>}
       <h3 className="mt-3 text-lg font-semibold break-all">{task.title}</h3>
       <p className="mt-2 text-sm text-slate-500">{task.group} · {task.priority}优先级 · 截止 {task.due}</p>
       <p className="mt-1 text-sm text-slate-500">
@@ -101,7 +116,8 @@ export function TaskDetail({ task, userId, close, edit }: Props) {
         <Link className="mt-3 inline-block text-sm text-brand" onClick={close}
           to={'/tasks?view=requests&request=' + task.request_id}>查看跨组需求与统一验收 →</Link>
       )}
-      <section className="task-history">
+      {quick && task.return_reason && <p className="mt-2 break-all text-red-600">退回原因 · {task.return_reason}</p>}
+      {!quick && <section className="task-history">
         <h3 className="font-semibold">协作记录</h3>
         {history.isLoading && <p role="status">加载中…</p>}
         {history.isError && <p role="alert">{errorMessage(history.error)}</p>}
@@ -125,29 +141,45 @@ export function TaskDetail({ task, userId, close, edit }: Props) {
           </article>
         ))}
         {download.isError && <p role="alert">下载失败，请刷新任务后重试。</p>}
-      </section>
-      <textarea aria-label="协作说明" className="task-note" placeholder={prompt} maxLength={4000}
+      </section>}
+      <textarea autoFocus={quick} aria-label={quick ? '成果说明' : '协作说明'} className="task-note mt-3" placeholder={prompt} maxLength={4000}
         rows={3} disabled={send.isPending} value={text} onChange={(event) => setText(event.target.value)} />
-      <div className="my-2 flex items-center gap-1">
+      <div className="attachment-target" data-active={dragOver || undefined}
+        onDragOver={event => {
+          if (!event.dataTransfer.types.includes('Files')) return
+          event.preventDefault()
+          if (!send.isPending) setDragOver(true)
+        }}
+        onDragLeave={event => {
+          if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
+          setDragOver(false)
+        }}
+        onDrop={event => {
+          event.preventDefault()
+          if (!send.isPending) chooseFile(event.dataTransfer.files)
+        }}>
         <input ref={upload} type="file" hidden disabled={send.isPending} onChange={(event) => {
-          setFile(event.target.files?.[0])
+          chooseFile(event.target.files)
           event.target.value = ''
         }} />
         <Button className="min-w-0 shrink px-1" variant="ghost" disabled={send.isPending}
           onClick={() => upload.current?.click()}>
           <Paperclip size={16} className="shrink-0" />
-          <span className="truncate">{file?.name ?? '添加附件 · 8 MB 以内'}</span>
+          <span className="truncate">{dragOver ? '松开添加附件' : file?.name ?? <>添加附件<span className="drag-hint">或拖到这里</span> · 8 MB 以内</>}</span>
         </Button>
         {file && <Button variant="ghost" size="icon" aria-label="移除附件" disabled={send.isPending}
           onClick={() => setFile(undefined)}><X size={16} /></Button>}
       </div>
-      {tooLarge && <p role="alert" className="mb-3 text-red-600">单个附件不能超过 8 MB。</p>}
+      {uploadError && <p role="alert" className="mb-3 text-red-600">{uploadError}
+        <button className="ml-2 text-brand" onClick={() => setUploadError('')}>取消添加</button>
+      </p>}
       {send.isError && <p role="alert" className="mb-3 text-red-600">{errorMessage(send.error)}</p>}
       <div className="flex flex-wrap justify-end gap-2">
-        <Button variant={actions.length ? 'outline' : 'default'} disabled={busy || !hasContent}
-          onClick={() => send.mutate('comment')}>发送评论</Button>
+        {quick ? <Button variant="outline" disabled={send.isPending} onClick={close}>取消</Button> :
+          <Button variant={actions.length ? 'outline' : 'default'} disabled={busy || !hasContent}
+            onClick={() => send.mutate('comment')}>发送评论</Button>}
         {actions.map((action) => (
-          <Button key={action} variant={action === 'return' ? 'outline' : 'default'}
+          <Button key={action} variant={action === 'return' || action === 'start' ? 'outline' : 'default'}
             disabled={busy || (['submit', 'return'].includes(action) && !hasContent)}
             onClick={() => send.mutate(action)}>
             {action === 'submit' ? task.sender_id ? '提交验收' : '提交并完成' : labels[action]}

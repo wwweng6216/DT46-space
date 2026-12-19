@@ -120,8 +120,10 @@ def record_task_changes(db, actor, before, after, *, action=None, entry_id=None)
 
     def record(task, action, *, completed=False, changes=None):
         from app.modules.requests import RequestPart
+        from app.modules.research import ProjectTask
 
-        linked = completed and db.scalar(select(RequestPart.request_id).filter_by(task_sequence=task.sequence))
+        linked = completed and (db.get(ProjectTask, task.sequence) or
+                                db.scalar(select(RequestPart.request_id).filter_by(task_sequence=task.sequence)))
         activity = Activity(
             id=next_activity_id(),
             tenant_key=actor.tenant_key, actor_id=actor.id, owner_id=task.owner_id,
@@ -172,7 +174,7 @@ def managed_activity(db, user):
     assigned_event = Activity.id.in_(select(Notification.activity_id))
     if user.role == "captain":
         return assigned_event
-    return assigned_event & Activity.task_sequence.in_(managed_sequences(db, user))
+    return assigned_event & Activity.task_sequence.in_(managed_sequences(db, user, project_access=False))
 
 
 def visible_activity(db, user, *, manage=False, purge=False):

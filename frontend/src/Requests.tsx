@@ -64,14 +64,14 @@ type Decision = {
 type Submission = Decision & { version: number; request_id: string }
 type Props = { user: Profile; roster: Profile[]; openTask: (ownerId: number, id: string) => void }
 
-function RequestForm({ user, groups, busy, submit }: {
-  user: Profile; groups: GroupRow[]; busy: boolean; submit: (data: FormData) => void
+function RequestForm({ user, groups, busy, submit, project }: {
+  user: Profile; groups: GroupRow[]; busy: boolean; submit: (data: FormData) => void; project: string | null
 }) {
   const [id] = useState(() => crypto.randomUUID())
   const origins = groups.filter(group => user.role === 'captain' || user.scope?.includes(group.id))
-  const [origin, setOrigin] = useState(origins[0]?.id ?? '')
+  const [origin, setOrigin] = useState(project ? '' : origins[0]?.id ?? '')
   const [error, setError] = useState('')
-  if (!origins.length || groups.length < 2) {
+  if (project ? !groups.length : !origins.length || groups.length < 2) {
     return <p role="alert">请联系管理员同步战队小组，并确认你管理的小组。</p>
   }
   return (
@@ -92,11 +92,11 @@ function RequestForm({ user, groups, busy, submit }: {
     }}>
       <fieldset disabled={busy} className="grid min-w-0 gap-4">
         <label>需求标题<input required name="title" maxLength={80} placeholder="例如，步兵底盘联调" /></label>
-        <label>发起小组
+        {project ? <input type="hidden" name="project_id" value={project} /> : <label>发起小组
           <select required name="origin_id" value={origin} onChange={event => setOrigin(event.target.value)}>
             {origins.map(group => <option key={group.id} value={group.id}>{group.path}</option>)}
           </select>
-        </label>
+        </label>}
         <fieldset className="min-w-0">
           <legend className="mb-2 font-medium">接收小组（可多选）</legend>
           <div className="max-h-40 overflow-y-auto rounded-lg border border-slate-200 p-2">
@@ -309,7 +309,8 @@ export default function Requests({ user, roster, openTask }: Props) {
   const client = useQueryClient()
   const headers = { Authorization: 'Bearer ' + token }
   const canCreate = user.role === 'captain' || user.role === 'leader'
-  const creating = canCreate && params.get('create') === '1'
+  const project = params.get('project')
+  const creating = (canCreate || !!project) && params.get('create') === '1'
   const id = creating ? null : params.get('request')
   const key = ['requests', user.id]
   const list = useQuery({
@@ -335,7 +336,7 @@ export default function Requests({ user, roster, openTask }: Props) {
       await client.cancelQueries({ queryKey: key })
       client.setQueryData([...key, item.id], item)
       if (creating) show(item.id)
-      for (const name of ['tasks', 'board', 'feed', 'entries']) {
+      for (const name of ['tasks', 'board', 'feed', 'entries', 'research']) {
         void client.invalidateQueries({ queryKey: [name, user.id] })
       }
     },
@@ -361,9 +362,9 @@ export default function Requests({ user, roster, openTask }: Props) {
         </div>
       )}
       {(creating || id) && (
-        <Modal title={creating ? '发起需求' : '需求详情'} close={() => !save.isPending && show()}>
+        <Modal title={creating ? project ? '发起兵种项目需求' : '发起需求' : '需求详情'} close={() => !save.isPending && show()}>
           {creating ? (
-            <RequestForm user={user} groups={flattenGroups(user.group_tree ?? [])} busy={save.isPending} submit={save.mutate} />
+            <RequestForm user={user} project={project} groups={flattenGroups(user.group_tree ?? [])} busy={save.isPending} submit={save.mutate} />
           ) : detail.isError ? (
             <p role="alert">{errorMessage(detail.error)} <button className="text-brand" onClick={() => detail.refetch()}>重试</button></p>
           ) : detail.data ? (

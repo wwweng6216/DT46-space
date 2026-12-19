@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from pathlib import Path
 from unittest.mock import DEFAULT, patch
 from uuid import uuid4
@@ -80,6 +81,58 @@ class RequestTests(unittest.TestCase):
         ))
         self.assertEqual(response.status_code, expected, response.text)
         return response.json()
+
+    def test_daily_pin_handoff_and_quick_delivery(self):
+        def today(actor):
+            response = self.client.get("/api/tasks/today", headers=self.headers[actor])
+            response.raise_for_status()
+            return response.json()
+
+        task = dict(id=str(uuid4()), group="电控", title="联调", priority="高", due="2099-01-01",
+                    assignee_id=self.ids[4])
+        self.client.post("/api/tasks", headers=self.headers[0], json=task).raise_for_status()
+        path = f"/api/tasks/{self.ids[0]}/{task['id']}"
+        self.assertEqual(today(0)["items"], [])
+        self.assertEqual(today(0)["following"], 1)
+        self.assertTrue(today(4)["recommended"])
+        for actor in (0, 6):
+            self.assertEqual(self.client.put(path + "/pin", headers=self.headers[actor],
+                                             json={"pinned": True}).status_code, 404)
+        self.client.put(path + "/pin", headers=self.headers[4], json={"pinned": True}).raise_for_status()
+        self.assertTrue(today(4)["items"][0]["pinned"])
+        with patch("app.modules.daily.beijing_day", return_value=date(1999, 5, 1)):
+            self.assertFalse(today(4)["items"][0]["pinned"])
+        submit = dict(kind="submit", text="https://example.org/result", request_id=str(uuid4()), version=1)
+        for _ in range(2):
+            self.client.post(path + "/entries", data=submit, headers=self.headers[4]).raise_for_status()
+        self.assertEqual(today(4)["items"], [])
+        self.assertEqual(today(4)["waiting"], 1)
+        self.assertEqual(today(0)["review"], 1)
+        self.client.post(path + "/entries", headers=self.headers[0], data=dict(
+            kind="return", version=2, request_id=str(uuid4()), text="补测")).raise_for_status()
+        self.assertEqual(today(4)["items"][0]["return_reason"], "补测")
+        self.client.post(path + "/entries", headers=self.headers[4], data=dict(
+            kind="submit", version=3, request_id=str(uuid4())), files={"file": ("result.txt", b"ok")}).raise_for_status()
+        self.assertEqual(today(4)["waiting"], 1)
+        self.assertEqual(today(6)["items"], [])
+
+    def test_daily_priority_history_and_search(self):
+        headers = self.headers[4]
+        for i in range(9):
+            task = dict(id=str(uuid4()), group="电控", title=f"测试 {i}", priority="中",
+                        due="2000-01-01" if i == 0 else "2099-02-02", done=i > 4)
+            self.client.post("/api/tasks", headers=headers, json=task).raise_for_status()
+        summary = self.client.get("/api/tasks/today", headers=headers).json()
+        self.assertEqual([t["title"] for t in summary["items"]], ["测试 0"])
+        self.assertEqual(summary["stats"]["done"], 4)
+        url = "/api/tasks/page?status=done&limit=2"
+        first = self.client.get(url, headers=headers).json()
+        second = self.client.get(url + f"&before={first['next']}", headers=headers).json()
+        self.assertIsNone(second["next"])
+        self.assertEqual(len({t["id"] for t in first["items"] + second["items"]}), 4)
+        search = "/api/tasks/page?status=all&q=测试%205"
+        self.assertEqual(len(self.client.get(search, headers=headers).json()["items"]), 1)
+        self.assertEqual(self.client.get(search, headers=self.headers[0]).json()["items"], [])
 
     def test_managed_scope_cross_assignment_and_private_activity(self):
         user = self.headers

@@ -51,7 +51,7 @@ export function TaskEditor({ task, user, members, groups, group, save, busy, err
             version: task?.version,
             sender_id: task?.sender_id,
             assignee_id: members ? Number(assignee) || null : undefined,
-            shared: members ? fields.has('shared') : undefined,
+            shared: members && !task?.schedule_only ? fields.has('shared') : undefined,
             title: title.trim(),
             group: selected,
             due: String(fields.get('due')),
@@ -65,6 +65,7 @@ export function TaskEditor({ task, user, members, groups, group, save, busy, err
           <input
             autoFocus
             required
+            readOnly={task?.schedule_only}
             disabled={busy || confirmDelete}
             value={title}
             maxLength={80}
@@ -80,7 +81,7 @@ export function TaskEditor({ task, user, members, groups, group, save, busy, err
         <div className="grid grid-cols-2 gap-4">
           <label>
             所属小组
-            <select name="group" disabled={busy || confirmDelete || !!task?.sender_id} value={selected}
+            <select name="group" disabled={busy || confirmDelete || !!task?.sender_id || task?.project_dispatched} value={selected}
               onChange={event => setSelected(event.target.value)}>
               {task && !groups.includes(task.group) && <option value={task.group}>{task.group}（历史）</option>}
               {groups.map((value) => (
@@ -100,7 +101,7 @@ export function TaskEditor({ task, user, members, groups, group, save, busy, err
         {members && (
           <label>
             负责人
-            <select name="assignee" disabled={busy || confirmDelete} value={assignee}
+            <select name="assignee" disabled={busy || confirmDelete || task?.project_dispatched} value={assignee}
               onChange={(event) => setAssignee(event.target.value)}>
               {!task?.sender_id && <option value="">本人（个人任务）</option>}
               {unavailable && (
@@ -119,7 +120,7 @@ export function TaskEditor({ task, user, members, groups, group, save, busy, err
             ) : external && assignee && <span className="mt-2 block text-xs text-slate-500">跨组派发将通知接收组组长。</span>}
           </label>
         )}
-        {members && assignee && (
+        {members && assignee && !task?.schedule_only && (
           <label className="share-choice">
             <input type="checkbox" name="shared" disabled={busy || confirmDelete} defaultChecked={task?.shared} />
             在所属小组公开任务卡片
@@ -152,7 +153,7 @@ export function TaskEditor({ task, user, members, groups, group, save, busy, err
           </div>
         ) : (
           <div className="flex justify-end gap-2">
-            {task && (
+            {task && !task.schedule_only && (
               <Button type="button" variant="ghost" className="mr-auto px-2 text-red-600 hover:bg-red-50"
                 disabled={busy} onClick={() => setConfirmDelete(true)}>
                 删除任务

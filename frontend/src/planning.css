@@ -1,0 +1,51 @@
+.planning { font-size: 13px; }
+.planning .research-actions { border: 0; }
+.planning .research-actions strong { color: var(--ink); font-size: 14px; }
+.plan-line {
+  display: grid;
+  grid-template-columns: minmax(230px, 35%) minmax(0, 1fr);
+  gap: 20px;
+  border-top: 1px solid var(--line);
+}
+.plan-axis {
+  padding-block: 9px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  align-items: end;
+}
+.plan-axis > div, .plan-filter { display: flex; justify-content: space-between; gap: 6px; }
+.plan-filter { padding: 9px 12px; margin-bottom: 8px; background: var(--selected); border-radius: 9px; }
+.plan-filter button { flex-shrink: 0; }
+.plan-summary { min-width: 0; padding-block: 13px; }
+.plan-summary > button, .plan-summary > strong:first-child { font-size: 14px; font-weight: 550; }
+.plan-summary p { margin-top: 3px; }
+.plan-risk { display: block; font-weight: 500; color: var(--danger); }
+.plan-edge, .plan-ops {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  color: var(--focus);
+  font-size: 12px;
+}
+.plan-edge button:first-child { color: var(--secondary); text-align: left; }
+.plan-edge button + button { flex-shrink: 0; }
+.plan-ops:not(:empty), .plan-edge { margin-top: 5px; }
+.plan-track {
+  position: relative;
+  margin-inline: 6px;
+  background: repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px 25%);
+  border-right: 1px solid var(--line);
+}
+.plan-track i { position: absolute; top: 50%; background: var(--accent); }
+.plan-track .plan-today { inset-block: 0; background: none; border-left: 1px dashed var(--muted); }
+.plan-dot, .plan-diamond { height: 10px; width: 10px; transform: translate(-50%, -50%); }
+.plan-dot { border-radius: 50%; }
+.plan-diamond { transform: translate(-50%, -50%) rotate(45deg); }
+.plan-bar { height: 10px; border-radius: 5px; transform: translateY(-50%); opacity: .7; }
+@media (max-width: 800px) {
+  .plan-line { grid-template-columns: minmax(0, 1fr); gap: 5px; }
+  .plan-line:not(.plan-axis) { padding-bottom: 10px; }
+  .plan-summary { padding-block: 10px 0; }
+  .plan-track { height: 24px; }
+}

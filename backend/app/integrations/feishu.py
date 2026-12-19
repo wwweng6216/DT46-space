@@ -136,7 +136,46 @@ def authorize_app(client, settings: Settings):
     client.headers["Authorization"] = f"Bearer {token}"
 
 
-def send_task_card(client, settings, *, recipient, title, due, task_key, heading, message_uuid):
+def task_action_card(settings, *, title, due, task_key, heading, notice_id, version, stage):
+    def plain(text):
+        return {"tag": "plain_text", "content": text}
+
+    def button(kind, label):
+        value = {"notice_id": str(notice_id), "version": version, "kind": kind}
+        return {
+            "tag": "button", "text": plain(label),
+            "behaviors": [{"type": "callback", "value": value}],
+        }
+
+    url = urljoin(settings.FEISHU_REDIRECT_URI, "/tasks?task=" + task_key)
+    elements = [{"tag": "div", "text": plain(f"{title}\n截止日期　{due}")}]
+    if stage == "todo":
+        elements.append(button("start", "接单并开始"))
+    if stage in ("todo", "doing"):
+        elements.append({
+            "tag": "form", "name": "delivery", "elements": [
+                {"tag": "input", "name": "text", "required": True, "input_type": "multiline_text",
+                 "placeholder": plain("填写进度、成果说明或链接"), "width": "fill", "max_length": 1000},
+                {**button("comment", "更新进度"), "name": "progress", "form_action_type": "submit"},
+                {**button("submit", "提交验收"), "name": "submit", "form_action_type": "submit", "type": "primary"},
+            ],
+        })
+        elements.append({"tag": "button", "text": plain("添加附件"),
+                         "behaviors": [{"type": "open_url", "default_url": url + "&action=submit"}]})
+    elements.append({"tag": "button", "text": plain("查看任务"),
+                     "behaviors": [{"type": "open_url", "default_url": url}]})
+    return {
+        "schema": "2.0", "config": {"enable_forward": False},
+        "header": {"template": "blue", "title": plain(heading)}, "body": {"elements": elements},
+    }
+
+
+def send_task_card(client, settings, *, recipient, title, due, task_key, heading, message_uuid,
+                   version=None, stage=None):
+    if settings.card_actions_enabled and version is not None and stage is not None:
+        card = task_action_card(settings, title=title, due=due, task_key=task_key, heading=heading,
+                                notice_id=message_uuid, version=version, stage=stage)
+        return _post_card(client, recipient, card, message_uuid)
     url = urljoin(settings.FEISHU_REDIRECT_URI, "/tasks?task=" + task_key)
     return send_card(client, recipient, heading, f"{title}\n截止日期　{due}", url, "查看任务", message_uuid)
 
@@ -157,6 +196,10 @@ def send_card(client, recipient, heading, text, url, button, message_uuid):
             }]},
         ],
     }
+    return _post_card(client, recipient, card, message_uuid)
+
+
+def _post_card(client, recipient, card, message_uuid):
     response = client.post(
         "https://open.feishu.cn/open-apis/im/v1/messages",
         params={"receive_id_type": "open_id"},

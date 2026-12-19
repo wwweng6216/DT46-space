@@ -1,3 +1,4 @@
+from asyncio import Lock, Semaphore
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -12,10 +13,17 @@ from app.core.config import Settings
 from app.core.database import Base, create_database
 from app.core.security import issue_token, verify_token
 from app.integrations.feishu import exchange_code
+from app.modules.cards import card_router
 from app.modules.collaboration import collaboration_router, link_previous_entries
+from app.modules.daily import daily_router
 from app.modules.expenses import expense_router
+from app.modules.field import field_router
 from app.modules.inbox import ActivityDetail, inbox_router, record_task_changes
+from app.modules.planning import planning_router
+from app.modules.portfolio import portfolio_router
+from app.modules.reports import report_router
 from app.modules.requests import request_router
+from app.modules.research import research_router
 from app.modules.tasks import TaskScope, migrate_task_scopes, task_router
 from app.modules.users.access import AccessChange, Audit, change_access, grants, migrate_access, scope_ids
 from app.modules.users.directory import sync_directory
@@ -81,6 +89,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         scheduler = None
+        app.state.writer = Lock()
+        # 两核实例上限制同时扫描 SQLite 研发记录的线程，排队时不占连接。
+        app.state.research_readers = Semaphore(3)
         try:
             with engine.connect() as connection:
                 connection.exec_driver_sql("PRAGMA journal_mode=WAL")
@@ -110,7 +121,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/openapi.json" if settings.APP_ENV == "dev" else None,
     )
 
-    def session():
+    def serialized_write(request: Request):
+        return request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path not in (
+            "/api/members/sync", "/api/auth/feishu", "/api/feishu/cards",
+        )
+
+    async def write_turn(request: Request):
+        # SQLite 只有一个写者。先在事件循环排队，避免大量线程占着连接等待写锁。
+        if serialized_write(request):
+            async with request.app.state.writer:
+                yield
+        elif request.method == "GET" and request.url.path.startswith("/api/research"):
+            async with request.app.state.research_readers:
+                yield
+        else:
+            yield
+
+    def session(_=Depends(write_turn)):
         with Session(engine) as db:
             yield db
 
@@ -145,7 +172,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         user_id = verify_token(settings, credentials.credentials)
         # 先取得写锁再读取角色，让撤权、派发、验收和最后一名管理员校验串行生效。
-        if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path != "/api/members/sync":
+        if serialized_write(request):
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
         user = db.get(User, user_id)
         if not user or not user.active or user.tenant_key != settings.FEISHU_TENANT_KEY:
@@ -202,8 +229,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return [dict(id=row.id, actor=row.actor, target=row.target, action=row.action,
                      detail=row.detail, time=int(row.created_at * 1000)) for row in rows]
 
+    app.include_router(card_router(session, settings))
+    app.include_router(portfolio_router(session, current_user))
+    app.include_router(report_router(session, current_user))
     app.include_router(request_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED))
     app.include_router(expense_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED))
+    app.include_router(research_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED))
+    app.include_router(field_router(session, current_user))
+    app.include_router(planning_router(session, current_user))
+    app.include_router(daily_router(session, current_user))
     app.include_router(task_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED, record_task_changes))
     app.include_router(inbox_router(session, current_user))
     app.include_router(collaboration_router(session, current_user))

@@ -11,6 +11,10 @@ export type Stage = keyof typeof stages
 export type Action = 'start' | 'comment' | 'submit' | 'approve' | 'return' | 'reopen'
 export type Task = {
   id: string
+  pinned?: boolean
+  return_reason?: string | null
+  project_dispatched?: boolean
+  schedule_only?: boolean
   shared?: boolean
   request_id?: string
   can_manage?: boolean
@@ -37,7 +41,7 @@ export function workflowActions(task: Task): Action[] {
   if (stage === 'done') return task.request_id || (task.sender_id && !task.can_manage) ? [] : ['reopen']
   if (task.request_id && task.assignee_id) return stage === 'review' ? ['return'] : []
   if (task.assignee_id) return stage === 'review' ? ['approve', 'return'] : []
-  if (stage === 'todo') return ['start']
+  if (stage === 'todo') return ['start', 'submit']
   return stage === 'doing' ? ['submit'] : []
 }
 export type Activity = {
@@ -80,13 +84,8 @@ export function previewFeed(events: Activity[]) {
 }
 
 export function day(offset = 0) {
-  const d = new Date()
-  d.setDate(d.getDate() + offset)
-  return [
-    d.getFullYear(),
-    String(d.getMonth() + 1).padStart(2, '0'),
-    String(d.getDate()).padStart(2, '0'),
-  ].join('-')
+  // 与服务端今日清单、飞书提醒统一采用北京时间。
+  return new Date(Date.now() + (8 + offset * 24) * 3600000).toISOString().slice(0, 10)
 }
 
 export function dueLabel(date: string) {

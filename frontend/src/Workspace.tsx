@@ -23,6 +23,7 @@ import {
   Paperclip,
   Plus,
   ReceiptText,
+  Bot,
   Search,
   SquareCheckBig,
   Trash2,
@@ -31,12 +32,12 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { errorMessage, type Profile } from './auth'
-import { useMembers, useTasks } from './tasks'
+import { useMembers, useTasks, useTaskPages, type GroupTotal } from './tasks'
+import { PinButton, TodayPanel } from './Today'
 import { statuses, useExpenses } from './expenses'
 import { useActivityPages, useInbox, type ActivityAction } from './inbox'
-import { flattenGroups, taskGroupScope, type GroupRow } from './groups'
-import { TaskEditor } from './TaskEditor'
-import { TaskBoard } from './TaskBoard'
+import { flattenGroups, taskGroupScope } from './groups'
+import { ScopeMenu } from './ScopeMenu'
 import { ThemePicker } from './ThemePicker'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
@@ -53,24 +54,37 @@ import {
   previewData,
   previewFeed,
   taskKey,
+  workflowActions,
   type Activity as Event,
   type Task,
   type Workspace as Data,
 } from './workspace'
 
 const Members = lazy(() => import('./Members'))
+const TaskBoard = lazy(() => import('./TaskBoard').then(module => ({ default: module.TaskBoard })))
+const TaskEditor = lazy(() => import('./TaskEditor').then(module => ({ default: module.TaskEditor })))
+const TaskDetail = lazy(() => import('./TaskDetail').then(module => ({ default: module.TaskDetail })))
+const Research = lazy(() => import('./Research'))
+const Reports = lazy(() => import('./Reports'))
+const Portfolio = lazy(() => import('./Portfolio'))
 const Requests = lazy(() => import('./Requests'))
 const Expenses = lazy(() => import('./Expenses'))
 
 const links: [string, string, LucideIcon][] = [
   ['/', '工作台', LayoutDashboard],
   ['/tasks', '我的任务', SquareCheckBig],
+  ['/research', '研发中心', Bot],
   ['/expenses', '报销管理', ReceiptText],
   ['/activity', '团队动态', Activity],
   ['/inbox', '收件箱', Inbox],
   ['/members', '战队成员', Users],
 ]
 const storeKey = 'dt46.preview.v1'
+const followFilters = [
+  { value: 'review', label: '待我验收' },
+  { value: 'waiting', label: '等验收' },
+  { value: 'following', label: '我派出的' },
+]
 const empty: Data = { tasks: [], events: [], expenses: [] }
 const taskFilters = [
   { value: '', label: '待完成', Icon: ClipboardList, color: 'color-0' },
@@ -123,7 +137,7 @@ function EventTime({ time, compact }: { time: number; compact: boolean }) {
 }
 
 type Props = { user: Profile; preview: boolean; logout: () => void }
-type Dialog = 'profile' | 'search' | 'create' | Task | Event | null
+type Dialog = 'scope' | 'profile' | 'search' | 'create' | Task | Event | null
 
 export function Workspace({ user, preview, logout }: Props) {
   const { pathname } = useLocation()
@@ -135,10 +149,16 @@ export function Workspace({ user, preview, logout }: Props) {
   const [clearRequest, setClearRequest] = useState<{ through: string; count: number } | null>(null)
   const [clearedCount, setClearedCount] = useState<number | null>(null)
   const [dialog, setDialog] = useState<Dialog>(null)
+  const [submission, submit] = useState<Task>()
   const [missingTask, setMissingTask] = useState(false)
   const [query, setQuery] = useState('')
   const [localData, setData] = useState(() => (preview ? loadPreview() : empty))
-  const { list, change, invalid, detail } = useTasks(user.id, preview)
+  const [dailyLimit, setDailyLimit] = useState(8)
+  const active = links.find(([path]) => path === pathname) ?? links[0]
+  const home = active[0] === '/'
+  const research = !preview && pathname === '/research'
+  const researchView = params.get('view')
+  const { today, pin, change, invalid, detail } = useTasks(user.id, home && !preview, dailyLimit)
   const captain = !preview && user.role === 'captain'
   const { members, sync } = useMembers(user)
   const manager = captain || (!preview && user.role === 'leader')
@@ -151,10 +171,20 @@ export function Workspace({ user, preview, logout }: Props) {
   const trash = pathname === '/activity' && params.get('view') === 'trash'
   const onRoster = pathname === '/members' && !preview
   const board = !preview && pathname === '/tasks' && params.get('view') === 'board'
+  const tree = user.group_tree ?? []
+  const directory = flattenGroups(tree)
+  const requestedGroup = pathname === '/tasks' ? params.get('group') || '' : ''
+  const selectedGroups = taskGroupScope(directory, requestedGroup)
+  if (requestedGroup) selectedGroups.add(requestedGroup)
+  const filters = preview ? taskFilters : [...taskFilters, ...followFilters]
+  const filter = filters.find(item => item.value === params.get('status')) ?? taskFilters[0]
+  const listing = pathname === '/tasks' && !board && !requests
+  const list = useTaskPages(user.id, listing && !preview, filter.value || 'todo', [...selectedGroups])
+  const search = useTaskPages(user.id, dialog === 'search' && !preview, 'all', [], query.trim())
   const { feed, events: remoteEvents, unread, mark, details, manage, complete, clear, completedCount } =
     useInbox(user.id, preview, inbox, trash)
   const data = preview ? localData : {
-    tasks: list.data ?? [], events: remoteEvents,
+    tasks: list.data?.pages.flatMap(page => page.items) ?? [], events: remoteEvents,
     expenses: expenses.isError ? [] : (expenses.data ?? []).map(item => ({
       id: item.id, title: item.title, amount: item.cents / 100, status: statuses[item.status],
     })),
@@ -164,24 +194,29 @@ export function Workspace({ user, preview, logout }: Props) {
     : change.error && errorMessage(change.error)
   const [storageError, setStorageError] = useState(false)
   const [now, setNow] = useState(() => new Date())
-  const active = links.find(([path]) => path === pathname) ?? links[0]
-  const home = active[0] === '/'
-  const { available, filters: groups } = taskGroups(user.groups, data.tasks)
-  const tree = user.group_tree ?? []
-  const directory = flattenGroups(tree)
+  const { available, filters: knownGroups } = taskGroups(user.groups, data.tasks)
+  const groups = [...new Set([
+    ...knownGroups,
+    ...(list.data?.pages[0].groups ?? []),
+    ...(today.data?.groups.map(row => row.name) ?? []),
+  ])]
+  if (board && requestedGroup && !groups.includes(requestedGroup)) groups.push(requestedGroup)
   const extra = groups.filter(name => !tree.some(g => g.name === name))
   const taskRows = flattenGroups([...tree, ...extra.map(name => ({
     id: name, name, parent: preview && name === '视觉组' ? '算法组' : null,
   }))])
   const department = params.get('department') || ''
   const selected = department === 'none' || directory.some(g => g.id === department) ? department : ''
-  const requestedGroup = params.get('group') || ''
   const group = groups.includes(requestedGroup) ? requestedGroup : ''
-  const filter = taskFilters.find((item) => item.value === params.get('status')) ?? taskFilters[0]
+  const projectId = research ? Number(params.get('project')) || 0 : 0
+  const scopeProps = {
+    rows: onRoster ? directory : taskRows, groups, roster: onRoster, preview, userId: user.id,
+    selected: onRoster ? selected : group, projectId,
+  }
   const counts = overview(data)
   const unreadCount = preview ? counts.unread : unread
   const scope = taskGroupScope(taskRows, group)
-  const tasks = filterTasks(data.tasks, filter.value, scope)
+  const tasks = preview ? filterTasks(data.tasks, filter.value, scope) : data.tasks
   let events = data.events
   if (preview) {
     if (inbox) events = data.events.filter(e => e.avatar !== 0 && !e.cleared)
@@ -193,13 +228,12 @@ export function Workspace({ user, preview, logout }: Props) {
   const readyToClear = preview ? events.filter(item => item.completed).length : completedCount
   const role = preview ? '本地预览' : captain ? '管理员' : user.role === 'leader' ? '组长' : '队员'
   const newLabel = expensePage ? '申请报销' : requests && manager ? '发起需求' : '新建任务'
-  const showProgress = home && !preview && data.tasks.length > 0
-  const stats = {
-    '': counts.todo,
+  const stats = preview ? {
+    todo: counts.todo,
     today: filterTasks(data.tasks, 'today', '').length,
     overdue: filterTasks(data.tasks, 'overdue', '').length,
     done: counts.done,
-  }
+  } : today.data?.stats
 
   useEffect(() => {
     if (!preview) return
@@ -235,6 +269,7 @@ export function Workspace({ user, preview, logout }: Props) {
   }, [pathname, trash])
 
   const linkedTask = pathname === '/tasks' && params.get('task')
+  const directSubmit = params.get('action') === 'submit'
   useEffect(() => {
     if (linkedTask || !requestedGroup || group || (!preview && !list.isSuccess)) return
     const next = new URLSearchParams(params)
@@ -242,13 +277,23 @@ export function Workspace({ user, preview, logout }: Props) {
     setParams(next, { replace: true })
   }, [group, requestedGroup, linkedTask, list.isSuccess, preview, params, setParams])
 
+  const loadTask = detail.mutate
   useEffect(() => {
-    if (!linkedTask || !list.isSuccess || list.isFetching) return
-    const task = list.data.find((item) => taskKey(item) === linkedTask)
-    if (task) setDialog(task)
-    setMissingTask(!task)
+    if (!linkedTask || preview) return
+    const [owner, id] = linkedTask.split('/')
     navigate('/tasks', { replace: true })
-  }, [linkedTask, list.data, list.isSuccess, list.isFetching, navigate])
+    if (!/^(me|[1-9]\d*)$/.test(owner) || !/^[\da-f-]{36}$/.test(id)) {
+      setMissingTask(true)
+      return
+    }
+    loadTask({ ownerId: owner === 'me' ? user.id : Number(owner), id }, {
+      onSuccess(task) {
+        if (directSubmit && workflowActions(task).includes('submit')) submit(task)
+        else setDialog(task)
+      },
+      onError: () => setMissingTask(true),
+    })
+  }, [linkedTask, directSubmit, loadTask, navigate, preview, user.id])
 
   function close() {
     change.reset()
@@ -356,8 +401,9 @@ export function Workspace({ user, preview, logout }: Props) {
     setParams(next)
   }
   const term = query.trim().toLowerCase()
+  const matches = preview ? data.tasks : search.data?.pages.flatMap(page => page.items) ?? []
   const results = [
-    ...data.tasks.map((task) => ({ label: '任务', title: task.title, action: () => setDialog(task) })),
+    ...matches.map((task) => ({ label: '任务', title: task.title, action: () => setDialog(task) })),
     ...(trash ? [] : events).map((event) => ({
       label: '动态',
       title: event.name + ' · ' + event.title,
@@ -381,21 +427,20 @@ export function Workspace({ user, preview, logout }: Props) {
           <span>DT46 Space</span>
         </Link>
         <nav aria-label="主要导航">
-          {links.filter(([path]) => !preview || path !== '/members').map(([path, name, Icon]) => (
+          {links.filter(([path]) => !preview || !['/members', '/research'].includes(path)).map(([path, name, Icon]) => (
             <Link
               key={path}
               to={path}
               title={name}
-              aria-current={active[0] === path && !group ? 'page' : undefined}
+              aria-current={active[0] === path && !group && !projectId ? 'page' : undefined}
             >
               <Icon size={19} />
-              <span>{name}</span>
+              <span>{name}</span><span className="short-nav">{name.replace(/^(我的|团队|战队)/, '').replace(/管理|中心/, '')}</span>
               {path === '/inbox' && unreadCount > 0 && <b>{unreadCount}</b>}
             </Link>
           ))}
         </nav>
-        <GroupMenu rows={onRoster ? directory : taskRows} groups={groups} roster={onRoster} board={board}
-          selected={onRoster ? selected : group} />
+        <ScopeMenu {...scopeProps} key={onRoster ? 'members' : projectId || (group ? 'groups' : 'home')} />
         <button className="profile" onClick={() => setDialog('profile')} aria-label="个人信息">
           <Avatar user={user} />
           <span>
@@ -413,7 +458,11 @@ export function Workspace({ user, preview, logout }: Props) {
           <button className="mobile-user" onClick={() => setDialog('profile')} aria-label="个人信息">
             <Avatar user={user} />
           </button>
-          <h1>{requests ? '跨组需求' : group || active[1]}</h1>
+          <h1>
+            <span>{requests ? '跨组需求' : group || (board ? '小组看板' : active[1])}</span>
+            {!preview && <button className="scope-trigger" onClick={() => setDialog('scope')}
+              aria-label="切换小组或兵种" aria-haspopup="dialog"><ChevronDown size={17} /></button>}
+          </h1>
           <button className="search" aria-label="搜索" onClick={() => setDialog('search')}>
             <Search size={17} />
             <span>搜索任务、动态…</span>
@@ -434,7 +483,22 @@ export function Workspace({ user, preview, logout }: Props) {
         <main className="workspace">
           {storageError && <p role="alert">浏览器无法保存预览数据，刷新后更改可能丢失。</p>}
           {mark.isError && <p role="alert">标记已读失败，{errorMessage(mark.error)}</p>}
-          {detail.isError && (board || requests) && <p role="alert">{errorMessage(detail.error)}</p>}
+          {detail.isError && (board || requests || research) && <p role="alert">{errorMessage(detail.error)}</p>}
+          {pin.isError && <p role="alert">{errorMessage(pin.error)}</p>}
+          {research && (
+            <Suspense fallback={<Empty text="正在加载研发项目…" />}>
+              <div className="research-nav">
+                {Object.entries({ projects: '兵种项目', risks: '风险提醒', weekly: '研发周报', portfolio: '贡献档案' })
+                  .map(([view, label]) => <Link key={view}
+                    aria-current={(researchView || 'projects') === view ? 'page' : undefined}
+                    to={view === 'projects' ? '/research' : '/research?view=' + view}>{label}</Link>)}
+              </div>
+              {researchView === 'portfolio' ? <Portfolio user={user} roster={roster} openTask={openTask} /> :
+                researchView === 'weekly' || researchView === 'risks' ?
+                  <Reports user={user} view={researchView} openTask={openTask} /> :
+                  <Research user={user} roster={roster} openTask={openTask} />}
+            </Suspense>
+          )}
           {onRoster && (
             <Suspense fallback={<Empty text="加载成员…" />}>
               <Members user={user} roster={roster} members={members} sync={sync} />
@@ -464,7 +528,7 @@ export function Workspace({ user, preview, logout }: Props) {
                     </span>
                     <div>
                       <span>{label}</span>
-                      <strong>{preview || list.data ? stats[value] : '—'}</strong>
+                      <strong>{stats ? stats[value || 'todo'] : '—'}</strong>
                     </div>
                     <ChevronRight size={16} className="stat-arrow" />
                   </Link>
@@ -474,10 +538,24 @@ export function Workspace({ user, preview, logout }: Props) {
           )}
           <div className={home ? 'columns' : ''}>
             {board && (
-              <TaskBoard userId={user.id} groups={taskRows} group={group}
-                select={(value) => setFilter('group', value)} showList={() => setFilter('view', '')} open={openTask} />
+              <Suspense fallback={<Empty text="正在加载看板…" />}>
+                <TaskBoard userId={user.id} groups={taskRows} group={group}
+                  select={(value) => setFilter('group', value)} showList={() => setFilter('view', '')} open={openTask} submit={submit} />
+              </Suspense>
             )}
-            {(home || (pathname === '/tasks' && !board && !requests)) && (
+            {home && !preview && (
+              <div className="min-w-0">
+                {taskError && !dialog && <p role="alert">{taskError}</p>}
+                {today.isError ? <p role="alert">{errorMessage(today.error)}
+                  <Button variant="ghost" onClick={() => today.refetch()}>重试</Button></p> :
+                  today.data ? <TodayPanel data={today.data} submit={submit} open={setDialog}
+                    toggle={pin.mutate} busy={pin.isPending || change.isPending}
+                    complete={task => save({ ...task, done: true })}
+                    expand={dailyLimit < 100 ? () => setDailyLimit(Math.min(100, dailyLimit + 20)) : undefined} /> :
+                    <Empty text="正在加载今日任务…" />}
+              </div>
+            )}
+            {((home && preview) || listing) && (
               <section className="panel listing task-list">
                 <div className="section-head flex-wrap py-2">
                   <h2>我的任务</h2>
@@ -505,7 +583,7 @@ export function Workspace({ user, preview, logout }: Props) {
                   )}
                 </div>
                 <div className="tabs">
-                  {taskFilters.map(({ value, label }) => (
+                  {filters.map(({ value, label }) => (
                     <button
                       key={value}
                       aria-pressed={filter.value === value}
@@ -525,6 +603,8 @@ export function Workspace({ user, preview, logout }: Props) {
                 {!dialog && taskError && <p role="alert" className="my-4 text-sm text-red-700">{taskError}</p>}
                 {tasks.slice(0, home ? 5 : undefined).map((task) => (
                   <div className="task" key={taskKey(task)}>
+                    {!preview && !task.done && !task.assignee_id && taskStage(task) !== 'review' &&
+                      <PinButton task={task} toggle={pin.mutate} busy={pin.isPending} />}
                     {task.sender_id || task.assignee_id ? (
                       <button className={'stage-label stage-' + taskStage(task)} onClick={() => setDialog(task)}>
                         {stages[taskStage(task)]}
@@ -556,6 +636,8 @@ export function Workspace({ user, preview, logout }: Props) {
                     </button>
                   </div>
                 ))}
+                {list.hasNextPage && !preview && <Button className="w-full" variant="ghost"
+                  disabled={list.isFetching} onClick={() => list.fetchNextPage()}>加载更多任务</Button>}
                 {!tasks.length && !list.isError && (
                   !list.isLoading && !data.tasks.length && !filter.value && !group ? (
                     <div className="first-task">
@@ -692,7 +774,7 @@ export function Workspace({ user, preview, logout }: Props) {
                     </Button>
                   )}
                 </section>
-                {showProgress && <GroupProgress tasks={data.tasks} groups={groups} />}
+                {home && !preview && !!today.data?.groups.length && <GroupProgress groups={today.data.groups} />}
               </div>
             )}
             {expensePage && (
@@ -777,12 +859,20 @@ export function Workspace({ user, preview, logout }: Props) {
             </div>
           </div>
           {preview && <p className="mb-5 text-sm text-slate-500">示例数据仅保存在当前浏览器中。</p>}
+          {!preview && <Link className="text-brand mb-4 block text-sm" onClick={close}
+            to="/research?view=portfolio">我的贡献档案</Link>}
           <Button variant="outline" className="w-full" onClick={logout}>
             <LogOut size={16} />
             {preview ? '退出预览，前往飞书登录' : '退出登录'}
           </Button>
         </Modal>
       )}
+      {submission && <Suspense fallback={<p role="status">正在打开提交表单…</p>}>
+        <TaskDetail task={submission} userId={user.id} close={() => submit(undefined)} />
+      </Suspense>}
+      {dialog === 'scope' && <Modal title="切换视图" close={close}>
+        <ScopeMenu {...scopeProps} close={close} />
+      </Modal>}
       {dialog === 'search' && (
         <Modal title="搜索工作台" close={close}>
           <input
@@ -799,23 +889,28 @@ export function Workspace({ user, preview, logout }: Props) {
                 {item.title}
               </button>
             ))}
-            {!results.length && <Empty text="没有匹配的内容" />}
+            {search.isError && <p role="alert">{errorMessage(search.error)}</p>}
+            {search.hasNextPage && <Button variant="ghost" disabled={search.isFetching}
+              onClick={() => search.fetchNextPage()}>加载更多任务</Button>}
+            {!results.length && <Empty text={search.isLoading ? '搜索中…' : '没有匹配的内容'} />}
           </div>
         </Modal>
       )}
       {(dialog === 'create' || (dialog && typeof dialog === 'object' && 'done' in dialog)) && (
-        <TaskEditor
-          user={user}
-          task={dialog === 'create' ? undefined : dialog}
-          members={manager ? roster.filter((member) => member.id !== user.id) : undefined}
-          groups={available}
-          group={available.includes(group) ? group :
-            directory.find(row => user.managed_groups?.includes(row.id))?.name || user.departments?.[0] || available[0]}
-          busy={change.isPending}
-          error={taskError ?? undefined}
-          save={save}
-          close={close}
-        />
+        <Suspense fallback={<p role="status">正在打开任务…</p>}>
+          <TaskEditor
+            user={user}
+            task={dialog === 'create' ? undefined : dialog}
+            members={manager ? roster.filter((member) => member.id !== user.id) : undefined}
+            groups={available}
+            group={available.includes(group) ? group :
+              directory.find(row => user.managed_groups?.includes(row.id))?.name || user.departments?.[0] || available[0]}
+            busy={change.isPending}
+            error={taskError ?? undefined}
+            save={save}
+            close={close}
+          />
+        </Suspense>
       )}
       {dialog && typeof dialog === 'object' && 'action' in dialog && !inbox && !confirmEvent && (
         <ActivityTimeline userId={user.id} event={dialog} preview={preview} localEvents={localData.events}
@@ -898,37 +993,6 @@ function ActivityTimeline({ userId, event, preview, localEvents, close, remove, 
   )
 }
 
-function GroupMenu({ rows, groups, roster, board, selected }: {
-  rows: GroupRow[]; groups: string[]; roster: boolean; board: boolean; selected: string
-}) {
-  const [folded, setFolded] = useState<string[]>([])
-  const prefix = roster ? '/members?department=' : board ? '/tasks?view=board&group=' : '/tasks?group='
-  return (
-    <div className="groups">
-      <h2>{roster ? '按小组查看成员' : '按小组查看'}</h2>
-      {rows.map(row => {
-        if (row.ancestors.some(id => folded.includes(id))) return null
-        const closed = folded.includes(row.id)
-        const value = roster ? row.id : row.name
-        return (
-          <div className="group-row" key={row.id} style={{ paddingLeft: Math.min(row.depth, 4) * 16 }}>
-            <Link to={prefix + encodeURIComponent(value)} aria-current={selected === value ? 'page' : undefined}>
-              <i className={'color-' + (groups.indexOf(row.name) % 6)} />
-              <span className="truncate" title={row.path}>{row.name}</span>
-            </Link>
-            {row.hasChildren && (
-              <button aria-expanded={!closed} aria-label={(closed ? '展开' : '折叠') + row.name}
-                onClick={() => setFolded(closed ? folded.filter(id => id !== row.id) : [...folded, row.id])}>
-                {closed ? <ChevronRight size={16} /> : <ChevronDown size={16} />}
-              </button>
-            )}
-          </div>
-        )
-      })}
-    </div>
-  )
-}
-
 function Empty({ text }: { text: string }) {
   return (
     <p className="grid justify-items-center gap-3 py-14 text-sm text-slate-500">
@@ -938,23 +1002,20 @@ function Empty({ text }: { text: string }) {
   )
 }
 
-function GroupProgress({ tasks, groups }: { tasks: Task[]; groups: string[] }) {
+function GroupProgress({ groups }: { groups: GroupTotal[] }) {
   return (
     <section className="panel listing progress-list">
       <div className="section-head">
         <h2>我的小组进度</h2>
         <span>已完成 / 总数</span>
       </div>
-      {groups.map((group, i) => {
-        const items = tasks.filter((task) => task.group === group)
-        if (!items.length) return null
-        const done = items.filter((task) => task.done).length
-        const url = '/tasks?group=' + encodeURIComponent(group) + (done === items.length ? '&status=done' : '')
+      {groups.map(({ name: group, done, total }, i) => {
+        const url = '/tasks?group=' + encodeURIComponent(group) + (done === total ? '&status=done' : '')
         return (
           <Link key={group} className={'group-progress color-' + (i % 6)} to={url}>
             <span>{group}</span>
-            <progress value={done} max={items.length} aria-label={group + '完成进度'} />
-            <span>{done} / {items.length}</span>
+            <progress value={done} max={total} aria-label={group + '完成进度'} />
+            <span>{done} / {total}</span>
           </Link>
         )
       })}

@@ -59,3 +59,8 @@ uv run --locked python -m unittest discover -s tests -v
 默认关闭。发布飞书应用的机器人能力并开通应用身份权限 `im:message:send_as_bot`，确认 `FEISHU_REDIRECT_URI` 指向正式站点。将 Compose 项目根目录的 `.env` 设为 `FEISHU_NOTIFICATIONS_ENABLED=true`，运行 `docker compose up -d`。本地直接运行时使用 `backend/.env`。
 
 分配给其他成员的新任务由后台每 10 秒检查一次。每天北京时间 09:00 扫描当天截止、已分配且未完成的任务。发送前校验负责人和通讯录，失败后使用同一消息 UUID 在 30 分钟内重试。服务启动时只处理有效期内的待发记录。
+
+开启通知后，可按需启用以下两项。修改环境变量后重新创建后端容器。
+
+- `FEISHU_DIGESTS_ENABLED=true` 将逐项到期提醒合并为每天 09:00 的个人待办。周一 09:15 汇总上周可见的研发记录，每 5 分钟检查关键故障和计划依赖风险。仅发送非空摘要，风险发生变化时才提醒。
+- `FEISHU_CARD_ACTIONS_ENABLED=true` 使任务卡支持接单、更新进度和提交验收。填好应用与租户信息、`FEISHU_VERIFICATION_TOKEN` 和 `FEISHU_ENCRYPT_KEY` 后，在飞书开放平台的回调配置中启用加密，将请求地址设为正式站点的 `/api/feishu/cards`，订阅新版 `card.action.trigger`。发布后用真实租户验证送达、回调和附件登录回跳。参见[飞书卡片回调](https://open.feishu.cn/document/uAjLw4CM/ukzMukzMukzM/feishu-cards/card-callback-communication)与[回调校验和解密](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)。

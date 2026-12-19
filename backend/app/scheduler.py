@@ -10,8 +10,9 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session, aliased
 
 from app.integrations.feishu import authorize_app, send_expense_card, send_task_card
+from app.modules.digests import DigestNotice, claim_digest, enqueue_digests, send_digest
 from app.modules.inbox import Activity, ExpenseNotice
-from app.modules.tasks import Assignment, Task, TaskNotice, TaskProgress
+from app.modules.tasks import Assignment, Task, TaskNotice, TaskProgress, task_stage
 from app.modules.users.directory import sync_directory
 from app.modules.users.models import DirectoryMember, User
 
@@ -70,6 +71,8 @@ def claim_card(engine, settings, notice_id):
             heading="任务今日截止" if notice.reminder_date else "你有一项新任务",
             message_uuid=notice.id,
         )
+        if settings.card_actions_enabled:
+            card.update(version=task.version, stage=task_stage(task, db.get(TaskProgress, task.sequence)))
         db.commit()
         return card
 
@@ -100,6 +103,8 @@ def claim_expense_card(engine, settings, notice_id):
 def dispatch(engine, settings):
     deliver(engine, settings, TaskNotice, claim_card, send_task_card)
     deliver(engine, settings, ExpenseNotice, claim_expense_card, send_expense_card)
+    if settings.FEISHU_DIGESTS_ENABLED:
+        deliver(engine, settings, DigestNotice, claim_digest, send_digest)
 
 
 def deliver(engine, settings, model, claim, send):
@@ -140,7 +145,14 @@ def refresh_directory(engine, settings):
 def start_scheduler(engine, settings):
     scheduler = BackgroundScheduler(timezone=BEIJING)
     if settings.FEISHU_NOTIFICATIONS_ENABLED:
-        scheduler.add_job(enqueue_due, "cron", hour=9, minute=0, args=[engine], misfire_grace_time=60)
+        if settings.FEISHU_DIGESTS_ENABLED:
+            scheduler.add_job(enqueue_digests, "cron", hour=9, minute=0, args=[engine, settings, "daily"],
+                              misfire_grace_time=60)
+            scheduler.add_job(enqueue_digests, "cron", day_of_week="mon", hour=9, minute=15,
+                              args=[engine, settings, "weekly"], misfire_grace_time=60)
+            scheduler.add_job(enqueue_digests, "interval", minutes=5, args=[engine, settings, "risks"])
+        else:
+            scheduler.add_job(enqueue_due, "cron", hour=9, minute=0, args=[engine], misfire_grace_time=60)
         scheduler.add_job(dispatch, "interval", seconds=10, args=[engine, settings])
     if settings.FEISHU_DIRECTORY_SYNC_MINUTES:
         scheduler.add_job(refresh_directory, "interval", minutes=settings.FEISHU_DIRECTORY_SYNC_MINUTES,

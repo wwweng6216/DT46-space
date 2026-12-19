@@ -33,6 +33,7 @@ test('历史任务状态兼容，提交与验收分属负责人和分配人', ()
   const task = previewData().tasks[0]
   expect(taskStage(task)).toBe('todo')
   expect(taskStage({ ...task, done: true })).toBe('done')
+  expect(workflowActions({ ...task, sender_id: 1, stage: 'todo' })).toEqual(['start', 'submit'])
   expect(workflowActions({ ...task, sender_id: 1, stage: 'doing' })).toEqual(['submit'])
   expect(workflowActions({ ...task, sender_id: 1, stage: 'review' })).toEqual([])
   expect(workflowActions({ ...task, assignee_id: 2, stage: 'review' })).toEqual(['approve', 'return'])

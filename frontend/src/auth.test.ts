@@ -1,5 +1,15 @@
 import { expect, test } from 'vitest'
-import { authorizationUrl, callbackCode, taskDestination } from './auth'
+import { authorizationUrl, callbackCode, cardTarget, taskDestination } from './auth'
+
+test('卡片跳转保留附件表单和周报日期，仅允许已知路径', () => {
+  for (const path of ['/tasks?task=1/e68ef947-8c55-40f6-a4c7-4297cb4508ff&action=submit',
+    '/research?view=weekly&week=2026-12-07', '/research?view=risks', '/research?view=portfolio']) {
+    const url = new URL(path, 'https://example.org')
+    expect(taskDestination(cardTarget(url.pathname, url.searchParams))).toBe(path)
+  }
+  expect(taskDestination('research/weekly/2026-12-07&url=other')).toBe('/')
+  expect(taskDestination('submit/expense/e68ef947-8c55-40f6-a4c7-4297cb4508ff')).toBe('/')
+})
 
 test('报销卡片登录后只允许打开对应的站内单据', () => {
   const id = 'e68ef947-8c55-40f6-a4c7-4297cb4508ff'

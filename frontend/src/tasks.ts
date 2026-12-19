@@ -1,7 +1,7 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import axios from 'axios'
 import { api, useAuth, type Profile } from './auth'
-import { updateTaskList, type Task } from './workspace'
+import { day, type Task } from './workspace'
 
 type TaskChange = { task: Task; remove: boolean }
 
@@ -28,17 +28,57 @@ export function useMembers(user: Profile) {
   return { members, sync }
 }
 
-export function useTasks(userId: number, preview: boolean) {
+export type GroupTotal = { name: string; done: number; total: number }
+export type Today = {
+  items: Task[]
+  groups: GroupTotal[]
+  stats: { todo: number; done: number; today: number; overdue: number }
+  waiting: number
+  review: number
+  following: number
+  recommended: boolean
+  more: boolean
+  date: string
+}
+type Page = { items: Task[]; next: number | null; groups: string[] }
+export function useTaskPages(userId: number, enabled: boolean, status: string, groups: string[], q = '') {
+  const token = useAuth(state => state.token)
+  return useInfiniteQuery({
+    queryKey: ['tasks', userId, 'page', status, groups, q, day()],
+    enabled: enabled && !!token,
+    staleTime: 0,
+    refetchInterval: 60000,
+    initialPageParam: undefined as number | undefined,
+    queryFn: async ({ signal, pageParam }) => {
+      const params = new URLSearchParams({ status, q })
+      for (const name of groups) params.append('group', name)
+      if (pageParam) params.set('before', String(pageParam))
+      return (await api.get<Page>('/tasks/page', {
+        params, signal, headers: { Authorization: 'Bearer ' + token },
+      })).data
+    },
+    getNextPageParam: page => page.next,
+  })
+}
+
+export function useTasks(userId: number, home: boolean, limit: number) {
   const token = useAuth((state) => state.token)
   const client = useQueryClient()
   const queryKey = ['tasks', userId]
   const headers = { Authorization: 'Bearer ' + token }
-  const list = useQuery({
-    queryKey,
-    enabled: !preview && !!token,
+  const today = useQuery({
+    queryKey: [...queryKey, 'today', day(), limit],
+    enabled: home && !!token,
     refetchInterval: 60000,
     staleTime: 0,
-    queryFn: async ({ signal }) => (await api.get<Task[]>('/tasks', { headers, signal })).data,
+    queryFn: async ({ signal }) => (await api.get<Today>('/tasks/today', { headers, signal, params: { limit } })).data,
+  })
+  const pin = useMutation({
+    mutationFn: async (task: Task) => {
+      const path = '/tasks/' + (task.sender_id ?? userId) + '/' + task.id + '/pin'
+      await api.put(path, { pinned: !task.pinned }, { headers })
+    },
+    onSettled: () => client.invalidateQueries({ queryKey }),
   })
 
   const detail = useMutation({
@@ -59,17 +99,14 @@ export function useTasks(userId: number, preview: boolean) {
       const fields = { title, group, due, priority, done, version, assignee_id, shared }
       return (await api.put<Task>(path, fields, { headers })).data
     },
-    async onSuccess(task, { remove }) {
-      if (task.sender_id) return
-      await client.cancelQueries({ queryKey })
-      client.setQueryData<Task[]>(queryKey, (tasks) => tasks && updateTaskList(tasks, task, remove))
-    },
     onSettled() {
       void client.invalidateQueries({ queryKey })
       void client.invalidateQueries({ queryKey: ['feed', userId] })
       void client.invalidateQueries({ queryKey: ['board', userId] })
+      void client.invalidateQueries({ queryKey: ['research', userId] })
+      void client.invalidateQueries({ queryKey: ['portfolio', userId] })
     },
   })
   const invalid = axios.isAxiosError(change.error) && change.error.response?.status === 422
-  return { list, change, invalid, detail }
+  return { today, pin, change, invalid, detail }
 }

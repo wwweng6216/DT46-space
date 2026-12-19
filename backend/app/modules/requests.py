@@ -203,6 +203,8 @@ def notify_leaders(db, user, item, part, action):
 
 
 def assign_task(db, user, item, part, assignee_id, notifications_enabled):
+    from app.modules.research import ProjectTask
+
     assignee = db.scalar(select(User).join(DirectoryMember).where(
         User.id == assignee_id, User.active, User.tenant_key == user.tenant_key,
     ))
@@ -216,6 +218,9 @@ def assign_task(db, user, item, part, assignee_id, notifications_enabled):
     part.task_sequence = task.sequence
     part.status = "accepted"
     save_assignment(db, task.sequence, item.requester, fields, notifications_enabled)
+    if item.origin_id.startswith("project:"):
+        project_id = int(item.origin_id.split(":")[1])
+        db.add(ProjectTask(task_sequence=task.sequence, project_id=project_id, dispatched=False, vehicle_ids=[]))
     record_task_changes(db, user, None, task_snapshot(db, Task.sequence == task.sequence))
 
 
@@ -291,12 +296,25 @@ def request_router(session, current_user, notifications_enabled):
     @router.post("", status_code=201)
     def create(id: Annotated[UUID, Form()], title: Annotated[str, Form(max_length=80)],
                description: Annotated[str, Form(max_length=4000)], priority: Annotated[Literal["高", "中", "低"], Form()],
-               due: Annotated[date, Form()], origin_id: Annotated[str, Form()], target_ids: Annotated[list[str], Form()],
+               due: Annotated[date, Form()], target_ids: Annotated[list[str], Form()],
+               origin_id: Annotated[str, Form()] = "",
+               project_id: Annotated[int | None, Form(gt=0, le=2**63 - 1)] = None,
                file: UploadFile | None = None, user: User = Depends(current_user), db: Session = Depends(session)):
+        from app.modules.research import ProjectMember, get_project
+
         scopes = scope_ids(db, user)
-        if origin_id not in scopes:
-            raise HTTPException(403, "仅发起组负责人或管理员可发起需求。")
         groups = department_map(db, user.tenant_key)
+        if project_id is not None:
+            project = get_project(db, user, project_id)
+            member = db.get(ProjectMember, (project_id, user.id))
+            if user.role != "captain" and not (member and member.lead and db.get(DirectoryMember, user.id)):
+                raise HTTPException(403, "仅项目负责人或管理员可发起项目需求。")
+            origin_id = f"project:{project_id}"
+            origin_name = project.name
+        else:
+            if origin_id not in scopes:
+                raise HTTPException(403, "仅发起组负责人或管理员可发起需求。")
+            origin_name = groups[origin_id].name
         targets = set(target_ids)
         if not targets or origin_id in targets or len(targets) != len(target_ids) or not targets <= groups.keys():
             raise HTTPException(422, "请选择一个或多个不同于发起组的有效接收组。")
@@ -311,7 +329,7 @@ def request_router(session, current_user, notifications_enabled):
             if existing != targets or any(getattr(previous, key) != value for key, value in fields.items()):
                 raise HTTPException(409, "需求编号重复，请重新发起。")
             return details(db, previous, user, scopes)
-        item = CooperationRequest(id=id, origin_name=groups[origin_id].name, **fields)
+        item = CooperationRequest(id=id, origin_name=origin_name, **fields)
         db.add(item)
         db.flush()
         for target in target_ids:

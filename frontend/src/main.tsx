@@ -6,7 +6,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { ArrowRight, LoaderCircle } from 'lucide-react'
 import '@fontsource-variable/inter/wght.css'
 import './style.css'
-import { appId, errorMessage, exchangeCode, getProfile, pendingTask, previewAvailable, signIn, taskDestination, useAuth } from './auth'
+import { appId, cardTarget, errorMessage, exchangeCode, getProfile, pendingTask, previewAvailable, signIn, taskDestination, useAuth } from './auth'
 import { Button } from './components/ui/button'
 import { Workspace } from './Workspace'
 import { ThemePicker } from './ThemePicker'
@@ -101,8 +101,7 @@ function Home() {
   const { preview, token, setSession } = useAuth()
   const { pathname, search } = useLocation()
   const params = new URLSearchParams(search)
-  const login = loginPath(pathname === '/expenses' ? 'expense/' + params.get('expense') :
-    pathname === '/tasks' ? params.get('task') : null)
+  const login = loginPath(cardTarget(pathname, params))
   const navigate = useNavigate()
   const profile = useQuery({
     queryKey: ['profile', token],

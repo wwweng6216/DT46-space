@@ -1,0 +1,223 @@
+import tempfile
+import unittest
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings
+from app.core.database import create_database
+from app.core.security import issue_token
+from app.main import create_app
+from app.modules.research import ProjectTask, Vehicle, VehicleLog
+from app.modules.tasks import Task
+from app.modules.users.access import MemberAccess
+from app.modules.users.models import Department, DepartmentMember, DirectoryMember, User
+
+
+class ResearchTests(unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        settings = Settings(_env_file=None, DATABASE_URL=f"sqlite:///{Path(temp) / 'research.db'}",
+                            JWT_SECRET_KEY="research-only-" * 4, FEISHU_TENANT_KEY="school", FEISHU_APP_ID="cli_test")
+        self.client = self.enterContext(TestClient(create_app(settings)))
+        self.engine = create_database(settings.DATABASE_URL)
+        self.addCleanup(self.engine.dispose)
+        with Session(self.engine) as db:
+            team = Department(tenant_key="school", name="视觉", open_department_id="vision")
+            roles = {"队长": "captain", "组长": "leader", "协调员": "member", "队员": "member",
+                     "负责人": "member", "旁观者": "member"}
+            users = {name: User(tenant_key="school", name=name, open_id=name, role=role)
+                     for name, role in roles.items()}
+            db.add_all([team, *users.values()])
+            db.flush()
+            self.ids = {name: user.id for name, user in users.items()}
+            self.headers = {name: {"Authorization": f"Bearer {issue_token(settings, user.id)}"}
+                            for name, user in users.items()}
+            for user in users.values():
+                db.add(DirectoryMember(user_id=user.id))
+                db.add(DepartmentMember(user_id=user.id, department_id=team.id))
+            db.add(MemberAccess(user_id=self.ids["组长"], managed_groups=[team.public_id]))
+            db.commit()
+        self.pid = self.create("2027")
+        self.task = dict(id=str(uuid4()), group="视觉", title="升级算法", priority="中",
+                         due="2027-01-10", assignee_id=self.ids["队员"])
+
+    def call(self, method, url, actor="队长", expected=200, **kwargs):
+        response = self.client.request(method, "/api/" + url, headers=self.headers[actor], **kwargs)
+        self.assertEqual(response.status_code, expected, response.text)
+        if response.content:
+            return response.json()
+
+    def create(self, season):
+        sid = self.call("POST", "research/seasons", json=dict(name=season))["id"]
+        return self.call("POST", "research/projects", json=dict(season_id=sid, name="全向步兵"))["id"]
+
+    def project(self, actor="队长"):
+        return next(p for p in self.call("GET", "research", actor)["projects"] if p["id"] == self.pid)
+
+    def change(self, method, path, actor="队长", expected=200, **fields):
+        fields.setdefault("version", self.project()["version"])
+        return self.call(method, f"research/projects/{self.pid}/{path}", actor, expected, json=fields)
+
+    def grant(self, name, access="coordinate", **kwargs):
+        return self.change("PUT", f"members/{self.ids[name]}", access=access, **kwargs)
+
+    def test_project_lead_request_uses_existing_acceptance_workflow(self):
+        self.grant("协调员", lead=True)
+        self.grant("旁观者")
+        target = self.call("GET", "users/me")["group_tree"][0]["id"]
+        fields = dict(id=str(uuid4()), project_id=self.pid, target_ids=[target], title="联调",
+                      description="复测", priority="高", due="2027-01-01")
+        self.call("POST", "requests", "旁观者", 403, data=fields)
+        item = self.call("POST", "requests", "协调员", 201, data=fields)
+        self.assertEqual(item["origin_name"], "全向步兵")
+        path = f"requests/{item['id']}/actions"
+        accepted = self.call("POST", path, "组长", json=dict(
+            kind="accept", request_id=str(uuid4()), version=item["version"], target_id=target,
+            assignee_id=self.ids["队员"],
+        ))
+        part = accepted["parts"][0]
+        self.assertEqual(self.project()["task_count"], 1)
+        task = f"tasks/{self.ids['协调员']}/{part['task_id']}/entries"
+        self.call("POST", task, "队员", data=dict(
+            kind="submit", version=part["task_version"], request_id=str(uuid4()), text="已复测"))
+        self.call("POST", task, "协调员", 409, data=dict(
+            kind="approve", version=part["task_version"] + 1, request_id=str(uuid4())))
+        detail = self.call("GET", f"requests/{item['id']}", "协调员")
+        self.call("POST", path, "协调员", json=dict(
+            kind="approve", version=detail["version"], request_id=str(uuid4())))
+        self.assertEqual(self.project()["done_count"], 1)
+        self.grant("协调员", None)
+        self.call("POST", "requests", "协调员", 403, data={**fields, "id": str(uuid4())})
+
+    def test_registration_history_milestones_and_stale_writes(self):
+        self.grant("队员")
+        self.grant("负责人", "manage")
+        self.change("POST", "vehicles", code="03")
+        self.change("POST", "vehicles", code="04")
+        self.change("POST", "vehicles", code="03", expected=409)
+        project = self.project()
+        self.assertFalse(any(m["lead"] for m in project["members"]))
+        first, second = project["vehicles"]
+        path = f"vehicles/{second['id']}"
+        blocked = dict(status="blocked", note="编码器故障", owner_id=self.ids["队员"])
+        self.change("PUT", path, "队员", 403, **blocked)
+        self.change("PUT", path, "负责人", 422, status="blocked")
+        self.change("PUT", path, "负责人", **blocked)
+        self.change("PUT", path, "负责人", 409, version=project["version"], status="pending")
+        milestone = dict(name="首次联调", planned="2027-02-01")
+        self.change("POST", "milestones", "负责人", **milestone)
+        item, = self.project()["milestones"]
+        self.change("PUT", f"milestones/{item['id']}", "负责人", **milestone, actual="2027-02-03")
+        visible = self.project("旁观者")
+        self.assertEqual(visible["milestones"][0]["actual"], "2027-02-03")
+        car3, car4 = visible["vehicles"]
+        self.assertEqual(car3, first)
+        self.assertEqual((car4["status"], car4["note"], car4["updated_by"]), ("blocked", "编码器故障", "负责人"))
+        self.change("PUT", path, status="ready", note="联调通过")
+        self.pid = self.create("2028")
+        self.change("POST", "vehicles", code="04")
+        self.assertEqual(self.project()["vehicles"][0]["status"], "pending")
+        self.change("PUT", path, expected=404, **blocked)
+        with Session(self.engine) as db:
+            self.assertEqual(db.scalar(select(func.count()).select_from(Vehicle)), 2)
+            self.assertEqual(db.scalar(select(func.count()).select_from(VehicleLog)), 2)
+
+    def test_scoped_dispatch_review_and_revocation(self):
+        self.grant("协调员", lead=True)
+        self.grant("队员", "manage")
+        self.grant("负责人", "manage")
+        self.change("POST", "vehicles", code="03")
+        self.change("POST", "vehicles", code="04")
+        vehicles = [v["id"] for v in self.project()["vehicles"]]
+        self.change("POST", "tasks", "协调员", 403, **self.task)
+        self.grant("协调员", "dispatch", lead=True)
+        self.call("POST", "tasks", "协调员", 403, json=self.task)
+        self.change("POST", "tasks", "协调员", 403, **{**self.task, "assignee_id": self.ids["旁观者"]})
+        self.change("POST", "tasks", "协调员", 422, vehicle_ids=[vehicles[0]] * 2, **self.task)
+        self.change("POST", "tasks", "协调员", vehicle_ids=vehicles, **self.task)
+        self.change("POST", "tasks", "协调员", 409, vehicle_ids=vehicles, **self.task)
+        self.assertEqual(self.project("负责人")["task_count"], 1)
+        self.assertEqual(self.project("旁观者")["task_count"], 1)
+        self.assertEqual(self.project("旁观者")["tasks"], [])
+        self.assertEqual(self.project("队员")["tasks"][0]["vehicle_ids"], vehicles)
+        self.assertEqual(self.call("GET", "inbox", "组长")["items"][0]["action"], "直接派发了任务")
+        task = f"tasks/{self.ids['协调员']}/{self.task['id']}"
+        self.assertFalse(self.call("GET", task, "协调员")["can_manage"])
+        self.assertTrue(self.call("GET", task, "负责人")["schedule_only"])
+        self.assertTrue(self.call("GET", task, "队员")["project_dispatched"])
+        self.assertNotIn("schedule_only", self.call("GET", task, "组长"))
+        edit = {k: v for k, v in self.task.items() if k != "id"}
+        edit.update(version=1, priority="高", done=False)
+        self.call("PUT", task, "负责人", 403, json={**edit, "title": "改名"})
+        self.call("PUT", task, "负责人", 403, json={**edit, "shared": True})
+        self.call("DELETE", task + "?version=1", "负责人", 403)
+        self.call("PUT", task, "负责人", json=edit)
+        self.call("POST", task + "/entries", "队员", data=dict(
+            kind="submit", text="升级完成", version=2, request_id=str(uuid4()),
+        ))
+        daily = self.call("GET", "tasks/today", "协调员")
+        self.assertEqual((daily["review"], daily["following"]), (0, 1))
+        data = dict(kind="approve", version=3, request_id=str(uuid4()))
+        self.call("POST", task + "/entries", "队员", 403, data=data)
+        self.grant("负责人", None)
+        self.call("GET", task, "负责人", 404)
+        self.call("GET", task + "/entries", "负责人", 404)
+        self.call("POST", task + "/entries", "负责人", 404, data=data)
+        self.grant("协调员", "manage")
+        self.assertEqual(self.call("GET", "tasks/today", "协调员")["review"], 1)
+        self.call("POST", task + "/entries", "协调员", data=data)
+        self.assertEqual(self.project()["done_count"], 1)
+        self.assertEqual(self.call("GET", "activity", "旁观者")["items"], [])
+        self.assertTrue(any(row["action"] == "变更项目授权" for row in self.call("GET", "members/audit")))
+        with Session(self.engine) as db:
+            self.assertEqual(db.scalar(select(func.count()).select_from(Task)), 1)
+            self.assertEqual(db.scalar(select(func.count()).select_from(ProjectTask)), 1)
+
+    def test_project_grants_do_not_follow_users_to_other_projects_or_survive_directory_removal(self):
+        self.grant("负责人", "manage")
+        self.grant("队员")
+        self.change("POST", "tasks", **self.task)
+        task = f"tasks/{self.ids['队长']}/{self.task['id']}"
+        self.call("GET", task, "负责人")
+        first = self.pid
+        self.pid = self.create("2028")
+        self.grant("队员")
+        self.change("POST", "tasks", "负责人", 403, **{**self.task, "id": str(uuid4())})
+        self.grant("负责人")
+        self.change("POST", "tasks", **{**self.task, "id": str(uuid4())})
+        self.assertEqual(self.project("负责人")["tasks"], [])
+        self.pid = first
+        with Session(self.engine) as db:
+            db.delete(db.get(DirectoryMember, self.ids["负责人"]))
+            db.commit()
+        self.call("GET", task, "负责人", 404)
+        self.call("GET", "research", "负责人", 403)
+        self.change("POST", "tasks", "负责人", 403, **{**self.task, "id": str(uuid4())})
+
+    def test_legacy_links_keep_source_permissions_and_disappear_on_withdrawal(self):
+        self.grant("负责人", "manage")
+        personal = {k: v for k, v in self.task.items() if k != "assignee_id"}
+        self.call("POST", "tasks", expected=201, json=personal)
+        link = dict(task_id=self.task["id"], owner_id=self.ids["队长"], task_version=1)
+        self.change("POST", "links", expected=404, **link)
+        edit = {k: v for k, v in self.task.items() if k != "id"}
+        task = f"tasks/{self.task['id']}"
+        self.call("PUT", task, json=dict(**edit, version=1, done=False))
+        self.change("POST", "links", expected=409, **link)
+        link["task_version"] = 2
+        self.change("POST", "links", "负责人", 404, **link)
+        self.change("POST", "links", **link)
+        self.assertEqual(self.project("负责人")["tasks"], [])
+        self.assertEqual(self.project("队员")["task_count"], 1)
+        self.change("POST", "vehicles", code="03")
+        car = self.project()["vehicles"][0]["id"]
+        self.change("POST", "links", vehicle_ids=[car], **link)
+        self.assertEqual(self.project("组长")["tasks"][0]["vehicle_ids"], [car])
+        edit["assignee_id"] = None
+        self.call("PUT", task, json=dict(**edit, version=2, done=False))
+        self.assertEqual(self.project()["task_count"], 0)
+        self.assertEqual(len(self.call("GET", "tasks")), 1)

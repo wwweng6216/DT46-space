@@ -25,8 +25,18 @@ class Settings(BaseSettings):
     FEISHU_APP_SECRET: str = Field(default="", repr=False)
     FEISHU_TENANT_KEY: str = ""
     FEISHU_NOTIFICATIONS_ENABLED: bool = False
+    FEISHU_DIGESTS_ENABLED: bool = False
+    FEISHU_CARD_ACTIONS_ENABLED: bool = False
+    FEISHU_VERIFICATION_TOKEN: str = Field(default="", repr=False)
+    FEISHU_ENCRYPT_KEY: str = Field(default="", repr=False)
     FEISHU_DIRECTORY_SYNC_MINUTES: int = Field(default=0, ge=0)
     FEISHU_REDIRECT_URI: str = "http://127.0.0.1:5173/login/callback"   # * 表示用户跳转到的页面地址（即注册的域名）
+
+    @property
+    def card_actions_enabled(self) -> bool:
+        return self.FEISHU_CARD_ACTIONS_ENABLED and all(value.strip() for value in (
+            self.FEISHU_APP_ID, self.FEISHU_TENANT_KEY, self.FEISHU_VERIFICATION_TOKEN, self.FEISHU_ENCRYPT_KEY,
+        ))
 
     @model_validator(mode="after")
     def check_secret(self):

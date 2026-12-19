@@ -126,6 +126,7 @@ def next_stage(db, kind, current, before, user):
             raise HTTPException(409, "请在跨组需求中统一验收。")
     transitions = {
         ("todo", "start"): "doing",
+        ("todo", "submit"): "review" if before.assignee_id else "done",
         ("doing", "submit"): "review" if before.assignee_id else "done",
         ("review", "approve"): "done",
         ("review", "return"): "doing",
@@ -147,6 +148,44 @@ def read_attachment(file):
         if not content or not filename or len(filename) > 180 or not filename.isprintable():
             raise HTTPException(422, "请检查文件名和文件内容。")
     return filename, content
+
+
+def post_entry(db: Session, user: User, owner_id: int, task_id: UUID, *, kind: Action,
+               version: int, request_id: UUID, text: str, file: UploadFile | None = None) -> TaskView:
+    text = text.strip()
+    filename, content = read_attachment(file)
+    if kind in ("comment", "submit", "return") and not (text or content):
+        raise HTTPException(422, "请填写说明或添加附件。")
+
+    before = require_task(db, user, owner_id, task_id)
+    previous = db.get(TaskEntry, request_id)
+    if previous:
+        if (previous.author_id, previous.task_sequence, previous.kind, previous.text, previous.filename,
+            previous.content) != (user.id, before.sequence, kind, text, filename, content):
+            raise HTTPException(409, "提交编号重复，请重新提交。")
+        return visible_tasks(db, user, before.sequence)[0]
+    task = db.get(Task, before.sequence)
+    if version != task.version:
+        raise HTTPException(409, "任务已变更，请重新打开后再提交。")
+    progress = db.get(TaskProgress, task.sequence)
+    stage = next_stage(db, kind, task_stage(task, progress), before, user)
+    if kind != "comment":
+        if not progress:
+            progress = TaskProgress(task_sequence=task.sequence)
+            db.add(progress)
+        task.done = stage == "done"
+        progress.stage = "todo" if task.done else stage
+        task.version += 1
+        if stage in ("review", "done"):
+            cancel_notices(db, task.sequence)
+    db.add(TaskEntry(id=request_id, task_sequence=task.sequence, author_id=user.id,
+                     assignee_id=before.assignee_id, kind=kind, text=text, filename=filename, content=content))
+    after = task_snapshot(db, Task.sequence == task.sequence)
+    action = "完成了任务" if kind == "submit" and task.done else LABELS[kind]
+    record_task_changes(db, user, before, after, action=action, entry_id=request_id)
+    result = visible_tasks(db, user, task.sequence)[0]
+    db.commit()
+    return result
 
 
 def collaboration_router(session, current_user):
@@ -179,39 +218,7 @@ def collaboration_router(session, current_user):
              version: Annotated[int, Form(ge=1)], request_id: Annotated[UUID, Form()],
              text: Annotated[str, Form(max_length=4000)] = "", file: UploadFile | None = None,
              user: User = Depends(current_user), db: Session = Depends(session)):
-        text = text.strip()
-        filename, content = read_attachment(file)
-        if kind in ("comment", "submit", "return") and not (text or content):
-            raise HTTPException(422, "请填写说明或添加附件。")
-
-        before = require_task(db, user, owner_id, task_id)
-        previous = db.get(TaskEntry, request_id)
-        if previous:
-            if (previous.author_id, previous.task_sequence, previous.kind, previous.text, previous.filename,
-                previous.content) != (user.id, before.sequence, kind, text, filename, content):
-                raise HTTPException(409, "提交编号重复，请重新提交。")
-            return visible_tasks(db, user, before.sequence)[0]
-        task = db.get(Task, before.sequence)
-        if version != task.version:
-            raise HTTPException(409, "任务已变更，请重新打开后再提交。")
-        progress = db.get(TaskProgress, task.sequence)
-        stage = next_stage(db, kind, task_stage(task, progress), before, user)
-        if kind != "comment":
-            if not progress:
-                progress = TaskProgress(task_sequence=task.sequence)
-                db.add(progress)
-            task.done = stage == "done"
-            progress.stage = "todo" if task.done else stage
-            task.version += 1
-            if stage in ("review", "done"):
-                cancel_notices(db, task.sequence)
-        db.add(TaskEntry(id=request_id, task_sequence=task.sequence, author_id=user.id,
-                         assignee_id=before.assignee_id, kind=kind, text=text, filename=filename, content=content))
-        after = task_snapshot(db, Task.sequence == task.sequence)
-        action = "完成了任务" if kind == "submit" and task.done else LABELS[kind]
-        record_task_changes(db, user, before, after, action=action, entry_id=request_id)
-        result = visible_tasks(db, user, task.sequence)[0]
-        db.commit()
-        return result
+        return post_entry(db, user, owner_id, task_id, kind=kind, version=version,
+                          request_id=request_id, text=text, file=file)
 
     return router

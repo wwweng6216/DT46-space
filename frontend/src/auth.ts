@@ -38,10 +38,29 @@ export function authorizationUrl(id: string, origin: string, state: string) {
 }
 
 export function taskDestination(task: string | null) {
-  const valid = /^(me|expense|[1-9]\d*)\/([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})$/
+  if (task === 'research/risks') return '/research?view=risks'
+  if (task === 'research/portfolio') return '/research?view=portfolio'
+  if (task === 'research/weekly') return '/research?view=weekly'
+  const weekly = task?.match(/^research\/weekly\/(\d{4}-\d{2}-\d{2})$/)
+  if (weekly) return '/research?view=weekly&week=' + weekly[1]
+  const valid = /^(submit\/)?(me|expense|[1-9]\d*)\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/
   const match = task?.match(valid)
   if (!match) return '/'
-  return match[1] === 'expense' ? '/expenses?expense=' + match[2] : '/tasks?task=' + task
+  const [, submit, owner, id] = match
+  if (owner === 'expense') return submit ? '/' : '/expenses?expense=' + id
+  return '/tasks?task=' + owner + '/' + id + (submit ? '&action=submit' : '')
+}
+
+export function cardTarget(path: string, params: URLSearchParams) {
+  if (path === '/expenses') return 'expense/' + params.get('expense')
+  if (path === '/research') {
+    const view = params.get('view')
+    const week = view === 'weekly' && params.get('week')
+    return 'research/' + view + (week ? '/' + week : '')
+  }
+  if (path !== '/tasks') return null
+  const task = params.get('task')
+  return params.get('action') === 'submit' ? 'submit/' + task : task
 }
 
 export function signIn(task: string | null) {

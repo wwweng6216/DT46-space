@@ -391,7 +391,7 @@ class ServerTests(unittest.TestCase):
             path = f"/api/tasks/{owner}/{task['id']}/entries"
             self.assertEqual(client.get(path, headers=other).status_code, 404)
             self.assertEqual(self.entry(client, other, owner, "comment", 1, "越权").status_code, 404)
-            self.assertEqual(self.entry(client, member, owner, "submit", 1, "提前提交").status_code, 409)
+            self.assertEqual(self.entry(client, member, owner, "submit", 1).status_code, 422)
             self.assertEqual(self.entry(client, member, owner, "start", 1).json()["stage"], "doing")
             self.assertEqual(self.entry(client, member, owner, "submit", 2).status_code, 422)
             key = uuid4()
