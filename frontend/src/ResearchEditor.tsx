@@ -7,6 +7,7 @@ import { Modal } from './components/ui/dialog'
 import { flattenGroups } from './groups'
 import { day, priorities, type Task } from './workspace'
 import type { LinkedTask, Member, Milestone, Project, Vehicle } from './Research'
+import type { TrashedProject } from './useResearch'
 
 export const permissions = { coordinate: '协调', dispatch: '派发', manage: '项目管理' }
 export const statuses = { pending: '待验证', blocked: '受阻', retest: '待复测', ready: '可上场' }
@@ -14,6 +15,8 @@ export const statuses = { pending: '待验证', blocked: '受阻', retest: '待�
 export type Editor =
   | { kind: 'season' }
   | { kind: 'project'; season: { id: number; name: string } }
+  | { kind: 'rename' | 'remove'; project: Project }
+  | { kind: 'restore'; item: TrashedProject }
   | { kind: 'vehicle'; project: Project }
   | { kind: 'status'; project: Project; vehicle: Vehicle }
   | { kind: 'member'; project: Project; member?: Member }
@@ -23,6 +26,7 @@ export type Editor =
 
 const titles = {
   season: '新建赛季', project: '新建兵种项目', vehicle: '添加实体车', status: '更新车况',
+  rename: '修改兵种项目', remove: '删除兵种项目', restore: '恢复兵种项目',
   member: '项目成员授权', milestone: '项目里程碑', assign: '派发任务', link: '关联任务',
 }
 
@@ -33,12 +37,20 @@ function writeRequest(editor: Editor, fields: FormData, requestId: string, task?
   if (editor.kind === 'project') return {
     method: 'post', url: '/research/projects', data: { name, season_id: editor.season.id },
   }
+  if (editor.kind === 'restore') return {
+    method: 'post', url: '/research/projects/' + editor.item.id + '/restore', data: { version: editor.item.version },
+  }
   const { project } = editor
-  const write = (method: 'post' | 'put', path: string, data: object) => ({
+  const write = (method: 'post' | 'put' | 'delete', path: string, data: object) => ({
     method, url: '/research/projects/' + project.id + path, data: { ...data, version: project.version },
   })
   const vehicle_ids = fields.getAll('vehicles').map(Number)
   switch (editor.kind) {
+    case 'rename':
+      if (!name) throw new Error('请输入兵种名称。')
+      return write('put', '', { name })
+    case 'remove':
+      return write('delete', '', {})
     case 'vehicle':
       return write('post', '/vehicles', { code: field('code') })
     case 'status':
@@ -150,10 +162,10 @@ type Props = {
   user: Profile
   roster: Profile[]
   close: () => void
-  onCreated: (season: number) => void
+  onSeason: (season: number) => void
 }
 
-export function ResearchEditor({ editor, user, roster, close, onCreated }: Props) {
+export function ResearchEditor({ editor, user, roster, close, onSeason }: Props) {
   const token = useAuth(state => state.token)
   const headers = { Authorization: 'Bearer ' + token }
   const client = useQueryClient()
@@ -180,15 +192,18 @@ export function ResearchEditor({ editor, user, roster, close, onCreated }: Props
       ...writeRequest(editor, fields, requestId, selected), headers,
     })).data,
     async onSuccess(result) {
-      await client.invalidateQueries({ queryKey: ['research', user.id] })
-      if (editor.kind === 'season') onCreated(result.id)
+      await client.invalidateQueries({ queryKey: ['research', user.id], exact: editor.kind === 'remove' })
+      if (editor.kind === 'season') onSeason(result.id)
+      if (editor.kind === 'remove') onSeason(editor.project.season_id)
+      if (editor.kind === 'restore') onSeason(editor.item.season_id)
+      if (editor.kind === 'rename') void client.invalidateQueries({ queryKey: ['requests', user.id] })
       if (editor.kind === 'assign' || editor.kind === 'link' || editor.kind === 'member') {
         for (const key of ['tasks', 'board', 'feed']) void client.invalidateQueries({ queryKey: [key, user.id] })
       }
       close()
     },
     onError() {
-      void client.invalidateQueries({ queryKey: ['research', user.id] })
+      void client.invalidateQueries({ queryKey: ['research', user.id], exact: true })
     },
   })
   const busy = save.isPending
@@ -200,13 +215,21 @@ export function ResearchEditor({ editor, user, roster, close, onCreated }: Props
         if (!busy) save.mutate(new FormData(event.currentTarget))
       }}>
         <fieldset className="grid min-w-0 gap-4" disabled={busy}>
-          {project && <p className="text-sm break-all text-slate-500">
+          {project && editor.kind !== 'rename' && editor.kind !== 'remove' && <p className="text-sm break-all text-slate-500">
             {project.name}{editor.kind === 'status' && ' · ' + editor.vehicle.code}
           </p>}
           {editor.kind === 'season' && <label>赛季名称<input name="name" required maxLength={80} placeholder="例如 2027 赛季" /></label>}
           {editor.kind === 'project' && <label>兵种名称 · {editor.season.name}
             <input name="name" required maxLength={80} placeholder="例如 全向步兵" />
           </label>}
+          {editor.kind === 'rename' && <label>兵种名称
+            <input name="name" required maxLength={80} defaultValue={editor.project.name} />
+          </label>}
+          {editor.kind === 'remove' && <>
+            <p>将「{editor.project.name}」移入回收站？</p>
+            <p className="text-sm text-slate-500">项目会从兵种列表和风险提醒中隐藏。成员、车辆、任务、联调和跨组需求记录都会保留，可在本赛季的回收站恢复。</p>
+          </>}
+          {editor.kind === 'restore' && <p>恢复「{editor.item.name}」及原有成员权限和关联记录？</p>}
           {editor.kind === 'vehicle' && <label>实体车编号<input name="code" required maxLength={40} placeholder="例如 3 号车" /></label>}
           {editor.kind === 'status' && <StatusFields vehicle={editor.vehicle} members={editor.project.members} />}
           {editor.kind === 'member' && <MemberFields member={editor.member} lead={editor.project.members.find(item => item.lead)}
@@ -244,7 +267,10 @@ export function ResearchEditor({ editor, user, roster, close, onCreated }: Props
         {save.error && <p role="alert" className="text-red-600">{invalid ? '请检查名称、日期及必填项。' : errorMessage(save.error)}</p>}
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" disabled={busy} onClick={close}>取消</Button>
-          <Button disabled={busy || (editor.kind === 'link' && !selected)}>{busy ? '保存中…' : '保存'}</Button>
+          <Button disabled={busy || (editor.kind === 'link' && !selected)}
+            className={editor.kind === 'remove' ? 'bg-red-600 hover:bg-red-700' : undefined}>
+            {busy ? '处理中…' : editor.kind === 'remove' ? '移入回收站' : editor.kind === 'restore' ? '确认恢复' : '保存'}
+          </Button>
         </div>
       </form>
     </Modal>

@@ -134,7 +134,7 @@ def migrate_task_scopes(connection):
 
 def managed_sequences(db, user, *, project_access=True):
     from app.modules.requests import RequestPart
-    from app.modules.research import ProjectMember, ProjectTask
+    from app.modules.research import ProjectMember, ProjectTask, ProjectTrash
 
     assigned = select(Assignment.task_sequence)
     if user.role == "captain":
@@ -147,6 +147,7 @@ def managed_sequences(db, user, *, project_access=True):
     if project_access:
         # 关联旧任务只补充项目索引，不能扩大原任务的权限。
         managed = select(ProjectMember.project_id).where(
+            ProjectMember.project_id.not_in(select(ProjectTrash.project_id)),
             ProjectMember.user_id == user.id, ProjectMember.access == "manage",
             ProjectMember.user_id.in_(select(DirectoryMember.user_id)),
         )

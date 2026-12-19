@@ -17,6 +17,14 @@
 .research-heading h2 a { display: inline-flex; align-items: center; gap: 4px; }
 .research-heading h2 a:hover { color: var(--focus); }
 .research-heading h2 svg { color: var(--muted); flex-shrink: 0; }
+.project-owner, .project-controls, .project-trash-link { display: flex; align-items: center; }
+.project-owner { flex-wrap: wrap; gap: 0 10px; }
+.project-controls, .project-trash-link { color: var(--secondary); font-size: 13px; }
+.project-trash-link { gap: 5px; min-height: 38px; }
+.project-trash-link:hover { color: var(--focus); }
+.project-controls button { min-height: 32px; padding: 0 8px; border-radius: 6px; }
+.project-controls button:hover { background: var(--hover); }
+.project-controls button:last-child:hover { color: var(--danger); }
 .research-heading p, .research-item p { margin-top: 3px; }
 .research-next { color: var(--secondary); text-align: left; }
 .research-next svg { color: var(--focus); }
@@ -85,6 +93,8 @@
   .field-links :is(button, a), .field-links summary { min-height: 38px; line-height: 38px; }
 }
 @media (max-width: 900px) {
+  .project-controls button { min-height: 40px; min-width: 44px; }
+  .project-controls { margin-left: -8px; }
   .project-brief { grid-template-columns: minmax(0, 1fr); gap: 8px; margin-bottom: 12px; }
   .brief-link { padding: 10px 12px; gap: 8px; }
   .brief-link strong { display: inline; font-size: 14px; margin-left: 9px; }

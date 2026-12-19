@@ -37,6 +37,17 @@ class Project(Base):
     version: Mapped[int] = mapped_column(default=1)
 
 
+class ProjectTrash(Base):
+    __tablename__ = "project_trash"
+
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), primary_key=True)
+    deleted_at: Mapped[int]
+
+
+def active_projects():
+    return Project.id.not_in(select(ProjectTrash.project_id))
+
+
 class ProjectMember(Base):
     __tablename__ = "project_members"
 
@@ -121,6 +132,10 @@ class ProjectChange(ResearchInput):
     version: Id
 
 
+class ProjectRename(ProjectChange):
+    name: Name
+
+
 class MemberChange(ProjectChange):
     access: Access | None
     lead: StrictBool = False
@@ -163,7 +178,7 @@ class Dispatch(TaskScopeChange):
 
 def get_project(db, user, project_id):
     project = db.scalar(select(Project).join(Season).where(
-        Project.id == project_id, Season.tenant_key == user.tenant_key,
+        Project.id == project_id, Season.tenant_key == user.tenant_key, active_projects(),
     ))
     if project is None:
         raise HTTPException(404, "项目不存在。")
@@ -239,9 +254,17 @@ def overview(db, user):
     require_team(db, user)
     seasons = db.scalars(select(Season).filter_by(tenant_key=user.tenant_key).order_by(Season.id.desc()))
     result = dict(seasons=[dict(id=s.id, name=s.name) for s in seasons])
+    if user.role == "captain":
+        trash = (select(Project, ProjectTrash.deleted_at).join(Season).join(ProjectTrash)
+                 .where(Season.tenant_key == user.tenant_key)
+                 .order_by(ProjectTrash.deleted_at.desc(), Project.id.desc()))
+        result["trash"] = [
+            dict(id=p.id, season_id=p.season_id, name=p.name, version=p.version, deleted_at=deleted_at)
+            for p, deleted_at in db.execute(trash)
+        ]
     projects = {}
     for p in db.scalars(select(Project).join(Season).where(
-        Season.tenant_key == user.tenant_key,
+        Season.tenant_key == user.tenant_key, active_projects(),
     ).order_by(Project.id.desc())):
         projects[p.id] = dict(id=p.id, season_id=p.season_id, name=p.name, version=p.version,
                               access="manage" if user.role == "captain" else None, members=[], vehicles=[],
@@ -322,8 +345,43 @@ def research_router(session, current_user, notifications_enabled):
             raise HTTPException(404, "赛季不存在。")
         created = db.scalar(insert(Project).values(**body.model_dump()).on_conflict_do_nothing().returning(Project))
         if not created:
-            raise HTTPException(409, "该赛季已有同名项目。")
+            raise HTTPException(409, "该赛季已有同名项目，请检查项目列表和回收站。")
         return finish(db, user, created, "创建项目", season.name)
+
+    @router.put("/projects/{project_id}")
+    def rename(project_id: Id, body: ProjectRename, user: User = Depends(current_user), db: Session = Depends(session)):
+        from app.modules.requests import CooperationRequest
+
+        require_captain(user)
+        item = change_project(db, user, project_id, body)
+        if db.scalar(select(Project.id).where(Project.season_id == item.season_id,
+                                              Project.name == body.name, Project.id != project_id)):
+            raise HTTPException(409, "该赛季已有同名项目，请检查项目列表和回收站。")
+        previous = item.name
+        item.name = body.name
+        db.execute(update(CooperationRequest).where(
+            CooperationRequest.tenant_key == user.tenant_key, CooperationRequest.origin_id == f"project:{project_id}",
+        ).values(origin_name=body.name))
+        return finish(db, user, item, "修改项目名称", f"原名称：{previous}")
+
+    @router.delete("/projects/{project_id}")
+    def remove(project_id: Id, body: ProjectChange, user: User = Depends(current_user), db: Session = Depends(session)):
+        require_captain(user)
+        item = change_project(db, user, project_id, body)
+        db.add(ProjectTrash(project_id=project_id, deleted_at=int(time() * 1000)))
+        return finish(db, user, item, "项目移入回收站")
+
+    @router.post("/projects/{project_id}/restore")
+    def restore(project_id: Id, body: ProjectChange, user: User = Depends(current_user), db: Session = Depends(session)):
+        require_captain(user)
+        item = db.scalar(select(Project).join(Season).join(ProjectTrash).where(
+            Project.id == project_id, Season.tenant_key == user.tenant_key,
+        ))
+        if not item:
+            raise HTTPException(404, "回收站中没有该项目。")
+        advance_version(item, body)
+        db.delete(db.get(ProjectTrash, project_id))
+        return finish(db, user, item, "恢复项目")
 
     @router.put("/projects/{project_id}/members/{user_id}")
     def membership(project_id: Id, user_id: Id, body: MemberChange,

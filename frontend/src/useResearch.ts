@@ -2,7 +2,8 @@ import { useQuery } from '@tanstack/react-query'
 import { api, useAuth } from './auth'
 import type { Project } from './Research'
 
-type Overview = { seasons: { id: number; name: string }[]; projects: Project[] }
+export type TrashedProject = Pick<Project, 'id' | 'name' | 'season_id' | 'version'> & { deleted_at: number }
+type Overview = { seasons: { id: number; name: string }[]; projects: Project[]; trash?: TrashedProject[] }
 
 export function useResearch(userId: number, refresh = true) {
   const token = useAuth(state => state.token)

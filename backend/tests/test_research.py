@@ -65,6 +65,44 @@ class ResearchTests(unittest.TestCase):
     def grant(self, name, access="coordinate", **kwargs):
         return self.change("PUT", f"members/{self.ids[name]}", access=access, **kwargs)
 
+    def test_project_trash_preserves_links_and_checks_access_and_version(self):
+        self.grant("负责人", "manage", lead=True)
+        self.grant("队员")
+        self.change("POST", "vehicles", code="03")
+        car = self.project()["vehicles"][0]["id"]
+        self.change("POST", "tasks", vehicle_ids=[car], **self.task)
+        self.change("POST", "milestones", name="首测", planned="2027-01-10")
+        self.change("POST", "sessions", vehicle_ids=[car], participant_ids=[self.ids["队员"]],
+                    items="测试", starts_at=1799000000000, document_url="")
+        path = f"research/projects/{self.pid}"
+        old = self.project()
+        name = dict(name="  步兵 A  ", version=old["version"])
+        self.call("PUT", path, "负责人", 403, json=name)
+        self.call("PUT", path, json=name)
+        project = self.project()
+        self.assertEqual(project["name"], "步兵 A")
+        self.call("DELETE", path, expected=409, json=dict(version=old["version"]))
+        change = dict(version=project["version"])
+        self.call("DELETE", path, "负责人", 403, json=change)
+        self.call("DELETE", path, json=change)
+        overview = self.call("GET", "research")
+        self.assertEqual(overview["projects"], [])
+        self.assertNotIn("trash", self.call("GET", "research", "负责人"))
+        item, = overview["trash"]
+        self.assertEqual(item["id"], self.pid)
+        self.call("GET", path + "/field", expected=404)
+        self.call("GET", path + "/plan", expected=404)
+        self.call("PUT", path, expected=404, json=name)
+        self.call("POST", "research/projects", expected=409, json=dict(name=item["name"], season_id=item["season_id"]))
+        self.call("POST", path + "/restore", expected=409, json=change)
+        restore = dict(version=item["version"])
+        self.call("POST", path + "/restore", "负责人", 403, json=restore)
+        self.call("POST", path + "/restore", json=restore)
+        self.call("POST", path + "/restore", expected=404, json=restore)
+        self.assertEqual(self.call("GET", "research")["trash"], [])
+        self.assertEqual(self.project(), {**project, "version": item["version"] + 1})
+        self.assertEqual(self.call("GET", path + "/field?view=sessions")["sessions"][0]["items"], "测试")
+
     def test_project_lead_request_uses_existing_acceptance_workflow(self):
         self.grant("协调员", lead=True)
         self.grant("旁观者")
@@ -75,6 +113,8 @@ class ResearchTests(unittest.TestCase):
         item = self.call("POST", "requests", "协调员", 201, data=fields)
         self.assertEqual(item["origin_name"], "全向步兵")
         path = f"requests/{item['id']}/actions"
+        self.call("PUT", f"research/projects/{self.pid}", json=dict(name="步兵 B", version=self.project()["version"]))
+        self.assertEqual(self.call("GET", f"requests/{item['id']}")["origin_name"], "步兵 B")
         accepted = self.call("POST", path, "组长", json=dict(
             kind="accept", request_id=str(uuid4()), version=item["version"], target_id=target,
             assignee_id=self.ids["队员"],

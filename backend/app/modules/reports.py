@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.modules.daily import beijing_day
 from app.modules.field import Fault, FaultEvent, FieldSession
 from app.modules.planning import Dependency, plan
-from app.modules.research import Project, ProjectMember, ProjectTask, Registration, Season, Vehicle, require_team
+from app.modules.research import Project, ProjectMember, ProjectTask, Registration, Season, Vehicle, active_projects, require_team
 from app.modules.tasks import Assignment, Task, TaskEntry, task_views
 from app.modules.users.models import User
 
@@ -20,7 +20,7 @@ def monday(day):
 
 
 def projects_for(db, user):
-    projects = select(Project).join(Season).where(Season.tenant_key == user.tenant_key)
+    projects = select(Project).join(Season).where(active_projects(), Season.tenant_key == user.tenant_key)
     if user.role != "captain":
         projects = projects.join(ProjectMember).where(ProjectMember.user_id == user.id)
     return {p.id: p for p in db.scalars(projects.order_by(Project.id.desc()))}

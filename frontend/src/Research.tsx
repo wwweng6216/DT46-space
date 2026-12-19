@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useResearch } from './useResearch'
 import { sessionSchedule, useField } from './useField'
-import { CalendarClock, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Flag, Layers, Plus, Wrench } from 'lucide-react'
+import { CalendarClock, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Flag, Layers, Plus, RotateCcw, Trash2, Wrench } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { errorMessage, type Profile } from './auth'
 import { Button } from './components/ui/button'
@@ -44,7 +44,6 @@ type Props = { user: Profile; roster: Profile[]; openTask: (ownerId: number, id:
 
 export default function Research({ user, roster, openTask }: Props) {
   const [params, setParams] = useSearchParams()
-  const [selected, select] = useState<number>()
   const [editor, edit] = useState<Editor>()
   const overview = useResearch(user.id)
   if (overview.isError) return <p role="alert">{errorMessage(overview.error)} <button className="text-brand"
@@ -52,34 +51,52 @@ export default function Research({ user, roster, openTask }: Props) {
   if (!overview.data) return <p role="status" className="first-task">正在加载研发项目…</p>
   const { seasons, projects } = overview.data
   const focus = projects.find(item => item.id === Number(params.get('project')))
-  const season = seasons.find(item => item.id === (focus?.season_id ?? selected)) ?? seasons[0]
+  const season = seasons.find(item => item.id === (focus?.season_id ?? Number(params.get('season')))) ?? seasons[0]
   const current = focus ? [focus] : projects.filter(item => item.season_id === season?.id)
   const admin = user.role === 'captain'
+  const trash = overview.data.trash?.filter(item => item.season_id === season?.id) ?? []
+  const recycling = admin && params.has('trash')
+  function showSeason(id: number, trash = false) {
+    const next = new URLSearchParams({ season: String(id) })
+    if (trash) next.set('trash', '1')
+    setParams(next, { replace: true })
+  }
   return (
     <div className="research">
       {season && <div className="board-toolbar">
-        <select aria-label="赛季" value={season.id} onChange={event => {
-          select(Number(event.target.value))
-          if (focus) setParams({})
-        }}>
+        <select aria-label="赛季" value={season.id} onChange={event => showSeason(Number(event.target.value), recycling)}>
           {seasons.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
-        {focus && <button className="text-brand" onClick={() => { select(season.id); setParams({}) }}>显示全部项目</button>}
-        {!focus && admin && <button className="text-brand" onClick={() => edit({ kind: 'season' })}>新建赛季</button>}
-        {!focus && admin && <Button className="ml-auto" onClick={() => edit({ kind: 'project', season })}>
+        {(focus || recycling) && <button className="text-brand" onClick={() => showSeason(season.id)}>显示全部项目</button>}
+        {!focus && !recycling && admin && <button className="text-brand" onClick={() => edit({ kind: 'season' })}>新建赛季</button>}
+        {admin && !recycling && <button className="project-trash-link ml-auto" onClick={() => showSeason(season.id, true)}>
+          <Trash2 size={15} />回收站{trash.length > 0 && ' (' + trash.length + ')'}
+        </button>}
+        {!focus && !recycling && admin && <Button onClick={() => edit({ kind: 'project', season })}>
           <Plus size={16} />新建兵种项目
         </Button>}
       </div>}
-      {!current.length && <section className="panel first-task">
+      {recycling && <section className="research-project panel listing">
+        <h2 className="pt-5 font-semibold">兵种项目回收站</h2>
+        {!trash.length && <p className="research-empty">本赛季暂无已删除项目</p>}
+        {trash.map(item => <div className="research-row research-item" key={item.id}>
+          <div className="min-w-0 flex-1">
+            <strong>{item.name}</strong>
+            <p>{new Date(item.deleted_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })} 移入</p>
+          </div>
+          <Button variant="outline" onClick={() => edit({ kind: 'restore', item })}><RotateCcw size={15} />恢复</Button>
+        </div>)}
+      </section>}
+      {!recycling && !current.length && <section className="panel first-task">
         <Layers />
         <h2 className="font-semibold">{season ? '本赛季暂无兵种项目' : '暂无研发赛季'}</h2>
         {admin && !season && <button onClick={() => edit({ kind: 'season' })}>新建赛季</button>}
       </section>}
-      {current.map(project => <ProjectCard key={project.id + '/' + params.get('tab')} project={project} user={user} edit={edit}
+      {!recycling && current.map(project => <ProjectCard key={project.id + '/' + params.get('tab')} project={project} user={user} edit={edit}
         focused={!!focus} initialTab={focus ? params.get('tab') : null}
         roster={roster} openTask={openTask} />)}
       {editor && <ResearchEditor editor={editor} user={user} roster={roster} close={() => edit(undefined)}
-        onCreated={select} />}
+        onSeason={showSeason} />}
     </div>
   )
 }
@@ -126,7 +143,13 @@ function ProjectCard({ project, user, roster, edit, openTask, initialTab, focuse
           <h2>{focused ? project.name : <Link to={'/research?project=' + project.id}>
             {project.name}<ChevronRight size={17} />
           </Link>}</h2>
-          <p>负责人 · {lead?.name || '暂缺'}</p>
+          <div className="project-owner">
+            <p>负责人 · {lead?.name || '暂缺'}</p>
+            {admin && <div className="project-controls">
+              <button onClick={() => edit({ kind: 'rename', project })}>修改</button>
+              <button onClick={() => edit({ kind: 'remove', project })}>删除</button>
+            </div>}
+          </div>
         </div>
         <button className="research-next" onClick={() => openTab('里程碑')}>
           <Flag size={15} />

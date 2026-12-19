@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.modules.daily import beijing_day
 from app.modules.field import Fault, FaultEvent, FieldSession
-from app.modules.research import Id, Project, ProjectMember, ProjectTask, Registration, Season, member_for, require_team
+from app.modules.research import Id, Project, ProjectMember, ProjectTask, Registration, Season, active_projects, member_for, require_team
 from app.modules.tasks import Assignment, Task, TaskEntry, TaskProgress, managed_sequences
 from app.modules.users.access import scope_ids
 from app.modules.users.models import Department, DepartmentMember, User
@@ -27,7 +27,7 @@ def project_scope(db, user, member):
     # 项目管理者仅查双方当前所在的项目，派发和协调授权不含档案统计。
     joined = select(ProjectMember.project_id).where(ProjectMember.user_id == member.id)
     return select(ProjectMember.project_id).join(Project).join(Season).where(
-        Season.tenant_key == user.tenant_key, ProjectMember.user_id == user.id,
+        active_projects(), Season.tenant_key == user.tenant_key, ProjectMember.user_id == user.id,
         ProjectMember.access == "manage", ProjectMember.project_id.in_(joined),
     )
 
@@ -47,13 +47,13 @@ def sources(db, user, member, projects, shared):
     participants = func.json_each(FieldSession.participant_ids).table_valued("value")
     sessions = (
         select(literal("session"), FieldSession.id, FieldSession.starts_at).join(Project).join(Season)
-        .where(Season.tenant_key == user.tenant_key, FieldSession.result != "",
+        .where(active_projects(), Season.tenant_key == user.tenant_key, FieldSession.result != "",
                select(participants.c.value).where(participants.c.value == member.id).exists())
     )
     retests = (
         select(literal("retest"), FaultEvent.id, FaultEvent.created_at * 1000)
         .join(Fault).join(Registration).join(Project).join(Season)
-        .where(Season.tenant_key == user.tenant_key, FaultEvent.actor_id == member.id,
+        .where(active_projects(), Season.tenant_key == user.tenant_key, FaultEvent.actor_id == member.id,
                FaultEvent.kind.in_(("pass", "fail")))
     )
     if shared:
