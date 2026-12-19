@@ -29,6 +29,8 @@ export type Claim = {
   title: string
   group: string
   cents: number
+  purchase_cents: number | null
+  payment_cents: number | null
   status: keyof typeof statuses
   created_at: string
   reviewer: string | null
@@ -38,6 +40,7 @@ export type Claim = {
   paid_at: string | null
   invoice: boolean
   payment: boolean
+  purchase: boolean
   invoice_fields: InvoiceFields | null
 }
 
@@ -122,10 +125,30 @@ export function useExpenseSummary(user: Profile) {
   })
 }
 
-export function amountInCents(value: string) {
+export function amountInCents(value: string, allowZero = false) {
   if (!/^\d{1,7}(\.\d{1,2})?$/.test(value)) return null
   const [yuan, fraction = ''] = value.split('.')
-  return Number(yuan) * 100 + Number(fraction.padEnd(2, '0')) || null
+  const cents = Number(yuan) * 100 + Number(fraction.padEnd(2, '0'))
+  return cents === 0 && !allowZero ? null : cents
+}
+
+export function receiptPrices(text: string, kind: 'purchase' | 'payment') {
+  const labelled = new Set<string>()
+  const candidates = new Set<string>()
+  for (const raw of text.normalize('NFKC').split('\n')) {
+    const line = raw.replace(/\s/g, '').replace(/(?<=\d),(?=\d{3}(?:\D|$))/g, '')
+    const payment = /实付|实际支付|支付金额|付款金额|实际付款|支付价/.test(line)
+    const purchase = /订单金额|订单总价|商品总价|商品金额|购买价|商品合计/.test(line)
+    if ((payment && kind === 'purchase') || (purchase && kind === 'payment')) continue
+    if (!payment && !purchase && /优惠|红包|运费|折扣|立减|退款|订单号|编号|时间/.test(line)) continue
+    for (const match of line.matchAll(/(?<![\d.,:])([¥]?)(\d{1,7}(?:\.\d{1,2})?)(元?)(?![\d.,:])/g)) {
+      const [, currency, number, unit] = match
+      if (!currency && !unit && !payment && !purchase && !/\.\d{2}$/.test(number)) continue
+      const cents = amountInCents(number, true)
+      if (cents != null) (payment || purchase ? labelled : candidates).add((cents / 100).toFixed(2))
+    }
+  }
+  return [...(labelled.size ? labelled : candidates)].slice(0, 5)
 }
 
 export function expenseTotals(rows: Pick<Claim, 'paid_at' | 'group' | 'cents'>[]) {

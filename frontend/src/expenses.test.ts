@@ -1,10 +1,11 @@
 import { expect, test } from 'vitest'
-import { amountInCents, duplicateInvoices, expenseTotals, invoiceEdit, matchesClaim, type Claim } from './expenses'
+import { amountInCents, duplicateInvoices, expenseTotals, invoiceEdit, matchesClaim, receiptPrices, type Claim } from './expenses'
 
 const claim: Claim = {
   id: 'first', version: 1, applicant_id: 1, applicant: '小林', title: '采购开发板', group: '算法组',
   cents: 10000, status: 'pending', created_at: '2026-12-18 10:20:30', reviewer: null, reviewed_at: null,
-  reason: null, payer: null, paid_at: null, invoice: true, payment: false,
+  reason: null, payer: null, paid_at: null, invoice: true, payment: false, purchase: false,
+  purchase_cents: null, payment_cents: null,
   invoice_fields: {
     number: '00123456', issued_on: null, source: 'pdf', buyer_name: null, buyer_tax_id: null,
     seller_name: '测试电子', seller_tax_id: null, amount_cents: null, tax_cents: null, total_cents: 10000,
@@ -57,6 +58,15 @@ test('报销金额精确到分，拒绝负数、科学计数法与多余小数',
   expect(amountInCents('0.29')).toBe(29)
   expect(amountInCents('123.4')).toBe(12340)
   for (const value of ['0', '-5', '1e5', '1.234', '10000000', '']) expect(amountInCents(value)).toBeNull()
+})
+
+test('截图按标签区分订单与实付，排除订单号、优惠、运费和不完整金额', () => {
+  const text = '订单编号 1234567890123456\n商品总价 ￥1,200.00\n优惠 -¥20.00\n运费 6.00\n实 付 金 额 1 1 8 6 . 0 0 元'
+  expect(receiptPrices(text, 'purchase')).toEqual(['1200.00'])
+  expect(receiptPrices(text, 'payment')).toEqual(['1186.00'])
+  expect(receiptPrices('微信支付\n-158.00\n2026.04.10 19:00', 'payment')).toEqual(['158.00'])
+  expect(receiptPrices('订单号 20261219000000\n￥123.456\n13:59', 'purchase')).toEqual([])
+  expect(receiptPrices('实付 ¥0.00\n支付金额 0元', 'payment')).toEqual(['0.00'])
 })
 
 test('跨月报销按实际打款月和小组汇总，排除尚未支付的金额', () => {

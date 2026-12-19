@@ -761,11 +761,15 @@ class ServerTests(unittest.TestCase):
                 with self.subTest(name=name, size=len(data)):
                     files = {"invoice": (name, data, "application/pdf"), "payment": ("pay.jpg", jpeg, "image/jpeg")}
                     self.assertEqual(client.post("/api/expenses", headers=captain, data=fields, files=files).status_code, 422)
-            files = {"payment": ("pay.jpg", jpeg, "image/jpeg")}
+            files = {"payment": ("pay.jpg", jpeg, "image/jpeg"), "purchase": ("order.jpg", jpeg, "image/jpeg")}
             created = client.post("/api/expenses", headers=captain, data=fields, files=files)
             self.assertEqual(created.status_code, 201)
             path = "/api/expenses/" + fields["id"]
             self.assertEqual(client.get(path + "/payment", headers=captain).content, jpeg)
+            self.assertTrue(created.json()["purchase"])
+            self.assertEqual(client.get(path + "/purchase", headers=captain).content, jpeg)
+            member = self.auth(client, "ou_456")
+            self.assertEqual(client.get(path + "/purchase", headers=member).status_code, 404)
             with closing(sqlite3.connect(self.db)) as db:
                 db.execute("UPDATE expenses SET invoice = payment")
                 db.commit()
@@ -811,10 +815,13 @@ class ServerTests(unittest.TestCase):
             report = client.get("/api/expenses/export", headers=member,
                                 params={"status": "paid", "month": paid["paid_at"][:7], "group": "算法组"})
             book = load_workbook(BytesIO(report.content))
-            self.assertEqual(book.active.max_row, 2)
-            self.assertIn(123.45, [c.value for c in book.active[2]])
-            self.assertEqual(next(c.data_type for c in book.active[2] if c.value == "=采购"), "s")
-            self.assertIn(123.45, [c.value for c in book.worksheets[1][2]])
+            self.assertEqual(book.sheetnames, ["报销统计", "报销明细", "打款汇总"])
+            self.assertEqual(book.active.max_row, 5)
+            self.assertEqual(book.active["B5"].value, "=采购")
+            self.assertEqual(book.active["B5"].data_type, "s")
+            self.assertEqual(book.active["H5"].value, 123.45)
+            self.assertEqual(book["报销明细"]["D2"].data_type, "s")
+            self.assertIn(123.45, [c.value for c in book["打款汇总"][2]])
             client.put(role, headers=captain, json={"enabled": False}).raise_for_status()
             self.assertEqual(client.get(path + "/invoice", headers=member).status_code, 404)
             self.assertEqual(len(client.get("/api/inbox", headers=captain).json()["items"]), 2)
@@ -837,10 +844,57 @@ class ServerTests(unittest.TestCase):
             exported = client.post(path, headers=captain, json=versions)
             exported.raise_for_status()
             book = load_workbook(BytesIO(exported.content))
-            self.assertEqual(book.active.max_row, 2)
-            self.assertEqual(book.active["D2"].value, "采购开发板")
+            self.assertEqual(book.active.max_row, 5)
+            self.assertEqual(book.active["B5"].value, "采购开发板")
+            self.assertEqual(book["报销明细"].max_row, 2)
+            self.assertEqual(book["报销明细"]["D2"].value, "采购开发板")
             client.post("/api/expenses/" + selected["id"], headers=captain, json={"action": "approve"}).raise_for_status()
             self.assertEqual(client.post(path, headers=captain, json=versions).status_code, 409)
+
+    def test_expense_price_comparison_and_independent_statistics(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            member = self.auth(client, "ou_456")
+            export = "/api/expenses/export"
+            empty = load_workbook(BytesIO(client.get(export, headers=captain).content)).active
+            self.assertEqual(empty.max_row, 4)
+            self.assertEqual(empty["A2"].value, 0)
+            for bad in ("-1", "1.2", "1000000000"):
+                self.assertEqual(self.expense(client, member, payment_cents=bad).status_code, 422)
+            fields = {"total": "163", "number": "00123456789012345678", "issued_on": "2026-04-10",
+                      "seller_name": "=公司", "items": [{"name": "电机"}, {"name": "驱动板"}]}
+            claim = self.expense(client, member, payment_cents="15800", purchase_cents="16000",
+                                 invoice_edit=json.dumps(fields)).json()
+            self.assertEqual(claim["payment_cents"], 15800)
+            path = "/api/expenses/" + claim["id"]
+            edit = {"group": "算法组", "title": "采购", "cents": 15000, "version": 1, "purchase_cents": 15900}
+            changed = client.put(path, headers=captain, data=edit).json()
+            self.assertEqual((changed["purchase_cents"], changed["payment_cents"]), (15900, 15800))
+            self.expense(client, member, title="旧单").raise_for_status()
+            book = load_workbook(BytesIO(client.get(export, headers=captain).content))
+            sheet = book.active
+            self.assertEqual(sheet.freeze_panes, "C5")
+            self.assertEqual([c.value for c in sheet[4][2:8]], ["发票价", "支付价", "购买价", "最低价", "差价", "申请金额"])
+            self.assertEqual([c.value for c in sheet[5][2:5]], [None] * 3)
+            self.assertEqual([c.value for c in sheet[6][1:5]], ["电机；驱动板", 163, 158, 159])
+            self.assertEqual(sheet["K6"].value, fields["number"])
+            self.assertEqual(sheet["L6"].data_type, "s")
+            self.assertIn("COUNT(C5:E5)=3", sheet["F5"].value)
+            self.assertIn("MIN(C6:E6)", sheet["F6"].value)
+            self.assertIn("F5:F6", sheet["A2"].value)
+            self.assertIn("G5:G6", sheet["G2"].value)
+            for row in sheet:
+                for cell in row:
+                    if cell.data_type == "f":
+                        self.assertNotIn("!", cell.value)
+            edit.update(version=2, purchase_cents="", payment_cents="0")
+            cleared = client.put(path, headers=member, data=edit).json()
+            self.assertIsNone(cleared["purchase_cents"])
+            self.assertEqual(cleared["payment_cents"], 0)
 
     def test_expense_rejection_private_inbox_and_card_retry(self):
         self.settings.FEISHU_NOTIFICATIONS_ENABLED = True
@@ -1136,7 +1190,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(retried.json()["invoice_fields"]["number"], "12345678")
 
             report = client.get("/api/expenses/export", headers=member)
-            sheet = load_workbook(BytesIO(report.content)).active
+            sheet = load_workbook(BytesIO(report.content))["报销明细"]
             header = [cell.value for cell in sheet[1]]
             self.assertEqual(header[12:19], ["发票号码", "开票日期", "购买方", "销售方", "项目", "单价", "价税合计（元）"])
             rows = {row[3].value: row for row in sheet.iter_rows(min_row=2)}
@@ -1181,7 +1235,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(corrected["items"], lines)
             self.assertIsNone(corrected["buyer_tax_id"])
             self.assertEqual(client.get(path, headers=member).content, original)
-            sheet = load_workbook(BytesIO(client.get("/api/expenses/export", headers=captain).content)).active
+            sheet = load_workbook(BytesIO(client.get("/api/expenses/export", headers=captain).content))["报销明细"]
             self.assertEqual([cell.value for cell in sheet[2][16:25]], [
                 "记事本；黑色中性笔", "；3.00", 203.4, None, before["seller_tax_id"],
                 "10；20", "120.00；60.00", 181, 22.4,
@@ -1223,11 +1277,17 @@ class ServerTests(unittest.TestCase):
             original = client.get(path, headers=captain).content
         with closing(sqlite3.connect(self.db)) as db:
             db.execute("ALTER TABLE expenses DROP COLUMN version")
+            db.execute("ALTER TABLE expenses DROP COLUMN purchase_cents")
+            db.execute("ALTER TABLE expenses DROP COLUMN payment_cents")
+            db.execute("ALTER TABLE expenses DROP COLUMN purchase")
             db.execute("DROP TABLE invoice_records")
             db.commit()
         with self.client() as client:
             old = client.get("/api/expenses", headers=captain).json()[0]
             self.assertEqual(old["version"], 1)
+            self.assertIsNone(old["purchase_cents"])
+            self.assertIsNone(old["payment_cents"])
+            self.assertFalse(old["purchase"])
             self.assertTrue(old["invoice"])
             self.assertIsNone(old["invoice_fields"])
             client.put(path, headers=captain, json={"version": 1, "number": "00000001"}).raise_for_status()
@@ -1267,6 +1327,114 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(response.status_code, 201)
             self.assertIsNone(response.json()["invoice_fields"]["total_cents"])
 
+    def test_preview_and_correct_invoice_before_submission(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            member = self.auth(client, "ou_456")
+            files = {"invoice": ("test.pdf", self.invoice_pdf(), "application/pdf")}
+            with patch("app.modules.invoices.extract_text", return_value=self.legacy_invoice_text):
+                preview = client.post("/api/expenses/invoice-preview", headers=member, files=files)
+                self.assertEqual(preview.status_code, 200)
+                self.assertEqual(preview.json()["total_cents"], 20340)
+                self.assertEqual(client.get("/api/expenses", headers=captain).json(), [])
+                bad = self.expense(client, member, invoice_edit='{"total":"bad"}')
+                self.assertEqual(bad.status_code, 422)
+                created = self.expense(client, member, invoice_edit='{"buyer_name":"修正抬头"}')
+            self.assertEqual(created.status_code, 201)
+            fields = created.json()["invoice_fields"]
+            self.assertEqual(fields["buyer_name"], "修正抬头")
+            self.assertEqual(fields["source"], "manual")
+            self.assertEqual(fields["items"], preview.json()["items"])
+            self.assertEqual(len(client.get("/api/expenses", headers=captain).json()), 1)
+
+    def test_pending_expense_edit_by_applicant_and_finance(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            member = self.auth(client, "ou_456")
+            claim = self.expense(client, member).json()
+            path = "/api/expenses/" + claim["id"]
+            data = {"title": "补充用途", "group": "导航组", "cents": "12300", "version": "1"}
+            foreign = self.expense(client, captain).json()
+            self.assertEqual(client.put("/api/expenses/" + foreign["id"], headers=member, data=data).status_code, 404)
+            original = client.get(path + "/invoice", headers=member).content
+            edited = client.put(path, headers=member, data={**data, "invoice_edit": '{"number":"10002222"}'})
+            self.assertEqual(edited.status_code, 200)
+            self.assertEqual(edited.json()["invoice_fields"]["number"], "10002222")
+            self.assertEqual(edited.json()["group"], "导航组")
+            self.assertEqual(client.get(path + "/invoice", headers=captain).content, original)
+            self.assertEqual(client.put(path, headers=captain, data=data).status_code, 409)
+            self.assertEqual(client.delete(path + "?version=2", headers=member).status_code, 409)
+            with patch("app.modules.invoices.extract_text", return_value=self.invoice_text):
+                result = client.put(path, headers=captain, data={**data, "version": 2, "cents": 4520},
+                                    files={"invoice": ("new.pdf", original, "application/pdf")})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["status"], "pending")
+            self.assertEqual(result.json()["applicant_id"], claim["applicant_id"])
+            self.assertEqual(result.json()["invoice_fields"]["total_cents"], 4520)
+            self.assertEqual(result.json()["cents"], 4520)
+            self.assertEqual(client.post(path, headers=captain, json={"action": "approve", "version": 2}).status_code, 409)
+            client.post(path, headers=captain, json={"action": "approve", "version": 3}).raise_for_status()
+            for actor in [member, captain]:
+                self.assertEqual(client.put(path, headers=actor, data={**data, "version": 4}).status_code, 409)
+            self.assertEqual(client.delete(path + "?version=4", headers=member).status_code, 409)
+            self.assertEqual(client.delete(path + "?version=4", headers=captain).status_code, 404)
+
+    def test_rejected_edits_keep_reason_and_only_applicant_can_delete(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            member = self.auth(client, "ou_456")
+            claim = self.expense(client, member).json()
+            path = "/api/expenses/" + claim["id"]
+            for version in (1, 3):
+                client.post(path, headers=captain, json={
+                    "action": "reject", "reason": "补充用途", "version": version,
+                }).raise_for_status()
+                if version == 1:
+                    client.post(path + "/revise", headers=member, data={
+                        "title": "用途", "group": "算法组", "cents": 1200, "version": 2,
+                    }).raise_for_status()
+            for version, actor in [(4, captain), (5, member)]:
+                edited = client.put(path, headers=actor, data={
+                    "title": "测试用途", "group": "导航组", "cents": 1500, "version": version,
+                })
+                self.assertEqual(edited.status_code, 200)
+                self.assertEqual(edited.json()["status"], "rejected")
+                self.assertEqual(edited.json()["reason"], "补充用途")
+            self.assertEqual(client.delete(path + "?version=6", headers=captain).status_code, 404)
+            self.assertEqual(client.delete(path + "?version=5", headers=member).status_code, 409)
+            inbox = client.get("/api/inbox", headers=member).json()["items"]
+            self.assertEqual(len(inbox), 2)
+            client.put("/api/inbox/" + inbox[0]["id"] + "/complete?completed=true", headers=member).raise_for_status()
+            self.assertEqual(client.delete(path + "?version=6", headers=member).status_code, 204)
+            self.assertEqual(client.get(path + "/invoice", headers=captain).status_code, 404)
+            self.assertEqual(client.get("/api/expenses", headers=member).json(), [])
+            self.assertEqual(client.get("/api/inbox", headers=member).json()["items"], [])
+            with closing(sqlite3.connect(self.db)) as db:
+                for table in ("invoice_records", "expense_notices", "activity_logs", "notifications", "inbox_states"):
+                    self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+                self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
+
+    def test_recognize_legacy_invoice_preserves_original_and_manual_edits(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            self.sync_directory(client, captain).raise_for_status()
+            member = self.auth(client, "ou_456")
+            claim = self.expense(client, member).json()
+            path = "/api/expenses/" + claim["id"]
+            with closing(sqlite3.connect(self.db)) as db:
+                db.execute("DELETE FROM invoice_records")
+                db.commit()
+            with patch("app.modules.invoices.extract_text", return_value=self.invoice_text):
+                result = client.post(path + "/recognize?version=1", headers=member)
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["invoice_fields"]["total_cents"], 4520)
+            self.assertEqual(client.get(path + "/invoice", headers=member).content, self.invoice_pdf())
+            client.put(path + "/invoice", headers=member, json={"version": 2, "number": "123"}).raise_for_status()
+            self.assertEqual(client.post(path + "/recognize?version=3", headers=captain).status_code, 409)
+
     def test_rejected_expense_can_be_revised_by_applicant(self):
         from io import BytesIO
         from PIL import Image
@@ -1283,7 +1451,7 @@ class ServerTests(unittest.TestCase):
             original = client.get(f"/api/expenses/{key}/invoice", headers=member).content
             revise = {"title": "补齐发票后的采购", "group": "算法组", "cents": "20000"}
             path = f"/api/expenses/{key}/revise"
-            # 待审核期间不能修改，财务也不能替别人改。
+            # 重提只用于申请人本人已被驳回的单据。
             self.assertEqual(client.post(path, headers=member, data=revise).status_code, 409)
             client.post(f"/api/expenses/{key}", headers=captain,
                         json={"action": "reject", "reason": "金额与发票不符"}).raise_for_status()
@@ -1414,3 +1582,14 @@ class ServerTests(unittest.TestCase):
             "名称： 惠州学院 名称： 义乌市穗野贸易有限公司",
         ])
 
+    def test_invoice_extraction_reuses_plain_text_and_stops_at_limit(self):
+        from unittest.mock import Mock
+        from app.modules.invoices import MAX_TEXT, extract_text
+
+        with patch("app.modules.invoices.PdfReader") as reader:
+            first, second = Mock(), Mock()
+            first.extract_text.return_value = "票" * (MAX_TEXT + 1)
+            reader.return_value.pages = [first, second]
+            self.assertEqual(extract_text(b"test"), "票" * MAX_TEXT)
+            first.extract_text.assert_called_once()
+            second.extract_text.assert_not_called()
