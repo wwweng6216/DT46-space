@@ -96,7 +96,7 @@ def risks(db, user):
         if pid not in managers and (fault.owner_id != user.id or fault.status != "open"):
             continue
         entries.append(dict(project_id=pid, project=projects[pid].name, kind="fault", id=fault.id,
-                            title=f"{code} · {fault.description}", owner_id=fault.owner_id,
+                            title=f"{code} · {fault.description}" if code else fault.description, owner_id=fault.owner_id,
                             reason="待复测" if fault.status == "retest" else "关键故障待修复"))
 
     # 和甘特图共用裁剪后的依赖图。只提醒有前置关系且计划受影响的项。

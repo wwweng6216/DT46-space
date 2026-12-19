@@ -11,7 +11,6 @@ const accents = { quick: 'color-0', open: 'late', retest: 'color-2', closed: 'co
 export type RecordInfo = { actor: string; created_at: number; note: string }
 export type Fault = {
   id: number
-  vehicle_id: number
   session_id: number | null
   description: string
   status: keyof typeof states
@@ -26,12 +25,11 @@ export type Session = {
   id: number
   starts_at: number
   participant_ids: number[]
-  vehicle_ids: number[]
   items: string
   document_url: string
   result: string
   actor: string
-  issues: Pick<Fault, 'id' | 'vehicle_id' | 'description' | 'status'>[]
+  issues: Pick<Fault, 'id' | 'description' | 'status'>[]
 }
 type Props = {
   tab: '联调' | '故障' | '车况'
@@ -56,7 +54,6 @@ export default function FieldPanel({ tab, project, user, roster, openTask, edit 
     {query.isFetchingNextPage ? '加载中…' : '加载更多' + tab + '记录'}
   </button>
   const manage = project.access === 'manage'
-  const codes = new Map(project.vehicles.map(vehicle => [vehicle.id, vehicle.code]))
   const names = new Map(roster.map(member => [member.id, member.name]))
   const person = (id: number) => names.get(id) ?? '成员 #' + id
 
@@ -65,7 +62,7 @@ export default function FieldPanel({ tab, project, user, roster, openTask, edit 
     {pages.flatMap(page => page.logs).map((log, index) => <article key={index} className="research-row research-item items-start">
       <span className={'tag ' + colors[log.status]}>{statuses[log.status]}</span>
       <div>
-        <strong>{codes.get(log.vehicle_id)}</strong>{log.owner_id && ' · 负责人 ' + person(log.owner_id)}
+        {log.owner_id && <strong>跟进人 · {person(log.owner_id)}</strong>}
         {log.note && <p className="whitespace-pre-wrap">{log.note}</p>}
         <small>{log.actor} · {time.format(log.created_at)}</small>
       </div>
@@ -77,21 +74,20 @@ export default function FieldPanel({ tab, project, user, roster, openTask, edit 
     const { upcoming, history } = sessionSchedule(pages, Date.now())
     const sessions = [...upcoming, ...history]
     return <>
-      {manage && !!codes.size && <div className="research-actions research-row">
+      {manage && <div className="research-actions research-row">
         <button onClick={() => edit({ kind: 'schedule', version })}><CalendarPlus size={16} />预约联调</button>
       </div>}
-      {!sessions.length && <p className="research-empty">{codes.size ? '暂无联调安排' : '请先登记实体车'}</p>}
+      {!sessions.length && <p className="research-empty">暂无联调安排</p>}
       {sessions.map(session => <article className="research-item field-record" key={session.id}>
         <div className="field-line">
           <strong>{time.format(session.starts_at)}</strong>
-          <span>{session.vehicle_ids.map(id => codes.get(id)).join('、')}</span>
           <small>联调 #{session.id} · {session.actor} 预约</small>
         </div>
         <p>参与人 · {session.participant_ids.map(person).join('、')}</p>
         <div className="field-content">{session.items}</div>
         {session.result && <p className="whitespace-pre-wrap">现场结果 · {session.result}</p>}
         {session.issues.map(fault => <p key={fault.id}>
-          #{fault.id} · {codes.get(fault.vehicle_id)} · {fault.description}（{states[fault.status]}）
+          #{fault.id} · {fault.description}（{states[fault.status]}）
         </p>)}
         <div className="field-line field-links">
           {session.document_url && <a href={session.document_url} target="_blank" rel="noopener noreferrer">
@@ -112,7 +108,6 @@ export default function FieldPanel({ tab, project, user, roster, openTask, edit 
     return <article key={fault.id} className="research-item field-record">
       <div className="field-line">
         <span className={'tag ' + accents[fault.status]}>{states[fault.status]}</span>
-        <strong>{codes.get(fault.vehicle_id)}</strong>
         {fault.severity && <span>{fault.severity === 'critical' ? '关键' : '一般'} · {fault.module}</span>}
         {fault.owner_id && <span>{person(fault.owner_id)}</span>}
         <small>故障 #{fault.id}{fault.session_id && ' · 联调 #' + fault.session_id}</small>

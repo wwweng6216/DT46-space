@@ -1,6 +1,6 @@
 import { useInfiniteQuery } from '@tanstack/react-query'
 import { api, useAuth } from './auth'
-import type { Project, Vehicle } from './Research'
+import type { Project, ProjectCondition } from './Research'
 import type { Fault, RecordInfo, Session } from './FieldPanel'
 
 type FieldData = {
@@ -8,7 +8,7 @@ type FieldData = {
   next: number | null
   faults: Fault[]
   sessions: Session[]
-  logs: (RecordInfo & { vehicle_id: number; status: Vehicle['status']; owner_id: number | null })[]
+  logs: (RecordInfo & { status: ProjectCondition['status']; owner_id: number | null })[]
 }
 
 const views = { '故障': 'faults', '联调': 'sessions', '车况': 'logs' }

@@ -4,10 +4,10 @@ import { api, errorMessage, useAuth, type Profile } from './auth'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
 import type { Fault, Session } from './FieldPanel'
-import type { Project, Vehicle } from './Research'
+import type { Project } from './Research'
 
 export type FieldEdit = { version: number } & (
-  | { kind: 'quick'; vehicle?: Vehicle; session?: Session }
+  | { kind: 'quick'; session?: Session }
   | { kind: 'schedule' }
   | { kind: 'result'; session: Session }
   | { kind: 'ticket' | 'fix' | 'retest'; fault: Fault }
@@ -27,15 +27,14 @@ function request(editor: FieldEdit, fields: FormData) {
   switch (editor.kind) {
     case 'quick':
       return write('/faults', {
-        vehicle_id: Number(text('vehicle')), description: text('description'), session_id: editor.session?.id,
+        description: text('description'), session_id: editor.session?.id,
       })
     case 'schedule': {
-      const vehicle_ids = ids('vehicles')
       const participant_ids = ids('participants')
-      if (!vehicle_ids.length || !participant_ids.length) throw new Error('请至少选择一辆车和一名参与人。')
+      if (!participant_ids.length) throw new Error('请至少选择一名参与人。')
       return write('/sessions', {
         starts_at: Date.parse(text('starts') + '+08:00'), items: text('items'),
-        document_url: text('document'), vehicle_ids, participant_ids,
+        document_url: text('document'), participant_ids,
       })
     }
     case 'result':
@@ -129,9 +128,6 @@ export default function FieldEditor({ editor, project, user, roster, close, save
     message = '请检查必填内容、时间及文档链接。'
   }
   if (conflict) message = canRetry ? '已刷新项目，请核对内容后再次保存。' : '现场记录已更新，请关闭窗口后重新打开。'
-  const vehicles = editor.kind === 'quick' && editor.session
-    ? project.vehicles.filter(vehicle => editor.session?.vehicle_ids.includes(vehicle.id))
-    : project.vehicles
   return <Modal title={titles[editor.kind]} close={() => !busy && close()}>
     <form className="research-editor grid gap-4" onSubmit={event => {
       event.preventDefault()
@@ -141,26 +137,14 @@ export default function FieldEditor({ editor, project, user, roster, close, save
     }}>
       <fieldset className="grid min-w-0 gap-4" disabled={busy}>
         <p className="text-sm text-slate-500">{project.name}
-          {'fault' in editor && ' · ' + vehicles.find(v => v.id === editor.fault.vehicle_id)?.code + ' · ' + editor.fault.description}
+          {'fault' in editor && ' · ' + editor.fault.description}
           {'session' in editor && editor.session && ' · 联调 #' + editor.session.id + ' · ' + editor.session.items}
         </p>
         {editor.kind === 'quick' && <>
-          <label>故障车辆
-            <select name="vehicle" required defaultValue={editor.vehicle?.id ?? (vehicles.length === 1 ? vehicles[0].id : '')}>
-              <option value="">请选择车辆</option>
-              {vehicles.map(vehicle => <option key={vehicle.id} value={vehicle.id}>{vehicle.code}</option>)}
-            </select>
-          </label>
           <label>现场问题<textarea name="description" rows={3} maxLength={2000} required placeholder="例如 急停后右前轮失去响应" /></label>
         </>}
         {editor.kind === 'schedule' && <>
           <label>联调时间（北京时间）<input type="datetime-local" name="starts" required /></label>
-          <fieldset className="flex flex-wrap gap-3">
-            <legend className="mb-2">联调车辆</legend>
-            {vehicles.map(vehicle => <label className="share-choice" key={vehicle.id}>
-              <input type="checkbox" name="vehicles" value={vehicle.id} />{vehicle.code}
-            </label>)}
-          </fieldset>
           <fieldset>
             <legend className="mb-2">参与人</legend>
             <div className="flex max-h-36 flex-wrap gap-3 overflow-auto">

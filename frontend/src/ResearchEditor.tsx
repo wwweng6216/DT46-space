@@ -6,7 +6,7 @@ import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
 import { flattenGroups } from './groups'
 import { day, priorities, type Task } from './workspace'
-import type { LinkedTask, Member, Milestone, Project, Vehicle } from './Research'
+import type { LinkedTask, Member, Milestone, Project, ProjectCondition } from './Research'
 import type { TrashedProject } from './useResearch'
 
 export const permissions = { coordinate: '协调', dispatch: '派发', manage: '项目管理' }
@@ -17,17 +17,21 @@ export type Editor =
   | { kind: 'project'; season: { id: number; name: string } }
   | { kind: 'rename' | 'remove'; project: Project }
   | { kind: 'restore'; item: TrashedProject }
-  | { kind: 'vehicle'; project: Project }
-  | { kind: 'status'; project: Project; vehicle: Vehicle }
+  | { kind: 'purge'; item: TrashedProject; season: string }
+  | { kind: 'status'; project: Project }
   | { kind: 'member'; project: Project; member?: Member }
   | { kind: 'milestone'; project: Project; milestone?: Milestone }
-  | { kind: 'assign'; project: Project; selected?: Vehicle }
-  | { kind: 'link'; project: Project; selected?: Vehicle; link?: LinkedTask }
+  | { kind: 'assign' | 'link'; project: Project }
 
 const titles = {
-  season: '新建赛季', project: '新建兵种项目', vehicle: '添加实体车', status: '更新车况',
+  season: '新建赛季', project: '新建兵种项目', status: '更新车况',
   rename: '修改兵种项目', remove: '删除兵种项目', restore: '恢复兵种项目',
+  purge: '彻底删除兵种项目',
   member: '项目成员授权', milestone: '项目里程碑', assign: '派发任务', link: '关联任务',
+}
+
+const actions: Partial<Record<Editor['kind'], string>> = {
+  remove: '移入回收站', restore: '确认恢复', purge: '确认彻底删除',
 }
 
 function writeRequest(editor: Editor, fields: FormData, requestId: string, task?: LinkedTask) {
@@ -37,24 +41,22 @@ function writeRequest(editor: Editor, fields: FormData, requestId: string, task?
   if (editor.kind === 'project') return {
     method: 'post', url: '/research/projects', data: { name, season_id: editor.season.id },
   }
-  if (editor.kind === 'restore') return {
-    method: 'post', url: '/research/projects/' + editor.item.id + '/restore', data: { version: editor.item.version },
+  if (editor.kind === 'restore' || editor.kind === 'purge') return {
+    method: editor.kind === 'restore' ? 'post' : 'delete', url: '/research/projects/' + editor.item.id + '/' + editor.kind,
+    data: { version: editor.item.version },
   }
   const { project } = editor
   const write = (method: 'post' | 'put' | 'delete', path: string, data: object) => ({
     method, url: '/research/projects/' + project.id + path, data: { ...data, version: project.version },
   })
-  const vehicle_ids = fields.getAll('vehicles').map(Number)
   switch (editor.kind) {
     case 'rename':
       if (!name) throw new Error('请输入兵种名称。')
       return write('put', '', { name })
     case 'remove':
       return write('delete', '', {})
-    case 'vehicle':
-      return write('post', '/vehicles', { code: field('code') })
     case 'status':
-      return write('put', '/vehicles/' + editor.vehicle.id, {
+      return write('put', '/status', {
         status: field('status'), note: field('note'), owner_id: Number(field('owner')) || null,
       })
     case 'member': {
@@ -70,18 +72,18 @@ function writeRequest(editor: Editor, fields: FormData, requestId: string, task?
     case 'assign':
       return write('post', '/tasks', {
         id: requestId, title: name, group: field('group'), assignee_id: Number(field('member')),
-        priority: field('priority'), due: field('due'), vehicle_ids,
+        priority: field('priority'), due: field('due'),
       })
     case 'link':
       if (!task) throw new Error('请选择要关联的任务。')
       return write('post', '/links', {
-        owner_id: task.owner_id, task_id: task.task.id, task_version: task.task.version, vehicle_ids,
+        owner_id: task.owner_id, task_id: task.task.id, task_version: task.task.version,
       })
   }
 }
 
-function StatusFields({ vehicle, members }: { vehicle: Vehicle; members: Member[] }) {
-  const [status, setStatus] = useState<string>(vehicle.status)
+function StatusFields({ condition, members }: { condition: ProjectCondition; members: Member[] }) {
+  const [status, setStatus] = useState<string>(condition.status)
   return <>
     <label>车况
       <select name="status" value={status} onChange={event => setStatus(event.target.value)}>
@@ -90,11 +92,11 @@ function StatusFields({ vehicle, members }: { vehicle: Vehicle; members: Member[
     </label>
     <label>{status === 'blocked' ? '阻塞原因' : status === 'ready' ? '确认依据' : '车况说明'}
       <textarea key={status} name="note" rows={3} maxLength={1000} required={status === 'blocked' || status === 'ready'}
-        defaultValue={status === vehicle.status ? vehicle.note : ''}
+        defaultValue={status === condition.status ? condition.note : ''}
         placeholder={status === 'ready' ? '填写复测记录编号、测试结果或报告链接' : undefined} />
     </label>
-    <label>负责人
-      <select name="owner" defaultValue={vehicle.owner_id ?? ''} required={status === 'blocked'}>
+    <label>车况跟进人
+      <select name="owner" defaultValue={condition.owner_id ?? ''} required={status === 'blocked'}>
         <option value="">暂未指定</option>
         {members.map(member => <option key={member.user_id} value={member.user_id}>{member.name} · #{member.user_id}</option>)}
       </select>
@@ -175,7 +177,7 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
   const memberIds = new Set(project?.members.map(member => member.user_id))
   const history = useQuery({
     queryKey: ['tasks', user.id, 'research-links'],
-    enabled: editor.kind === 'link' && !editor.link,
+    enabled: editor.kind === 'link',
     gcTime: 0,
     queryFn: async ({ signal }) => (await api.get<Task[]>('/tasks', { headers, signal })).data,
   })
@@ -184,9 +186,9 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
   for (const task of history.data ?? []) {
     const owner_id = task.sender_id ?? user.id
     const key = owner_id + '/' + task.id
-    if (task.can_manage && task.assignee_id && !linked.has(key)) candidates.set(key, { task, owner_id, vehicle_ids: [] })
+    if (task.can_manage && task.assignee_id && !linked.has(key)) candidates.set(key, { task, owner_id })
   }
-  const selected = editor.kind === 'link' ? editor.link ?? candidates.get(chosen) : undefined
+  const selected = candidates.get(chosen)
   const save = useMutation({
     mutationFn: async (fields: FormData) => (await api.request<{ id: number }>({
       ...writeRequest(editor, fields, requestId, selected), headers,
@@ -197,7 +199,7 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
       if (editor.kind === 'remove') onSeason(editor.project.season_id)
       if (editor.kind === 'restore') onSeason(editor.item.season_id)
       if (editor.kind === 'rename') void client.invalidateQueries({ queryKey: ['requests', user.id] })
-      if (editor.kind === 'assign' || editor.kind === 'link' || editor.kind === 'member') {
+      if (editor.kind === 'assign' || editor.kind === 'link' || editor.kind === 'member' || editor.kind === 'purge') {
         for (const key of ['tasks', 'board', 'feed']) void client.invalidateQueries({ queryKey: [key, user.id] })
       }
       close()
@@ -207,6 +209,7 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
     },
   })
   const busy = save.isPending
+  const destructive = editor.kind === 'remove' || editor.kind === 'purge'
   const invalid = axios.isAxiosError(save.error) && Array.isArray(save.error.response?.data?.detail)
   return (
     <Modal title={titles[editor.kind]} close={() => !busy && close()}>
@@ -216,7 +219,7 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
       }}>
         <fieldset className="grid min-w-0 gap-4" disabled={busy}>
           {project && editor.kind !== 'rename' && editor.kind !== 'remove' && <p className="text-sm break-all text-slate-500">
-            {project.name}{editor.kind === 'status' && ' · ' + editor.vehicle.code}
+            {project.name}
           </p>}
           {editor.kind === 'season' && <label>赛季名称<input name="name" required maxLength={80} placeholder="例如 2027 赛季" /></label>}
           {editor.kind === 'project' && <label>兵种名称 · {editor.season.name}
@@ -227,11 +230,15 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
           </label>}
           {editor.kind === 'remove' && <>
             <p>将「{editor.project.name}」移入回收站？</p>
-            <p className="text-sm text-slate-500">项目会从兵种列表和风险提醒中隐藏。成员、车辆、任务、联调和跨组需求记录都会保留，可在本赛季的回收站恢复。</p>
+            <p className="text-sm text-slate-500">项目会从兵种列表和风险提醒中隐藏。成员、车况、任务、联调和跨组需求记录都会保留，可在本赛季的回收站恢复。</p>
           </>}
           {editor.kind === 'restore' && <p>恢复「{editor.item.name}」及原有成员权限和关联记录？</p>}
-          {editor.kind === 'vehicle' && <label>实体车编号<input name="code" required maxLength={40} placeholder="例如 3 号车" /></label>}
-          {editor.kind === 'status' && <StatusFields vehicle={editor.vehicle} members={editor.project.members} />}
+          {editor.kind === 'purge' && <>
+            <p>彻底删除「{editor.season} · {editor.item.name}」？</p>
+            <p className="text-sm">项目成员授权、车况、联调、故障、里程碑和计划关联将永久删除，无法恢复。</p>
+            <p className="text-sm text-slate-500">任务和跨组需求会保留。删除后可重新使用该项目名。</p>
+          </>}
+          {editor.kind === 'status' && <StatusFields condition={editor.project.condition} members={editor.project.members} />}
           {editor.kind === 'member' && <MemberFields member={editor.member} lead={editor.project.members.find(item => item.lead)}
             candidates={roster.filter(item => !memberIds.has(item.id))} />}
           {editor.kind === 'milestone' && <>
@@ -241,7 +248,7 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
           </>}
           {editor.kind === 'assign' && <AssignmentFields user={user}
             candidates={roster.filter(item => item.id !== user.id && memberIds.has(item.id) && item.department_ids?.length)} />}
-          {editor.kind === 'link' && (editor.link ? <strong>{editor.link.task.title}</strong> : <>
+          {editor.kind === 'link' && <>
             <label>已有派发任务
               <select required value={selected ? chosen : ''} onChange={event => selectTask(event.target.value)}>
                 <option value="">{history.isLoading ? '正在加载…' : '请选择任务'}</option>
@@ -253,23 +260,14 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
             {history.isError && <p role="alert">{errorMessage(history.error)} <button type="button" className="text-brand"
               onClick={() => history.refetch()}>重试</button></p>}
             {history.isSuccess && !candidates.size && <p>暂无你可管理的其他已派发任务。</p>}
-          </>)}
-          {(editor.kind === 'link' || editor.kind === 'assign') && editor.project.vehicles.length > 0 &&
-            <fieldset className="flex flex-wrap gap-3">
-              <legend className="mb-2">关联实体车（留空表示整个项目）</legend>
-              {editor.project.vehicles.map(vehicle => <label key={vehicle.id} className="share-choice">
-                <input name="vehicles" type="checkbox" value={vehicle.id}
-                  defaultChecked={editor.selected?.id === vehicle.id || selected?.vehicle_ids.includes(vehicle.id)} />
-                {vehicle.code}
-              </label>)}
-            </fieldset>}
+          </>}
         </fieldset>
         {save.error && <p role="alert" className="text-red-600">{invalid ? '请检查名称、日期及必填项。' : errorMessage(save.error)}</p>}
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" disabled={busy} onClick={close}>取消</Button>
           <Button disabled={busy || (editor.kind === 'link' && !selected)}
-            className={editor.kind === 'remove' ? 'bg-red-600 hover:bg-red-700' : undefined}>
-            {busy ? '处理中…' : editor.kind === 'remove' ? '移入回收站' : editor.kind === 'restore' ? '确认恢复' : '保存'}
+            className={destructive ? 'bg-red-600 hover:bg-red-700' : undefined}>
+            {busy ? '处理中…' : actions[editor.kind] ?? '保存'}
           </Button>
         </div>
       </form>

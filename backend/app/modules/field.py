@@ -10,7 +10,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from app.core.database import Base
 from app.modules.research import (
     Id, Name, Project, ProjectChange, ProjectTask, Registration, ResearchInput, Season, VehicleLog,
-    advance_version, change_project, finish, get_project, project_owner, require_team, validate_vehicles,
+    advance_version, change_project, finish, get_project, project_owner, project_registration, require_team, validate_vehicles,
 )
 from app.modules.tasks import Task, task_views
 from app.modules.users.models import DirectoryMember, User
@@ -64,7 +64,7 @@ Detail = Annotated[str, Field(min_length=1, max_length=2000)]
 class SessionPlan(ProjectChange):
     starts_at: int = Field(gt=0, le=253402300799999, strict=True)
     participant_ids: list[Id] = Field(min_length=1)
-    vehicle_ids: list[Id] = Field(min_length=1)
+    vehicle_ids: list[Id] = Field(default_factory=list)
     items: Detail
     document_url: Annotated[HttpUrl, Field(max_length=2048)] | Literal[""] = ""
 
@@ -74,7 +74,7 @@ class SessionResult(ProjectChange):
 
 
 class QuickFault(ProjectChange):
-    vehicle_id: Id
+    vehicle_id: Id | None = None
     session_id: Id | None = None
     description: Detail
 
@@ -258,12 +258,14 @@ def field_router(session, current_user):
         require_team(db, user)
         project = get_project(db, user, project_id)
         advance_version(project, body)
-        validate_vehicles(db, project_id, [body.vehicle_id])
+        if body.vehicle_id is not None:
+            validate_vehicles(db, project_id, [body.vehicle_id])
         if body.session_id is not None:
             plan = get_session(db, project_id, body.session_id)
-            if body.vehicle_id not in plan.vehicle_ids:
+            if body.vehicle_id is not None and body.vehicle_id not in plan.vehicle_ids:
                 raise HTTPException(422, "请选择本次联调的车辆。")
-        fault = Fault(**body.model_dump(exclude={"version"}))
+        registration = body.vehicle_id or project_registration(db, user, project_id)
+        fault = Fault(vehicle_id=registration, session_id=body.session_id, description=body.description)
         db.add(fault)
         db.flush()
         return record_event(db, user, project, fault, "quick", body.description)

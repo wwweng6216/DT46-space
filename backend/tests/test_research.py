@@ -11,7 +11,9 @@ from app.core.config import Settings
 from app.core.database import create_database
 from app.core.security import issue_token
 from app.main import create_app
-from app.modules.research import ProjectTask, Vehicle, VehicleLog
+from app.modules.field import Fault, FaultEvent, FieldSession
+from app.modules.planning import Dependency, TaskStart
+from app.modules.research import Milestone, ProjectMember, ProjectTask, Registration, Vehicle, VehicleLog
 from app.modules.tasks import Task
 from app.modules.users.access import MemberAccess
 from app.modules.users.models import Department, DepartmentMember, DirectoryMember, User
@@ -65,6 +67,35 @@ class ResearchTests(unittest.TestCase):
     def grant(self, name, access="coordinate", **kwargs):
         return self.change("PUT", f"members/{self.ids[name]}", access=access, **kwargs)
 
+    def test_project_operations_without_vehicle_registration(self):
+        self.grant("负责人", "manage")
+        self.grant("队员")
+        self.assertEqual(self.project()["condition"]["status"], "pending")
+        self.change("PUT", "status", "队员", 403, status="ready", note="自测")
+        self.change("PUT", "status", "负责人", status="ready", note="验收通过")
+        self.assertEqual(self.project()["condition"]["note"], "验收通过")
+        self.change("POST", "tasks", **self.task)
+        self.change("POST", "sessions", participant_ids=[self.ids["队员"]], items="首测",
+                    starts_at=1799000000000, document_url="")
+        field = f"research/projects/{self.pid}/field"
+        session, = self.call("GET", field + "?view=sessions")["sessions"]
+        self.change("POST", "faults", "队员", description="无法启动", session_id=session["id"])
+        fault, = self.call("GET", field)["faults"]
+        self.change("PUT", f"faults/{fault['id']}", module="底盘", severity="critical",
+                    owner_id=self.ids["队员"], reproduction="上电")
+        project = self.project()
+        self.assertEqual(project["vehicles"], [])
+        self.assertEqual(project["task_count"], 1)
+        self.assertTrue(project["condition"]["locked"])
+        self.assertEqual(project["condition"]["status"], "blocked")
+        self.change("PUT", "status", expected=409, status="ready", note="覆盖")
+        self.change("POST", f"faults/{fault['id']}/fix", "队员", solution="重新接线")
+        self.assertEqual(self.project()["condition"]["status"], "retest")
+        self.change("POST", f"faults/{fault['id']}/retest", passed=True, evidence="复测通过")
+        self.assertFalse(self.project()["condition"]["locked"])
+        self.change("PUT", "status", status="ready", note="可上场")
+        self.assertEqual(self.call("GET", field + "?view=logs")["logs"][0]["note"], "可上场")
+
     def test_project_trash_preserves_links_and_checks_access_and_version(self):
         self.grant("负责人", "manage", lead=True)
         self.grant("队员")
@@ -102,6 +133,70 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(self.call("GET", "research")["trash"], [])
         self.assertEqual(self.project(), {**project, "version": item["version"] + 1})
         self.assertEqual(self.call("GET", path + "/field?view=sessions")["sessions"][0]["items"], "测试")
+
+    def test_purge_only_removes_trashed_project_records(self):
+        other = self.pid
+        self.change("POST", "vehicles", code="03")
+        self.change("PUT", f"vehicles/{self.project()['vehicles'][0]['id']}", status="ready", note="已检查")
+        unrelated = self.project()
+        self.pid = self.create("2028")
+        self.grant("队员")
+        self.change("POST", "vehicles", code="03")
+        car = self.project()["vehicles"][0]["id"]
+        self.change("PUT", f"vehicles/{car}", status="ready", note="首次联调")
+        self.change("POST", "sessions", vehicle_ids=[car], participant_ids=[self.ids["队员"]],
+                    items="测试", starts_at=1799000000000, document_url="")
+        path = f"research/projects/{self.pid}"
+        session = self.call("GET", path + "/field?view=sessions")["sessions"][0]
+        self.change("POST", "faults", vehicle_id=car, session_id=session["id"], description="掉电")
+        self.change("POST", "tasks", vehicle_ids=[car], **self.task)
+        self.change("POST", "milestones", name="首测", planned="2027-01-10")
+        plan = self.call("GET", path + "/plan")
+        sequence = plan["tasks"][0]["sequence"]
+        self.change("PUT", f"plan/tasks/{sequence}/start", start="2027-01-01")
+        self.change("POST", "plan/dependencies", source=sequence, target=plan["milestones"][0]["id"], kind="milestone")
+        project = self.project()
+        old = dict(version=project["version"])
+        purge = path + "/purge"
+        self.call("DELETE", purge, expected=404, json=old)
+        self.call("DELETE", path, json=old)
+        item, = self.call("GET", "research")["trash"]
+        body = dict(version=item["version"])
+        self.call("DELETE", purge, "队员", 403, json=body)
+        self.call("DELETE", purge, expected=409, json=old)
+        self.call("DELETE", purge, json=body)
+        self.call("DELETE", purge, expected=404, json=body)
+        self.call("POST", path + "/restore", expected=404, json=body)
+        self.assertEqual(self.call("GET", "research")["trash"], [])
+        self.pid = other
+        self.assertEqual(self.project(), unrelated)
+        with Session(self.engine) as db:
+            for model in (ProjectTask, ProjectMember, Fault, FaultEvent, FieldSession, Milestone, Dependency, TaskStart):
+                self.assertIsNone(db.scalar(select(model)), model)
+            for model in (Vehicle, Registration, VehicleLog, Task):
+                self.assertEqual(db.scalar(select(func.count()).select_from(model)), 1, model)
+        self.assertEqual(self.call("GET", "tasks", "队员")[0]["id"], self.task["id"])
+
+    def test_purged_project_request_can_still_be_accepted_after_name_reuse(self):
+        project = self.project()
+        target = self.call("GET", "users/me")["group_tree"][0]["id"]
+        request = self.call("POST", "requests", expected=201, data=dict(
+            id=str(uuid4()), project_id=self.pid, target_ids=[target], title="联调",
+            description="复测", priority="高", due="2027-01-01"))
+        path = f"research/projects/{self.pid}"
+        self.call("DELETE", path, json=dict(version=project["version"]))
+        item, = self.call("GET", "research")["trash"]
+        self.call("DELETE", path + "/purge", json=dict(version=item["version"]))
+        self.pid = self.call("POST", "research/projects", json=dict(
+            name=project["name"], season_id=project["season_id"]))["id"]
+        self.assertNotEqual(self.pid, project["id"])
+        self.call("PUT", f"research/projects/{self.pid}", json=dict(name="新项目", version=1))
+        result = self.call("POST", f"requests/{request['id']}/actions", "组长", json=dict(
+            kind="accept", request_id=str(uuid4()), version=request["version"], target_id=target,
+            assignee_id=self.ids["队员"]))
+        self.assertEqual(result["origin_name"], project["name"])
+        self.assertTrue(result["parts"][0]["task_id"])
+        self.assertEqual(self.project()["task_count"], 0)
 
     def test_project_lead_request_uses_existing_acceptance_workflow(self):
         self.grant("协调员", lead=True)

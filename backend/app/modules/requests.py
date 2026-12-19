@@ -203,7 +203,7 @@ def notify_leaders(db, user, item, part, action):
 
 
 def assign_task(db, user, item, part, assignee_id, notifications_enabled):
-    from app.modules.research import ProjectTask
+    from app.modules.research import Project, ProjectTask
 
     assignee = db.scalar(select(User).join(DirectoryMember).where(
         User.id == assignee_id, User.active, User.tenant_key == user.tenant_key,
@@ -220,7 +220,8 @@ def assign_task(db, user, item, part, assignee_id, notifications_enabled):
     save_assignment(db, task.sequence, item.requester, fields, notifications_enabled)
     if item.origin_id.startswith("project:"):
         project_id = int(item.origin_id.split(":")[1])
-        db.add(ProjectTask(task_sequence=task.sequence, project_id=project_id, dispatched=False, vehicle_ids=[]))
+        if db.get(Project, project_id):
+            db.add(ProjectTask(task_sequence=task.sequence, project_id=project_id, dispatched=False, vehicle_ids=[]))
     record_task_changes(db, user, None, task_snapshot(db, Task.sequence == task.sequence))
 
 

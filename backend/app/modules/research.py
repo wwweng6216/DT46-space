@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
-from sqlalchemy import JSON, ForeignKey, UniqueConstraint, func, select, update
+from sqlalchemy import JSON, ForeignKey, UniqueConstraint, delete, func, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -42,6 +42,12 @@ class ProjectTrash(Base):
 
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), primary_key=True)
     deleted_at: Mapped[int]
+
+
+class RetiredProjectId(Base):
+    __tablename__ = "retired_project_ids"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
 
 
 def active_projects():
@@ -202,6 +208,18 @@ def advance_version(project, body):
     project.version += 1
 
 
+def take_from_trash(db, user, project_id, body):
+    require_captain(user)
+    item = db.scalar(select(Project).join(Season).join(ProjectTrash).where(
+        Project.id == project_id, Season.tenant_key == user.tenant_key,
+    ))
+    if not item:
+        raise HTTPException(404, "回收站中没有该项目。")
+    advance_version(item, body)
+    db.execute(delete(ProjectTrash).where(ProjectTrash.project_id == project_id))
+    return item
+
+
 def change_project(db, user, project_id, body, *, dispatch=False, fault_owner_id=None):
     project = get_project(db, user, project_id)
     if user.role != "captain":
@@ -238,6 +256,21 @@ def project_owner(db, user, project_id, owner_id):
     return owner
 
 
+def project_registration(db, user, project_id):
+    # 旧版车况和故障表必须引用登记记录。空编号保留给项目本身，不参与实体车登记。
+    unit = db.scalar(select(Vehicle).filter_by(tenant_key=user.tenant_key, code=""))
+    if not unit:
+        unit = Vehicle(tenant_key=user.tenant_key, code="")
+        db.add(unit)
+        db.flush()
+    registration = db.scalar(select(Registration).filter_by(project_id=project_id, vehicle_id=unit.id))
+    if not registration:
+        registration = Registration(project_id=project_id, vehicle_id=unit.id)
+        db.add(registration)
+        db.flush()
+    return registration.id
+
+
 def validate_vehicles(db, project_id, ids):
     if not ids:
         return
@@ -246,6 +279,12 @@ def validate_vehicles(db, project_id, ids):
     )).all()
     if len(selected) != len(ids):
         raise HTTPException(422, "请选择本项目中不重复的车辆。")
+
+
+def condition(log=None, actor=None, locked=False):
+    return dict(status=log.status if log else "pending", locked=locked,
+                note=log.note if log else "", owner_id=log.owner_id if log else None,
+                updated_by=actor, updated_at=int(log.created_at * 1000) if log else None)
 
 
 def overview(db, user):
@@ -267,7 +306,7 @@ def overview(db, user):
         Season.tenant_key == user.tenant_key, active_projects(),
     ).order_by(Project.id.desc())):
         projects[p.id] = dict(id=p.id, season_id=p.season_id, name=p.name, version=p.version,
-                              access="manage" if user.role == "captain" else None, members=[], vehicles=[],
+                              access="manage" if user.role == "captain" else None, members=[], vehicles=[], condition=condition(),
                               milestones=[], tasks=[], task_count=0, done_count=0)
     result["projects"] = list(projects.values())
     if not projects:
@@ -292,12 +331,17 @@ def overview(db, user):
         .outerjoin(User, User.id == VehicleLog.actor_id)
         .where(Registration.project_id.in_(projects)).order_by(Vehicle.code)
     )
+    # 兼容旧项目的多车记录：未修复的关键故障优先于待复测，其余采用最新车况。
+    ranks = {}
     for registration, code, log, actor, locked in db.execute(vehicles):
-        projects[registration.project_id]["vehicles"].append(dict(
-            id=registration.id, code=code, status=log.status if log else "pending", locked=locked,
-            note=log.note if log else "", owner_id=log.owner_id if log else None,
-            updated_by=actor, updated_at=int(log.created_at * 1000) if log else None,
-        ))
+        pid = registration.project_id
+        state = condition(log, actor, locked)
+        if code:
+            projects[pid]["vehicles"].append(dict(id=registration.id, code=code, **state))
+        rank = (locked, locked and state["status"] == "blocked", log.id if log else 0)
+        if pid not in ranks or rank > ranks[pid]:
+            ranks[pid] = rank
+            projects[pid]["condition"] = state
     milestones = select(Milestone).where(Milestone.project_id.in_(projects)).order_by(Milestone.planned, Milestone.id)
     for m in db.scalars(milestones):
         projects[m.project_id]["milestones"].append(dict(id=m.id, name=m.name, planned=m.planned, actual=m.actual))
@@ -343,7 +387,11 @@ def research_router(session, current_user, notifications_enabled):
         season = db.get(Season, body.season_id)
         if not season or season.tenant_key != user.tenant_key:
             raise HTTPException(404, "赛季不存在。")
-        created = db.scalar(insert(Project).values(**body.model_dump()).on_conflict_do_nothing().returning(Project))
+        # SQLite 会复用已删除的最大主键。旧链接和保留的跨组需求仍引用原编号。
+        latest = db.scalar(select(func.max(Project.id))) or 0
+        retired = db.scalar(select(func.max(RetiredProjectId.id))) or 0
+        created = db.scalar(insert(Project).values(id=max(latest, retired) + 1, **body.model_dump())
+                            .on_conflict_do_nothing().returning(Project))
         if not created:
             raise HTTPException(409, "该赛季已有同名项目，请检查项目列表和回收站。")
         return finish(db, user, created, "创建项目", season.name)
@@ -373,15 +421,25 @@ def research_router(session, current_user, notifications_enabled):
 
     @router.post("/projects/{project_id}/restore")
     def restore(project_id: Id, body: ProjectChange, user: User = Depends(current_user), db: Session = Depends(session)):
-        require_captain(user)
-        item = db.scalar(select(Project).join(Season).join(ProjectTrash).where(
-            Project.id == project_id, Season.tenant_key == user.tenant_key,
-        ))
-        if not item:
-            raise HTTPException(404, "回收站中没有该项目。")
-        advance_version(item, body)
-        db.delete(db.get(ProjectTrash, project_id))
+        item = take_from_trash(db, user, project_id, body)
         return finish(db, user, item, "恢复项目")
+
+    @router.delete("/projects/{project_id}/purge")
+    def purge(project_id: Id, body: ProjectChange, user: User = Depends(current_user), db: Session = Depends(session)):
+        from app.modules.field import Fault, FaultEvent, FieldSession
+
+        item = take_from_trash(db, user, project_id, body)
+        registrations = select(Registration.id).where(Registration.project_id == project_id)
+        faults = select(Fault.id).where(Fault.vehicle_id.in_(registrations))
+        db.execute(delete(FaultEvent).where(FaultEvent.fault_id.in_(faults)))
+        db.execute(delete(Fault).where(Fault.vehicle_id.in_(registrations)))
+        db.execute(delete(VehicleLog).where(VehicleLog.registration_id.in_(registrations)))
+        # 删除登记和任务关联，保留车辆、任务。计划依赖和开始日期由外键级联清理。
+        for model in (FieldSession, Registration, ProjectTask, Milestone, ProjectMember):
+            db.execute(delete(model).where(model.project_id == project_id))
+        db.add(RetiredProjectId(id=project_id))
+        db.delete(item)
+        return finish(db, user, item, "彻底删除兵种项目")
 
     @router.put("/projects/{project_id}/members/{user_id}")
     def membership(project_id: Id, user_id: Id, body: MemberChange,
@@ -426,6 +484,25 @@ def research_router(session, current_user, notifications_enabled):
         db.add(Registration(project_id=project_id, vehicle_id=vehicle.id))
         return finish(db, user, project, "登记参赛车辆", body.code)
 
+    def record_condition(db, user, project, body, vehicle_id, code=""):
+        if body.status == "blocked" and (not body.note or not body.owner_id):
+            raise HTTPException(422, "请填写阻塞原因并指定负责人。")
+        if body.status == "ready" and not body.note:
+            raise HTTPException(422, "请填写可上场的确认依据。")
+        if body.owner_id is not None:
+            project_owner(db, user, project.id, body.owner_id)
+        db.add(VehicleLog(registration_id=vehicle_id, actor_id=user.id, **body.model_dump(exclude={"version"})))
+        return finish(db, user, project, "记录车况", " · ".join(filter(None, (code, body.status, body.note))))
+
+    @router.put("/projects/{project_id}/status")
+    def status(project_id: Id, body: VehicleChange, user: User = Depends(current_user), db: Session = Depends(session)):
+        from app.modules.field import active_critical_faults
+
+        project = change_project(db, user, project_id, body)
+        if db.scalar(active_critical_faults().join(Registration).where(Registration.project_id == project_id)):
+            raise HTTPException(409, "请先完成本项目所有关键故障的复测。")
+        return record_condition(db, user, project, body, project_registration(db, user, project_id))
+
     @router.put("/projects/{project_id}/vehicles/{vehicle_id}")
     def vehicle(project_id: Id, vehicle_id: Id, body: VehicleChange,
                 user: User = Depends(current_user), db: Session = Depends(session)):
@@ -435,17 +512,12 @@ def research_router(session, current_user, notifications_enabled):
         registration = db.get(Registration, vehicle_id)
         if not registration or registration.project_id != project_id:
             raise HTTPException(404, "本项目中没有该车辆。")
+        code = db.get(Vehicle, registration.vehicle_id).code
+        if not code:
+            raise HTTPException(404, "本项目中没有该车辆。")
         if db.scalar(active_critical_faults().filter_by(vehicle_id=vehicle_id)):
             raise HTTPException(409, "请先完成该车所有关键故障的复测。")
-        if body.status == "blocked" and (not body.note or not body.owner_id):
-            raise HTTPException(422, "请填写阻塞原因并指定负责人。")
-        if body.status == "ready" and not body.note:
-            raise HTTPException(422, "请填写可上场的确认依据。")
-        if body.owner_id is not None:
-            project_owner(db, user, project_id, body.owner_id)
-        db.add(VehicleLog(registration_id=vehicle_id, actor_id=user.id, **body.model_dump(exclude={"version"})))
-        code = db.get(Vehicle, registration.vehicle_id).code
-        return finish(db, user, project, "记录车况", f"{code} · {body.status} · {body.note}")
+        return record_condition(db, user, project, body, vehicle_id, code)
 
     @router.post("/projects/{project_id}/milestones")
     @router.put("/projects/{project_id}/milestones/{milestone_id}")

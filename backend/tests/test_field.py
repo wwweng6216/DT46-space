@@ -41,6 +41,19 @@ class FieldTests(unittest.TestCase):
         self.assertEqual((first["status"], first["locked"]), (status, locked))
         self.assertEqual((second["status"], second["locked"]), ("pending", False))
 
+    def test_project_condition_respects_legacy_faults_across_registrations(self):
+        path = self.report()
+        self.change("PUT", path, **self.ticket)
+        self.change("PUT", f"vehicles/{self.other}", status="ready", note="另一台已通过")
+        self.change("PUT", "status", expected=409, status="ready", note="覆盖")
+        self.assertEqual(self.project()["condition"]["status"], "blocked")
+        self.change("POST", path + "/fix", solution="更换电池")
+        self.assertEqual(self.project()["condition"]["status"], "retest")
+        self.change("POST", path + "/retest", passed=True, evidence="启动成功")
+        self.change("PUT", "status", status="ready", note="整体已通过")
+        self.assertEqual(self.project()["condition"]["note"], "整体已通过")
+        self.assertEqual(len(self.project()["vehicles"]), 2)
+
     def test_critical_failure_reopens_with_history_and_invalidates_previous_confirmation(self):
         vehicle = f"vehicles/{self.car}"
         self.change("PUT", vehicle, "负责人", status="ready", note="首轮通过")
