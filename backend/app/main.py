@@ -24,6 +24,7 @@ from app.modules.portfolio import portfolio_router
 from app.modules.reports import report_router
 from app.modules.requests import request_router
 from app.modules.research import research_router
+from app.modules.task_migration import migrate_tasks
 from app.modules.tasks import TaskScope, migrate_task_scopes, task_router
 from app.modules.users.access import AccessChange, Audit, change_access, grants, migrate_access, scope_ids
 from app.modules.users.directory import sync_directory
@@ -113,8 +114,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 migrate_access(connection)
                 if needs_links:
                     link_previous_entries(connection)
-            if settings.FEISHU_NOTIFICATIONS_ENABLED or settings.FEISHU_DIRECTORY_SYNC_MINUTES:
-                scheduler = start_scheduler(engine, settings)
+                migrate_tasks(connection)
+            scheduler = start_scheduler(engine, settings)
             yield
         finally:
             if scheduler is not None:
@@ -238,13 +239,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(card_router(session, settings))
     app.include_router(portfolio_router(session, current_user))
     app.include_router(report_router(session, current_user))
-    app.include_router(request_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED))
+    app.include_router(request_router(session, current_user))
     app.include_router(expense_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED))
     app.include_router(research_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED))
     app.include_router(field_router(session, current_user))
     app.include_router(planning_router(session, current_user))
     app.include_router(daily_router(session, current_user))
+    app.include_router(collaboration_router(session, current_user))
     app.include_router(task_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED, record_task_changes))
     app.include_router(inbox_router(session, current_user))
-    app.include_router(collaboration_router(session, current_user))
     return app

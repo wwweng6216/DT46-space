@@ -12,7 +12,7 @@ from app.modules.daily import beijing_day
 from app.modules.digests import DigestNotice, claim_digest, enqueue_digests
 from app.modules.reports import monday
 from app.modules.users.models import DirectoryMember
-from app.scheduler import dispatch, start_scheduler
+from app.scheduler import dispatch, enqueue_due, start_scheduler
 
 if __package__:
     from . import test_portfolio
@@ -149,10 +149,11 @@ class ReportTests(unittest.TestCase):
         self.grant("负责人", None)
         self.assertIsNone(self.claim(self.notice("weekly", "负责人")))
 
-    def test_schedule_replaces_individual_due_reminders_only_when_enabled(self):
+    def test_digest_schedule_keeps_individual_due_reminders(self):
         with patch("app.scheduler.BackgroundScheduler") as scheduler:
             start_scheduler(None, self.settings)
             jobs = scheduler.return_value.add_job.call_args_list
             self.assertEqual({job.kwargs["args"][-1] for job in jobs if job.args[0] == enqueue_digests},
                              {"daily", "weekly", "risks"})
-            self.assertEqual(len(jobs), 4)
+            self.assertEqual(sum(job.args[0] == enqueue_due for job in jobs), 1)
+            self.assertEqual(len(jobs), 5)

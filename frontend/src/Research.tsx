@@ -1,15 +1,18 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useResearch } from './useResearch'
 import { sessionSchedule, useField } from './useField'
-import { CalendarClock, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Flag, Layers, Plus, RotateCcw, Trash2, Wrench } from 'lucide-react'
+import { CalendarClock, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Ellipsis, Flag, Layers, Plus, RotateCcw, Trash2, Wrench } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { errorMessage, type Profile } from './auth'
+import { Modal } from './components/ui/dialog'
+import { useTaskArchive, useTasks } from './tasks'
 import { Button } from './components/ui/button'
-import { day, dueLabel, priorities, stages, taskStage, type Task } from './workspace'
+import { day, dueLabel, priorities, stages, taskGroups, taskStage, type Task } from './workspace'
 import { permissions, ResearchEditor, statuses, type Editor } from './ResearchEditor'
 import type { FieldEdit } from './FieldEditor'
 import './research.css'
 
+const TaskEditor = lazy(() => import('./TaskEditor').then(module => ({ default: module.TaskEditor })))
 const Planning = lazy(() => import('./Planning'))
 const FieldPanel = lazy(() => import('./FieldPanel'))
 const FieldEditor = lazy(() => import('./FieldEditor'))
@@ -105,6 +108,49 @@ export default function Research({ user, roster, openTask }: Props) {
   )
 }
 
+type TaskDialog = { kind: 'create'; project: Project }
+  | { kind: 'edit' | 'delete' | 'archive'; project: Project; task: Task }
+
+function ProjectTaskDialog({ dialog, user, roster, projectOnly, close }: {
+  dialog: TaskDialog; user: Profile; roster: Profile[]; projectOnly: boolean; close: () => void
+}) {
+  const { change } = useTasks(user.id, false, 8)
+  const archive = useTaskArchive(user.id)
+  const { project } = dialog
+  const busy = change.isPending || archive.isPending
+  const error = change.error ?? archive.error
+  if (dialog.kind === 'delete' || dialog.kind === 'archive') {
+    const { task } = dialog
+    const deleting = dialog.kind === 'delete'
+    return <Modal title={deleting ? '删除任务？' : '归档任务？'} close={() => !busy && close()}>
+      <strong className="block break-all">{task.title}</strong>
+      <p className="my-4 text-sm">{deleting
+        ? '将从全队删除原任务、评论和附件，无法恢复。若只想移出当前兵种项目，请使用「解除关联」。'
+        : '归档后仍可从项目查看成果和附件。可以在任务看板的「已归档」中恢复或永久删除。'}</p>
+      {error && <p role="alert">{errorMessage(error)}</p>}
+      <div className="flex justify-end gap-2">
+        <Button variant="outline" disabled={busy} onClick={close}>取消</Button>
+        <Button disabled={busy} className={deleting ? 'bg-red-600 hover:bg-red-700' : ''} onClick={() => {
+          if (deleting) change.mutate({ task, remove: true }, { onSuccess: close })
+          else if (task.version) archive.mutate({ action: 'archive', id: task.id, title: task.title,
+            version: task.version, owner_id: task.sender_id ?? user.id }, { onSuccess: close })
+        }}>{deleting ? '确认删除' : '确认归档'}</Button>
+      </div>
+    </Modal>
+  }
+
+  const restricted = dialog.kind === 'create' && projectOnly
+  const groups = taskGroups(user.groups, []).available
+  const members = restricted ? roster.filter(person => project.members.some(member => member.user_id === person.id)) : roster
+  return <TaskEditor directEdit user={user} task={dialog.kind === 'edit' ? dialog.task : undefined}
+    projectName={project.name} projectOnly={restricted} members={members} groups={groups}
+    group={user.departments?.[0] ?? groups[0]} busy={busy} error={error ? errorMessage(error) : undefined}
+    save={(fields, remove = false) => {
+      const task = dialog.kind === 'create' ? { ...fields, project_id: project.id, project_version: project.version } : fields
+      change.mutate({ task, remove }, { onSuccess: close })
+    }} close={close} />
+}
+
 type CardProps = Props & { project: Project; edit: (editor: Editor) => void; initialTab: string | null; focused: boolean }
 type Tab = '任务' | '联调' | '故障' | '车况' | '计划' | '里程碑' | '成员'
 
@@ -118,6 +164,8 @@ function ProjectCard({ project, user, roster, edit, openTask, initialTab, focuse
   const [expanded, expand] = useState(true)
   const tabBar = useRef<HTMLDivElement>(null)
   const [fieldEdit, editField] = useState<FieldEdit>()
+  const [expandedTask, setExpandedTask] = useState<string>()
+  const [taskDialog, setTaskDialog] = useState<TaskDialog>()
   const { members, condition, access, task_count, done_count } = project
   const admin = user.role === 'captain'
   const lead = members.find(member => member.lead)
@@ -209,25 +257,47 @@ function ProjectCard({ project, user, roster, edit, openTask, initialTab, focuse
         </Suspense>
         {tab === '任务' && <>
           {(canRequest || access === 'dispatch' || access === 'manage') && <div className="research-row research-actions">
-            {canRequest && <Link to={'/tasks?view=requests&create=1&project=' + project.id}>发起需求</Link>}
+            <button onClick={() => setTaskDialog({ kind: 'create', project })}><Plus size={15} />新建任务</button>
             {access === 'manage' && <button onClick={() => edit({ kind: 'link', project })}>关联已有任务</button>}
-            {(access === 'dispatch' || access === 'manage') &&
-              <button onClick={() => edit({ kind: 'assign', project })}><Plus size={15} />派发任务</button>}
           </div>}
           {task_count > project.tasks.length && !!project.tasks.length &&
             <p className="mt-2">你可以查看其中 {project.tasks.length} 项任务。</p>}
           {!tasks.length && <p className="research-empty">暂无可见任务</p>}
-          {tasks.map(({ task, owner_id }) => {
+          {taskDialog && <Suspense fallback={<p role="status">正在打开任务…</p>}>
+            <ProjectTaskDialog dialog={taskDialog} user={user} roster={roster} projectOnly={!canRequest}
+              close={() => setTaskDialog(undefined)} />
+          </Suspense>}
+          {tasks.map(link => {
+            const { task, owner_id } = link
+            const key = owner_id + '/' + task.id
+            const showActions = expandedTask === key
+            const editable = task.can_manage && !task.archived_at
             const stage = taskStage(task)
             const overdue = !task.done && task.due < today
-            return <div className="research-row research-item" key={owner_id + '/' + task.id}>
+            return <div className="research-row research-item project-task" key={key}>
               <button className="min-w-0 flex-1 text-left" onClick={() => openTask(owner_id, task.id)}>
                 <strong>{task.title}</strong>
                 <p>{task.group} · {task.assignee_name || '我'} · <span className={overdue ? 'urgent' : undefined}>
                   {overdue && '逾期 '}{!task.done && task.due === today ? '今天截止' : task.due}
                 </span></p>
               </button>
-              <span className={'stage-label stage-' + stage}>{stages[stage]}</span>
+              <button className={'stage-label stage-' + stage} onClick={() => openTask(owner_id, task.id)}
+                aria-label={'查看任务状态 ' + task.title}>{task.archived_at ? '已归档' : stages[stage]}<ChevronRight size={13} /></button>
+              {(editable || access === 'manage' || task.archived_at) && <>
+                <button className="icon-action" aria-label={'任务操作 ' + task.title} aria-expanded={showActions}
+                  onClick={() => setExpandedTask(showActions ? undefined : key)}><Ellipsis size={19} /></button>
+                {showActions && <div className="project-task-actions" onClick={() => setExpandedTask(undefined)}>
+                  {editable && <button onClick={() => setTaskDialog({ kind: 'edit', project, task })}>
+                    {task.schedule_only ? '调整排期' : '修改'}
+                  </button>}
+                  {access === 'manage' && <button onClick={() => edit({ kind: 'unlink', project, link })}>解除关联</button>}
+                  {editable && !task.schedule_only && <button className={task.done ? '' : 'task-remove'}
+                    onClick={() => setTaskDialog({ kind: task.done ? 'archive' : 'delete', project, task })}>
+                    {task.done ? '归档' : '删除任务'}
+                  </button>}
+                  {task.archived_at && <Link to="/board?archive=1">查看归档</Link>}
+                </div>}
+              </>}
             </div>
           })}
         </>}

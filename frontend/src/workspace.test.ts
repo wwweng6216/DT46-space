@@ -29,23 +29,24 @@ test('父组包含所有下级，多组成员只计一次，同名组按 ID 区�
   expect([...taskGroupScope(rows, '算法')]).toEqual(['算法', '视觉', '识别'])
 })
 
-test('历史任务状态兼容，提交与验收分属负责人和分配人', () => {
-  const task = previewData().tasks[0]
+test('负责人在子任务全部完成后提交，执行人只能开始任务', () => {
+  const task = { ...previewData().tasks[0], assignee_id: 2, executor_ids: [3] }
   expect(taskStage(task)).toBe('todo')
   expect(taskStage({ ...task, done: true })).toBe('done')
-  expect(workflowActions({ ...task, sender_id: 1, stage: 'todo' })).toEqual(['start', 'submit'])
-  expect(workflowActions({ ...task, sender_id: 1, stage: 'doing' })).toEqual(['submit'])
-  expect(workflowActions({ ...task, sender_id: 1, stage: 'review' })).toEqual([])
-  expect(workflowActions({ ...task, assignee_id: 2, stage: 'review' })).toEqual(['approve', 'return'])
+  expect(workflowActions(task, 2)).toEqual(['start', 'submit'])
+  expect(workflowActions(task, 3)).toEqual(['start'])
+  expect(workflowActions(task, 4)).toEqual([])
+  const sub = { id: '1', assignee_id: 3, title: '测试', done: false }
+  expect(workflowActions({ ...task, stage: 'doing', subtasks: [sub] }, 2)).toEqual([])
+  expect(workflowActions({ ...task, stage: 'doing', subtasks: [{ ...sub, done: true }] }, 2)).toEqual(['submit'])
 })
 
-test('代管任务可以验收，协作任务只支持退回和统一验收', () => {
-  const task = { ...previewData().tasks[0], sender_id: 3, assignee_id: 2, can_manage: true, stage: 'review' as const }
-  expect(workflowActions(task)).toEqual(['approve', 'return'])
-  expect(workflowActions({ ...task, can_manage: false })).toEqual([])
-  expect(workflowActions({ ...task, request_id: 'r' })).toEqual(['return'])
-  expect(workflowActions({ ...task, done: true, request_id: 'r' })).toEqual([])
-  expect(workflowActions({ ...task, done: true })).toEqual(['reopen'])
+test('管理权限与验收权限独立', () => {
+  const task = { ...previewData().tasks[0], assignee_id: 2, can_manage: true, stage: 'review' as const }
+  expect(workflowActions(task, 2)).toEqual([])
+  expect(workflowActions({ ...task, can_review: true }, 2)).toEqual(['approve', 'return'])
+  expect(workflowActions({ ...task, done: true, schedule_only: true }, 2)).toEqual([])
+  expect(workflowActions({ ...task, done: true }, 2)).toEqual(['reopen'])
 })
 
 test('筛选包含历史小组，新建只使用飞书部门', () => {

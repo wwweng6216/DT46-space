@@ -5,8 +5,7 @@ import axios from 'axios'
 import { api, errorMessage, useAuth, type Profile } from './auth'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
-import { flattenGroups } from './groups'
-import { day, priorities, type Task } from './workspace'
+import type { Task } from './workspace'
 import type { LinkedTask, Member, Milestone, Project, ProjectCondition } from './Research'
 import type { TrashedProject } from './useResearch'
 
@@ -22,20 +21,21 @@ export type Editor =
   | { kind: 'status'; project: Project }
   | { kind: 'member'; project: Project; member?: Member }
   | { kind: 'milestone'; project: Project; milestone?: Milestone }
-  | { kind: 'assign' | 'link'; project: Project }
+  | { kind: 'link'; project: Project }
+  | { kind: 'unlink'; project: Project; link: LinkedTask }
 
 const titles = {
   season: '新建赛季', project: '新建兵种项目', status: '更新车况',
   edit: '修改兵种项目', remove: '删除兵种项目', restore: '恢复兵种项目',
   purge: '彻底删除兵种项目',
-  member: '项目成员授权', milestone: '项目里程碑', assign: '派发任务', link: '关联任务',
+  member: '项目成员授权', milestone: '项目里程碑', unlink: '解除任务关联', link: '关联已有任务',
 }
 
 const actions: Partial<Record<Editor['kind'], string>> = {
-  remove: '移入回收站', restore: '确认恢复', purge: '确认彻底删除',
+  unlink: '确认解除关联', remove: '移入回收站', restore: '确认恢复', purge: '确认彻底删除',
 }
 
-function writeRequest(editor: Editor, fields: FormData, requestId: string, task?: LinkedTask) {
+function writeRequest(editor: Editor, fields: FormData, task?: LinkedTask) {
   const field = (name: string) => String(fields.get(name) ?? '').trim()
   const name = field('name')
   if (editor.kind === 'season') return { method: 'post', url: '/research/seasons', data: { name } }
@@ -87,10 +87,9 @@ function writeRequest(editor: Editor, fields: FormData, requestId: string, task?
       const data = { name, planned: field('planned'), actual: field('actual') || null }
       return editor.milestone ? write('put', '/milestones/' + editor.milestone.id, data) : write('post', '/milestones', data)
     }
-    case 'assign':
-      return write('post', '/tasks', {
-        id: requestId, title: name, group: field('group'), assignee_id: Number(field('member')),
-        priority: field('priority'), due: field('due'),
+    case 'unlink':
+      return write('delete', '/links', {
+        owner_id: editor.link.owner_id, task_id: editor.link.task.id, task_version: editor.link.task.version,
       })
     case 'link':
       if (!task) throw new Error('请选择要关联的任务。')
@@ -184,7 +183,7 @@ function ProjectFields({ project, roster }: { project: Project; roster: Profile[
             <button key={name} type="button" onClick={() => add(name)}>+ {name}</button>)}
         </div>}
       </div>
-      <p className="mt-3 text-sm text-slate-500">同一分工可填多人。负责人可发起跨组需求，新加入的成员默认拥有协调权限。</p>
+      <p className="mt-3 text-sm text-slate-500">同一分工可填多人。负责人可新建项目任务，新加入的成员默认拥有协调权限。</p>
     </div>
     <div hidden={!showMembers}>
       <label>添加成员
@@ -236,36 +235,6 @@ function MemberFields({ member, candidates, lead }: { member?: Member; candidate
   </>
 }
 
-function AssignmentFields({ user, candidates }: { user: Profile; candidates: Profile[] }) {
-  const [memberId, selectMember] = useState<number>()
-  const member = candidates.find(item => item.id === memberId)
-  const tree = flattenGroups(user.group_tree ?? [])
-  const direct = tree.filter(row => member?.department_ids?.includes(row.id))
-  const parents = tree.filter(row => !direct.includes(row) && direct.some(item => item.ancestors.includes(row.id)))
-  return <>
-    <label>任务名称<input name="name" required maxLength={80} /></label>
-    <label>负责人
-      <select name="member" required defaultValue="" onChange={event => selectMember(Number(event.target.value))}>
-        <option value="">请选择项目成员</option>
-        {candidates.map(item => <option key={item.id} value={item.id}>{item.name} · #{item.id}</option>)}
-      </select>
-    </label>
-    {!candidates.length && <p role="alert">请由管理员添加已分组的其他项目成员。</p>}
-    <label>所属小组
-      <select name="group" key={memberId} required>
-        {!direct.length && <option value="">请先选择负责人</option>}
-        {[...direct, ...parents].map(row => <option key={row.id} value={row.name}>{row.path}</option>)}
-      </select>
-    </label>
-    <div className="grid grid-cols-2 gap-3">
-      <label>优先级<select name="priority" defaultValue="中">
-        {priorities.map(value => <option key={value}>{value}</option>)}
-      </select></label>
-      <label>截止日期<input name="due" type="date" required max="9999-12-31" defaultValue={day()} /></label>
-    </div>
-  </>
-}
-
 type Props = {
   editor: Editor
   user: Profile
@@ -278,7 +247,6 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
   const token = useAuth(state => state.token)
   const headers = { Authorization: 'Bearer ' + token }
   const client = useQueryClient()
-  const [requestId] = useState(() => editor.kind === 'assign' ? crypto.randomUUID() : '')
   const [chosen, selectTask] = useState('')
   const project = 'project' in editor ? editor.project : undefined
   const memberIds = new Set(project?.members.map(member => member.user_id))
@@ -286,19 +254,18 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
     queryKey: ['tasks', user.id, 'research-links'],
     enabled: editor.kind === 'link',
     gcTime: 0,
-    queryFn: async ({ signal }) => (await api.get<Task[]>('/tasks', { headers, signal })).data,
+    queryFn: async ({ signal }) => (await api.get<Task[]>('/tasks', { headers, signal, params: { linkable: true } })).data,
   })
-  const linked = new Set(project?.tasks.map(link => link.owner_id + '/' + link.task.id))
   const candidates = new Map<string, LinkedTask>()
   for (const task of history.data ?? []) {
     const owner_id = task.sender_id ?? user.id
     const key = owner_id + '/' + task.id
-    if (task.can_manage && task.assignee_id && !linked.has(key)) candidates.set(key, { task, owner_id })
+    candidates.set(key, { task, owner_id })
   }
   const selected = candidates.get(chosen)
   const save = useMutation({
     mutationFn: async (fields: FormData) => (await api.request<{ id: number }>({
-      ...writeRequest(editor, fields, requestId, selected), headers,
+      ...writeRequest(editor, fields, selected), headers,
     })).data,
     async onSuccess(result) {
       await client.invalidateQueries({ queryKey: ['research', user.id], exact: editor.kind === 'remove' })
@@ -306,7 +273,7 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
       if (editor.kind === 'remove') onSeason(editor.project.season_id)
       if (editor.kind === 'restore') onSeason(editor.item.season_id)
       if (editor.kind === 'edit') void client.invalidateQueries({ queryKey: ['requests', user.id] })
-      if (editor.kind === 'assign' || editor.kind === 'link' || editor.kind === 'member' || editor.kind === 'edit' || editor.kind === 'purge') {
+      if (editor.kind === 'unlink' || editor.kind === 'link' || editor.kind === 'member' || editor.kind === 'edit' || editor.kind === 'purge') {
         for (const key of ['tasks', 'board', 'feed']) void client.invalidateQueries({ queryKey: [key, user.id] })
       }
       close()
@@ -325,7 +292,7 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
         if (!busy) save.mutate(new FormData(event.currentTarget))
       }}>
         <fieldset className="grid min-w-0 gap-4" disabled={busy}>
-          {project && editor.kind !== 'edit' && editor.kind !== 'remove' && <p className="text-sm break-all text-slate-500">
+          {project && editor.kind !== 'edit' && editor.kind !== 'remove' && editor.kind !== 'unlink' && <p className="text-sm break-all text-slate-500">
             {project.name}
           </p>}
           {editor.kind === 'season' && <label>赛季名称<input name="name" required maxLength={80} placeholder="例如 2027 赛季" /></label>}
@@ -351,10 +318,12 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
             <label>计划日期<input name="planned" type="date" required defaultValue={editor.milestone?.planned} /></label>
             <label>实际完成日期（可选）<input name="actual" type="date" defaultValue={editor.milestone?.actual ?? ''} /></label>
           </>}
-          {editor.kind === 'assign' && <AssignmentFields user={user}
-            candidates={roster.filter(item => item.id !== user.id && memberIds.has(item.id) && item.department_ids?.length)} />}
+          {editor.kind === 'unlink' && <>
+            <p>从「{editor.project.name}」移除「{editor.link.task.title}」？</p>
+            <p className="text-sm text-slate-500">保留原任务、评论和附件。会清除该任务在此项目中的排期、依赖和故障关联。</p>
+          </>}
           {editor.kind === 'link' && <>
-            <label>已有派发任务
+            <label>已有任务
               <select required value={selected ? chosen : ''} onChange={event => selectTask(event.target.value)}>
                 <option value="">{history.isLoading ? '正在加载…' : '请选择任务'}</option>
                 {Array.from(candidates, ([key, { task }]) => <option key={key} value={key}>
@@ -364,7 +333,7 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
             </label>
             {history.isError && <p role="alert">{errorMessage(history.error)} <button type="button" className="text-brand"
               onClick={() => history.refetch()}>重试</button></p>}
-            {history.isSuccess && !candidates.size && <p>暂无你可管理的其他已派发任务。</p>}
+            {history.isSuccess && !candidates.size && <p>暂无你可管理的其他任务。</p>}
           </>}
         </fieldset>
         {save.error && <p role="alert" className="text-red-600">{invalid ? '请检查名称、日期及必填项。' : errorMessage(save.error)}</p>}

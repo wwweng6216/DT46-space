@@ -1,6 +1,6 @@
 from datetime import date
 from time import time
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -10,8 +10,9 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, Session, aliased, mapped_column
 
 from app.core.database import Base
-from app.modules.users.access import audit, department_map, grants, group_leaders, member_in_group, scope_ids
-from app.modules.users.models import Department, DirectoryMember, User, group_names
+from app.modules.task_files import FileView, TaskFile, attach_files
+from app.modules.users.access import department_map, group_leaders, member_in_group, scope_ids
+from app.modules.users.models import Department, DepartmentMember, DirectoryMember, User, group_names
 
 
 class Task(Base):
@@ -27,6 +28,20 @@ class Task(Base):
     due: Mapped[date]
     done: Mapped[bool]
     version: Mapped[int] = mapped_column(default=1)
+
+
+class TaskArchive(Base):
+    __tablename__ = "task_archives"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_sequence: Mapped[int] = mapped_column(ForeignKey("tasks.sequence", ondelete="CASCADE"), unique=True)
+    archived_at: Mapped[float] = mapped_column(default=time)
+
+
+class ArchiveChange(BaseModel):
+    version: int = Field(ge=1)
+    archived: StrictBool
 
 
 class TaskEntry(Base):
@@ -77,18 +92,63 @@ class TaskNotice(Base):
     next_attempt: Mapped[float | None] = mapped_column(default=time, index=True)
 
 
+class TaskInfo(Base):
+    __tablename__ = "task_info"
+    task_sequence: Mapped[int] = mapped_column(ForeignKey("tasks.sequence", ondelete="CASCADE"), primary_key=True)
+    description: Mapped[str]
+
+
+class Executor(Base):
+    __tablename__ = "task_executors"
+    task_sequence: Mapped[int] = mapped_column(ForeignKey("tasks.sequence", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True, index=True)
+
+
+class Subtask(Base):
+    __tablename__ = "subtasks"
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    task_sequence: Mapped[int] = mapped_column(ForeignKey("tasks.sequence", ondelete="CASCADE"), index=True)
+    title: Mapped[str]
+    assignee_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    done: Mapped[bool]
+    position: Mapped[int]
+
+
+TaskFilter = Literal["related", "responsible", "executing", "initiated", "review", "team"]
+MemberId = Annotated[int, Field(gt=0, le=2**63 - 1)]
+
+
+class SubtaskFields(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, from_attributes=True)
+    id: UUID
+    title: str = Field(min_length=1, max_length=200)
+    assignee_id: MemberId
+    done: StrictBool = False
+
+
+class SubtaskChange(BaseModel):
+    version: int = Field(ge=1)
+    done: StrictBool
+
+
 class TaskFields(BaseModel):
+    description: str = Field(default="", max_length=100000)
+    executor_ids: list[MemberId] = Field(default_factory=list, max_length=500)
+    subtasks: list[SubtaskFields] = Field(default_factory=list, max_length=200)
+    attachment_ids: list[UUID] = Field(default_factory=list, max_length=50)
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     title: str = Field(min_length=1, max_length=80)
     group: str = Field(min_length=1)
     priority: Literal["高", "中", "低"]
     due: date
     done: StrictBool
-    assignee_id: int | None = Field(default=None, gt=0)
+    assignee_id: MemberId | None = None
     shared: StrictBool | None = None
 
 
 class NewTask(TaskFields):
+    project_version: MemberId | None = None
+    project_id: MemberId | None = None
     id: UUID = Field(default_factory=uuid4)
     done: StrictBool = False
 
@@ -99,6 +159,9 @@ class TaskEdit(TaskFields):
 
 class TaskView(TaskEdit):
     id: UUID
+    archived_at: float | None = None
+    attachments: list[FileView] = Field(default_factory=list)
+    can_review: bool = False
     assignee_name: str | None = None
     assigned_by: str | None = None
     request_id: UUID | None = None
@@ -163,74 +226,126 @@ def linked_request(db, sequence):
     return db.scalar(select(RequestPart.request_id).filter_by(task_sequence=sequence))
 
 
-def can_manage(db, user, task, *, project_access=True):
-    if task.assignee_id is None:
-        return task.owner_id == user.id
-    if task.assignee_id == user.id:
-        return False
+def review_condition(db, user):
     if user.role == "captain":
+        return Task.sequence.is_not(None)
+    allowed = Task.owner_id == user.id
+    if user.role != "leader":
+        return allowed
+    groups = scope_ids(db, user)
+    departments = [d.id for key, d in department_map(db, user.tenant_key).items() if key in groups]
+    members = select(DepartmentMember.user_id).where(DepartmentMember.department_id.in_(departments))
+    return or_(allowed, Task.owner_id.in_(members),
+               Task.sequence.in_(select(TaskScope.task_sequence).where(TaskScope.group_id.in_(groups))),
+               Task.sequence.in_(select(Assignment.task_sequence).where(Assignment.assignee_id.in_(members)).correlate(None)),
+               Task.sequence.in_(select(Executor.task_sequence).where(Executor.user_id.in_(members))))
+
+
+def can_review(db, user, task):
+    return db.scalar(select(Task.sequence).where(Task.sequence == task.sequence, review_condition(db, user),
+                                                Task.owner_id.in_(select(User.id).where(
+                                                    User.tenant_key == user.tenant_key)))) is not None
+
+
+def can_manage(db, user, task, *, project_access=True):
+    if task.assignee_id == user.id or can_review(db, user, task):
         return True
-    if task.owner_id == user.id and linked_request(db, task.sequence):
-        return True
-    if user.role == "leader" and task.owner_id == user.id and grants(user).cross_assign:
-        return True
-    allowed = managed_sequences(db, user, project_access=project_access)
-    return db.scalar(allowed.where(Assignment.task_sequence == task.sequence)) is not None
+    return project_access and db.scalar(managed_sequences(db, user).where(
+        Assignment.task_sequence == task.sequence)) is not None
+
+
+def is_executor(db, user, sequence):
+    return db.get(Executor, (sequence, user.id)) is not None
+
+
+def all_complete(db, sequence):
+    return db.scalar(select(Subtask.id).filter_by(task_sequence=sequence, done=False).limit(1)) is None
+
+
+def scope_condition(db, user, scope):
+    executing = Task.sequence.in_(select(Executor.task_sequence).filter_by(user_id=user.id))
+    responsible = Assignment.assignee_id == user.id
+    initiated = Task.owner_id == user.id
+    if scope == "review":
+        return ~Task.done & (TaskProgress.stage == "review") & review_condition(db, user)
+    if scope == "team":
+        return Task.sequence.is_not(None)
+    if scope == "responsible":
+        return responsible
+    if scope == "executing":
+        return executing
+    if scope == "initiated":
+        return initiated
+    return or_(responsible, executing, initiated)
 
 
 def visible_tasks(db, user, sequence=None):
     return [view for _, view in task_views(db, user, sequence)]
 
 
-def task_views(db, user, sequence=None, *, sequences=None, include_managed=False):
+def task_views(db, user, sequence=None, *, sequences=None, include_managed=False, linkable=False):
     from app.modules.requests import RequestPart
     from app.modules.research import ProjectTask
+    from app.modules.task_migration import migrated_children
 
     sender = aliased(User)
     assignee = aliased(User)
-    groups = scope_ids(db, user)
     query = (
-        select(Task, sender.name, assignee.id, assignee.name, TaskProgress, RequestPart.request_id,
-               ProjectTask.dispatched, TaskScope.group_id,
-               Task.sequence.in_(managed_sequences(db, user)).label("managed"))
+        select(Task, TaskArchive.archived_at, sender.name, assignee.id, assignee.name, TaskProgress, RequestPart.request_id,
+               ProjectTask.dispatched, TaskInfo.description, review_condition(db, user),
+               Task.sequence.in_(managed_sequences(db, user)))
         .join(sender, sender.id == Task.owner_id)
+        .outerjoin(TaskArchive, TaskArchive.task_sequence == Task.sequence)
         .outerjoin(Assignment, Assignment.task_sequence == Task.sequence)
         .outerjoin(assignee, assignee.id == Assignment.assignee_id)
         .outerjoin(TaskProgress, TaskProgress.task_sequence == Task.sequence)
         .outerjoin(RequestPart, RequestPart.task_sequence == Task.sequence)
         .outerjoin(ProjectTask, ProjectTask.task_sequence == Task.sequence)
-        .outerjoin(TaskScope, TaskScope.task_sequence == Task.sequence)
-        .where(sender.tenant_key == user.tenant_key)
+        .outerjoin(TaskInfo, TaskInfo.task_sequence == Task.sequence)
+        .where(sender.tenant_key == user.tenant_key, Task.sequence.not_in(migrated_children()))
         .order_by(Task.sequence.desc())
     )
-    involved = or_(Task.owner_id == user.id, assignee.id == user.id)
-    if sequence is not None or include_managed:
-        involved = or_(involved, Task.sequence.in_(managed_sequences(db, user)))
-    query = query.where(involved)
     if sequence is not None:
         query = query.where(Task.sequence == sequence)
-    if sequences is not None:
+    elif sequences is not None:
         query = query.where(Task.sequence.in_(sequences))
-    for task, sender_name, target_id, target_name, progress, request_id, dispatched, group_id, managed in db.execute(query):
+    elif linkable:
+        from app.modules.research import linked_sequence
+
+        query = query.where(TaskArchive.id.is_(None), Task.sequence.not_in(select(linked_sequence())),
+                            or_(Assignment.assignee_id == user.id, review_condition(db, user)))
+    elif not include_managed:
+        query = query.where(TaskArchive.id.is_(None), scope_condition(db, user, "related"))
+    views = {}
+    for task, archived_at, sender_name, target_id, target_name, progress, request_id, dispatched, description, reviewer, managed in db.execute(query):
         view = TaskView.model_validate(task, from_attributes=True)
-        if dispatched:
-            view.project_dispatched = True
-        if target_id is not None or progress:
-            view.stage = task_stage(task, progress)
-            if progress and progress.shared_department:
-                view.shared = True
+        view.archived_at = archived_at
+        view.description = description or ""
+        view.can_review = reviewer
+        view.can_manage = reviewer or target_id == user.id or managed
+        view.project_dispatched = dispatched or None
+        view.schedule_only = bool(dispatched and managed and not reviewer and target_id != user.id) or None
+        view.stage = task_stage(task, progress)
         view.request_id = request_id
-        if target_id and user.id != target_id:
-            cross = task.owner_id == user.id and user.role == "leader" and grants(user).cross_assign
-            view.can_manage = managed or bool(request_id) or cross
-            if dispatched and managed and user.role != "captain" and group_id not in groups and not cross:
-                view.schedule_only = True
-            view.assignee_id = target_id
-            view.assignee_name = target_name
+        view.assignee_id = target_id or task.owner_id
+        view.assignee_name = target_name or sender_name
         if task.owner_id != user.id:
             view.sender_id = task.owner_id
             view.assigned_by = sender_name
-        yield task.sequence, view
+        views[task.sequence] = view
+    if not views:
+        return
+    for seq, uid in db.execute(select(Executor.task_sequence, Executor.user_id)
+                               .where(Executor.task_sequence.in_(views)).order_by(Executor.user_id)):
+        views[seq].executor_ids.append(uid)
+    for sub in db.scalars(select(Subtask).where(Subtask.task_sequence.in_(views)).order_by(Subtask.position)):
+        views[sub.task_sequence].subtasks.append(SubtaskFields.model_validate(sub))
+    files = select(TaskFile.task_sequence, TaskFile.id, TaskFile.filename).where(
+        TaskFile.task_sequence.in_(views), TaskFile.entry_id.is_(None)).order_by(TaskFile.position)
+    for seq, file_id, name in db.execute(files):
+        views[seq].attachments.append(FileView(id=file_id, filename=name))
+        views[seq].attachment_ids.append(file_id)
+    yield from views.items()
 
 
 def task_stage(task, progress):
@@ -239,31 +354,76 @@ def task_stage(task, progress):
     return progress.stage if progress else "todo"
 
 
-def update_progress(db, sequence, user, body, before=None):
-    target = db.scalar(select(Assignment.assignee_id).filter_by(task_sequence=sequence))
-    progress = db.get(TaskProgress, sequence)
-    reassigned = before and before.assignee_id != target
-    if target is not None and body.done and (not before or not before.done or reassigned):
-        raise HTTPException(409, "分配任务需由负责人提交成果后验收。")
-    if progress and (reassigned or (before and before.done != body.done)):
-        progress.stage = "todo"
-    if progress and (target is None or body.shared is False or (before and before.group != body.group)):
-        progress.shared_department = None
-    if not body.shared:
-        return
-    if user.role not in ("captain", "leader") or target is None:
-        raise HTTPException(403, "只有管理员和组长可以公开已分配任务。")
-    if progress and progress.shared_department:
-        return
-    departments = db.scalars(select(Department.open_department_id).where(
-        Department.tenant_key == user.tenant_key, Department.name == body.group
-    )).all()
-    if len(departments) != 1:
-        raise HTTPException(422, "请先选择名称唯一的飞书部门。")
-    if not progress:
-        progress = TaskProgress(task_sequence=sequence)
-        db.add(progress)
-    progress.shared_department = departments[0]
+def save_details(db, user, sequence, body, previous=None):
+    fields = body.model_fields_set
+    if previous:
+        for name in ("executor_ids", "subtasks", "attachment_ids", "description"):
+            if name not in fields:
+                setattr(body, name, getattr(previous, name))
+    members = set(body.executor_ids)
+    if len(members) != len(body.executor_ids):
+        raise HTTPException(422, "执行人不能重复。")
+    participants = members | {body.assignee_id}
+    existing = set(previous.executor_ids) | {previous.assignee_id} if previous else set()
+    new = participants - existing - {user.id}
+    if new:
+        available = select(User.id).join(DirectoryMember).where(
+            User.id.in_(new), User.tenant_key == user.tenant_key, User.active)
+        if new != set(db.scalars(available)):
+            raise HTTPException(404, "成员不可用，请刷新通讯录。")
+    old = {sub.id: sub for sub in previous.subtasks} if previous else {}
+    ids = {sub.id for sub in body.subtasks}
+    if len(ids) != len(body.subtasks):
+        raise HTTPException(422, "子任务编号重复。")
+    if ids - old.keys() and db.scalar(select(Subtask.id).where(Subtask.id.in_(ids - old.keys()))):
+        raise HTTPException(409, "子任务编号已使用。")
+    for sub in body.subtasks:
+        if sub.assignee_id not in participants:
+            raise HTTPException(422, "子任务只能分配给负责人或执行人。")
+        original = old.get(sub.id)
+        if sub.done != bool(original and original.done):
+            raise HTTPException(409, "只有子任务执行人可以在任务详情中勾选或取消。")
+        if sub.done and original.assignee_id != sub.assignee_id:
+            raise HTTPException(409, "请先由原执行人取消勾选，再转交子任务。")
+    changed = []
+    if not previous or previous.description != body.description:
+        db.merge(TaskInfo(task_sequence=sequence, description=body.description))
+        changed.append("描述")
+    if not previous or set(previous.executor_ids) != members:
+        db.execute(delete(Executor).filter_by(task_sequence=sequence))
+        db.add_all(Executor(task_sequence=sequence, user_id=uid) for uid in members)
+        changed.append("执行人")
+    if not previous or previous.subtasks != body.subtasks:
+        if previous and previous.stage in ("review", "done"):
+            raise HTTPException(409, "请先退回或重新打开任务，再调整子任务。")
+        db.execute(delete(Subtask).filter_by(task_sequence=sequence))
+        db.add_all(Subtask(task_sequence=sequence, position=index, **sub.model_dump())
+                   for index, sub in enumerate(body.subtasks))
+        changed.append("子任务")
+    if not previous or previous.attachment_ids != body.attachment_ids:
+        attach_files(db, user, sequence, body.attachment_ids)
+        changed.append("附件")
+    if not previous or previous.group != body.group:
+        matches = [key for key, dept in department_map(db, user.tenant_key).items() if dept.name == body.group]
+        if len(matches) == 1:
+            db.merge(TaskScope(task_sequence=sequence, group_id=matches[0]))
+        else:
+            db.execute(delete(TaskScope).filter_by(task_sequence=sequence))
+    if "shared" in fields:
+        progress = db.get(TaskProgress, sequence)
+        if not progress:
+            progress = TaskProgress(task_sequence=sequence)
+            db.add(progress)
+        department = db.scalar(select(Department.open_department_id).filter_by(
+            tenant_key=user.tenant_key, name=body.group))
+        progress.shared_department = department if body.shared else None
+    if previous and previous.assignee_id != body.assignee_id:
+        if previous.done:
+            raise HTTPException(409, "请先重新打开任务再转交。")
+        progress = db.get(TaskProgress, sequence)
+        if progress:
+            progress.stage = "todo"
+    return changed
 
 
 def check_group(db, user, group):
@@ -272,47 +432,26 @@ def check_group(db, user, group):
         raise HTTPException(422, "小组已变更，请刷新后重新选择。")
 
 
-def check_assignee(db, user, target, group, owner_id, *, project_id=None):
+def project_group(db, user, target, group, project_id, *, required=True):
     from app.modules.research import ProjectMember
 
-    if target is None:
-        return None
-    if project_id is None and user.role not in ("captain", "leader"):
-        raise HTTPException(403, "仅管理员和组长可分配任务")
-    if target in (user.id, owner_id):
-        raise HTTPException(422, "不能把团队任务分配给自己或原发起人。")
     member = db.scalar(select(User).join(DirectoryMember).where(
         User.id == target, User.active, User.tenant_key == user.tenant_key
     ))
-    if member is None:
-        raise HTTPException(404, "成员不可用，请重新同步飞书成员")
     matches = [key for key, dept in department_map(db, user.tenant_key).items() if dept.name == group]
-    if len(matches) != 1:
-        raise HTTPException(422, "请先选择名称唯一的飞书部门。")
-    group_id = matches[0]
-    if project_id is not None and not db.get(ProjectMember, (project_id, target)):
-        raise HTTPException(403, "只能给本项目成员派发任务。")
-    if project_id is not None or user.role == "leader":
-        if project_id is None and group_id not in scope_ids(db, user) and not grants(user).cross_assign:
-            raise HTTPException(403, "超出管理范围，请发起跨组需求。")
-        if not member_in_group(db, member, group_id):
-            raise HTTPException(403, "负责人须属于所选小组或其下级小组。")
-    return group_id
-
-
-def set_scope(db, user, sequence, body, group_id, *, project_dispatch=False):
-    from app.modules.inbox import notify_group
-
-    if not group_id:
-        db.execute(delete(TaskScope).where(TaskScope.task_sequence == sequence))
-        return
-    db.merge(TaskScope(task_sequence=sequence, group_id=group_id))
-    if project_dispatch or user.role == "captain" or group_id not in scope_ids(db, user):
-        leaders = group_leaders(db, user.tenant_key, group_id)
-        recipients = [leader for leader in leaders if leader.id != body.assignee_id]
-        notify_group(db, user, recipients, "直接派发了任务", body.title, body.group, sequence=sequence)
-        if not project_dispatch and (recipients or user.role == "leader"):
-            audit(db, user, "直接派发任务", f"{body.group} · {body.title}", db.get(User, body.assignee_id))
+    if not member:
+        error = HTTPException(404, "成员不可用，请重新同步飞书成员")
+    elif len(matches) != 1:
+        error = HTTPException(422, "请先选择名称唯一的飞书部门。")
+    elif not db.get(ProjectMember, (project_id, target)):
+        error = HTTPException(403, "只能给本项目成员派发任务。")
+    elif not member_in_group(db, member, matches[0]):
+        error = HTTPException(403, "负责人须属于所选小组或其下级小组。")
+    else:
+        return matches[0]
+    if required:
+        raise error
+    return None
 
 
 def cancel_notices(db, sequence):
@@ -346,17 +485,26 @@ def task_snapshot(db, *conditions):
     ).one_or_none()
 
 
+def notify_project_leaders(db, user, body, group_id, sequence):
+    from app.modules.inbox import notify_group
+
+    leaders = group_leaders(db, user.tenant_key, group_id)
+    recipients = [leader for leader in leaders if leader.id != body.assignee_id]
+    notify_group(db, user, recipients, "直接派发了任务", body.title, body.group, sequence=sequence)
+
+
 def dispatch_project_task(db, user, project_id, body: NewTask, notifications_enabled):
     from app.modules.inbox import record_task_changes
 
-    group_id = check_assignee(db, user, body.assignee_id, body.group, user.id, project_id=project_id)
-    fields = body.model_dump(exclude={"assignee_id", "shared"})
+    group_id = project_group(db, user, body.assignee_id, body.group, project_id)
+    fields = body.model_dump(include={"id", "title", "group", "priority", "due", "done"})
     statement = insert(Task).values(owner_id=user.id, **fields).on_conflict_do_nothing()
     sequence = db.scalar(statement.returning(Task.sequence))
     if sequence is None:
         raise HTTPException(409, "任务编号已使用，请刷新后核对。")
     save_assignment(db, sequence, user, body, notifications_enabled)
-    set_scope(db, user, sequence, body, group_id, project_dispatch=True)
+    db.add(TaskScope(task_sequence=sequence, group_id=group_id))
+    notify_project_leaders(db, user, body, group_id, sequence)
     record_task_changes(db, user, None, task_snapshot(db, Task.sequence == sequence))
     return sequence
 
@@ -365,70 +513,118 @@ def task_router(session, current_user, notifications_enabled, record_changes):
     router = APIRouter(prefix="/api/tasks")
     conflict = "任务已在其他页面修改，请刷新任务列表后重试。"
 
-    def finish(db, user, sequence, before=None):
+    def finish(db, user, sequence, before=None, previous=None, changed=None):
         view, = visible_tasks(db, user, sequence)
-        if view.done:
-            cancel_notices(db, sequence)
-        record_changes(db, user, before, task_snapshot(db, Task.sequence == sequence))
+        after = task_snapshot(db, Task.sequence == sequence)
+        record_changes(db, user, before, after, previous=previous, current=view, changed=changed)
         db.commit()
         return view
 
     @router.get("", response_model=list[TaskView], response_model_exclude_none=True)
-    def list_tasks(user: User = Depends(current_user), db: Session = Depends(session)):
-        return visible_tasks(db, user)
+    def list_tasks(linkable: bool = False, user: User = Depends(current_user), db: Session = Depends(session)):
+        return [view for _, view in task_views(db, user, linkable=linkable)]
 
     @router.post("", response_model=TaskView, status_code=201, response_model_exclude_none=True)
     def create_task(body: NewTask, user: User = Depends(current_user), db: Session = Depends(session)):
-        # 客户端重试使用同一个 ID，避免网络超时后重复创建。
-        fields = body.model_dump(exclude={"assignee_id", "shared"})
+        from app.modules.research import ProjectTask, prepare_project_task
+
+        body.assignee_id = body.assignee_id or user.id
+        body.executor_ids.sort()
+        if body.done:
+            raise HTTPException(409, "请提交成果后验收。")
+        fields = body.model_dump(include={"id", "title", "group", "priority", "due", "done"})
         statement = insert(Task).values(owner_id=user.id, **fields).on_conflict_do_nothing()
         sequence = db.scalar(statement.returning(Task.sequence))
-        group_id = check_assignee(db, user, body.assignee_id, body.group, user.id)
         if sequence is None:
             sequence = db.scalar(select(Task.sequence).filter_by(owner_id=user.id, id=body.id))
-            existing, = visible_tasks(db, user, sequence)
-            expected = body.model_dump()
-            expected["shared"] = body.shared or None
-            if existing.model_dump(include=NewTask.model_fields.keys()) != expected:
+            existing = visible_tasks(db, user, sequence)
+            keys = set(NewTask.model_fields) - {"project_id", "project_version", "shared"}
+            link = db.get(ProjectTask, sequence)
+            if (not existing or existing[0].model_dump(include=keys) != body.model_dump(include=keys)
+                    or (link.project_id if link else None) != body.project_id):
                 raise HTTPException(409, conflict)
-            return existing
+            return existing[0]
         check_group(db, user, body.group)
-        if body.assignee_id is not None:
-            save_assignment(db, sequence, user, body, notifications_enabled)
-            set_scope(db, user, sequence, body, group_id)
-        update_progress(db, sequence, user, body)
+        project_link = None
+        if body.project_id is not None:
+            project_link = prepare_project_task(db, user, sequence, body)
+        elif body.project_version is not None:
+            raise HTTPException(422, "请选择兵种项目。")
+        save_details(db, user, sequence, body)
+        save_assignment(db, sequence, user, body, notifications_enabled)
+        if project_link is not None:
+            db.add(project_link)
         return finish(db, user, sequence)
 
-    def apply_change(db: Session, user, statement, owner_id: int, task_id: UUID, version: int, edit=None):
-        from app.modules.research import ProjectTask
-
-        # 在同一条写语句中校验归属与版本，避免并发覆盖。
+    def apply_change(db, user, statement, owner_id, task_id, version, edit=None):
         owned = (Task.owner_id == owner_id, Task.id == task_id)
         before = task_snapshot(db, *owned)
-        if not before or db.get(User, owner_id).tenant_key != user.tenant_key:
-            raise HTTPException(404, "任务不存在或已删除")
-        if not can_manage(db, user, before):
+        if not before or db.get(User, owner_id).tenant_key != user.tenant_key or not can_manage(db, user, before):
             raise HTTPException(404, "任务不存在或无权管理")
         if linked_request(db, before.sequence):
-            raise HTTPException(409, "跨组子任务由需求统一管理。")
-        project = db.get(ProjectTask, before.sequence)
-        if project and project.dispatched:
-            if edit and (edit.group != before.group or
-                         ("assignee_id" in edit.model_fields_set and edit.assignee_id != before.assignee_id)):
-                raise HTTPException(403, "项目任务须保留派发时的技术组和负责人。")
-            if not can_manage(db, user, before, project_access=False) and (
-                not edit or edit.title != before.title or edit.done != before.done or edit.shared is not None
-            ):
+            raise HTTPException(409, "请打开合并后的任务。")
+        previous, = visible_tasks(db, user, before.sequence)
+        if edit:
+            if previous.archived_at is not None:
+                raise HTTPException(409, "任务已归档，请先恢复。")
+            if "assignee_id" not in edit.model_fields_set:
+                edit.assignee_id = before.assignee_id
+            elif edit.assignee_id is None:
+                edit.assignee_id = before.owner_id
+            if edit.done != before.done:
+                raise HTTPException(409, "请通过任务详情提交、验收或重新打开。")
+        if previous.schedule_only:
+            if not edit or any(getattr(edit, key) != getattr(previous, key)
+                               for key in edit.model_fields_set - {"due", "priority", "version"}):
                 raise HTTPException(403, "项目管理授权仅允许调整优先级和期限。")
         result = db.scalar(statement.where(*owned, Task.version == version).returning(Task.sequence))
         if result != before.sequence:
             raise HTTPException(409, conflict)
-        return before
+        return before, previous
+
+    @router.get("/legacy/{request_id}", response_model=TaskView, response_model_exclude_none=True)
+    def legacy_task(request_id: UUID, user: User = Depends(current_user), db: Session = Depends(session)):
+        from app.modules.task_migration import RequestTask
+
+        sequence = db.scalar(select(RequestTask.task_sequence).filter_by(request_id=request_id))
+        rows = visible_tasks(db, user, sequence) if sequence else []
+        if not rows:
+            raise HTTPException(404, "原需求已删除或不存在。")
+        return rows[0]
+
+    @router.patch("/{owner_id}/{task_id}/subtasks/{subtask_id}", response_model=TaskView, response_model_exclude_none=True)
+    def toggle_subtask(owner_id: int, task_id: UUID, subtask_id: UUID, body: SubtaskChange,
+                       user: User = Depends(current_user), db: Session = Depends(session)):
+        before = task_snapshot(db, Task.owner_id == owner_id, Task.id == task_id)
+        sub = db.get(Subtask, subtask_id)
+        if not before or not sub or sub.task_sequence != before.sequence or db.get(User, owner_id).tenant_key != user.tenant_key:
+            raise HTTPException(404, "子任务不存在。")
+        if sub.assignee_id != user.id:
+            raise HTTPException(403, "只有子任务执行人可以勾选。")
+        progress = db.get(TaskProgress, before.sequence)
+        if before.done or (progress and progress.stage == "review"):
+            raise HTTPException(409, "任务已提交或完成。")
+        updated = db.scalar(update(Task).where(Task.sequence == before.sequence, Task.version == body.version)
+                            .values(version=Task.version + 1).returning(Task.sequence))
+        if updated is None:
+            raise HTTPException(409, conflict)
+        sub.done = body.done
+        if not progress:
+            db.add(TaskProgress(task_sequence=before.sequence, stage="doing"))
+        else:
+            progress.stage = "doing"
+        action = "完成了子任务" if body.done else "重新打开了子任务"
+        record_changes(db, user, before, before, action=action, changed=[sub.title])
+        view, = visible_tasks(db, user, before.sequence)
+        db.commit()
+        return view
 
     @router.get("/{owner_id}/{task_id}", response_model=TaskView, response_model_exclude_none=True)
     def get_task(owner_id: int, task_id: UUID, user: User = Depends(current_user), db: Session = Depends(session)):
-        sequence = select(Task.sequence).filter_by(owner_id=owner_id, id=task_id).scalar_subquery()
-        tasks = visible_tasks(db, user, sequence)
+        from app.modules.task_migration import parent_sequence
+
+        sequence = db.scalar(select(Task.sequence).filter_by(owner_id=owner_id, id=task_id))
+        tasks = visible_tasks(db, user, parent_sequence(db, sequence) or sequence) if sequence else []
         if not tasks:
             raise HTTPException(404, "任务不存在或无权查看")
         return tasks[0]
@@ -438,21 +634,14 @@ def task_router(session, current_user, notifications_enabled, record_changes):
     def update_task(
         task_id: UUID, body: TaskEdit, owner_id: int | None = None, user: User = Depends(current_user), db: Session = Depends(session)
     ):
-        fields = body.model_dump(exclude={"version", "assignee_id", "shared"})
+        fields = body.model_dump(include={"title", "group", "priority", "due"})
         statement = update(Task).values(**fields, version=Task.version + 1)
-        before = apply_change(db, user, statement, owner_id or user.id, task_id, body.version, body)
+        before, previous = apply_change(db, user, statement, owner_id or user.id, task_id, body.version, body)
         if body.group != before.group:
             check_group(db, user, body.group)
-        target = body.assignee_id if "assignee_id" in body.model_fields_set else before.assignee_id
-        if before.owner_id != user.id and (target is None or body.group != before.group):
-            raise HTTPException(403, "代管任务须保留所属小组和负责人。")
-        if target != before.assignee_id or body.group != before.group:
-            body.assignee_id = target
-            group_id = check_assignee(db, user, target, body.group, before.owner_id)
-            save_assignment(db, before.sequence, user, body, notifications_enabled)
-            set_scope(db, user, before.sequence, body, group_id)
-        update_progress(db, before.sequence, user, body, before)
-        return finish(db, user, before.sequence, before)
+        changed = save_details(db, user, before.sequence, body, previous)
+        save_assignment(db, before.sequence, user, body, notifications_enabled)
+        return finish(db, user, before.sequence, before, previous, changed)
 
     @router.patch("/{task_id}/status", response_model=TaskView, response_model_exclude_none=True)
     def set_status(
@@ -464,6 +653,22 @@ def task_router(session, current_user, notifications_enabled, record_changes):
             raise HTTPException(404, "任务不存在或已撤回")
         raise HTTPException(409, "任务流程已升级，请刷新页面后在任务详情中提交成果。")
 
+    @router.patch("/{owner_id}/{task_id}/archive", status_code=204)
+    def archive_task(owner_id: int, task_id: UUID, body: ArchiveChange,
+                     user: User = Depends(current_user), db: Session = Depends(session)):
+        update_version = update(Task).values(version=Task.version + 1)
+        before, previous = apply_change(db, user, update_version, owner_id, task_id, body.version)
+        if not before.done:
+            raise HTTPException(409, "验收通过后才能归档。")
+        if body.archived == (previous.archived_at is not None):
+            raise HTTPException(409, "归档状态已变更，请刷新后重试。")
+        if body.archived:
+            db.add(TaskArchive(task_sequence=before.sequence))
+        else:
+            db.execute(delete(TaskArchive).filter_by(task_sequence=before.sequence))
+        record_changes(db, user, before, before, action="归档了任务" if body.archived else "从归档恢复了任务")
+        db.commit()
+
     @router.delete("/{owner_id}/{task_id}", status_code=204)
     @router.delete("/{task_id}", status_code=204)
     def delete_task(
@@ -471,7 +676,9 @@ def task_router(session, current_user, notifications_enabled, record_changes):
         user: User = Depends(current_user), db: Session = Depends(session),
     ):
         # 在外键清空任务引用前归档整条时间线，同一事务内锁定并核对版本。
-        before = apply_change(db, user, update(Task).values(version=Task.version), owner_id or user.id, task_id, version)
+        before, previous = apply_change(db, user, update(Task).values(version=Task.version), owner_id or user.id, task_id, version)
+        if before.done and previous.archived_at is None:
+            raise HTTPException(409, "已完成任务请先归档，再从归档区永久删除。")
         record_changes(db, user, before, None)
         db.execute(delete(Task).where(Task.sequence == before.sequence))
         db.commit()

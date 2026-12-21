@@ -3,13 +3,13 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, literal, select, union_all
+from sqlalchemy import func, literal, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from app.modules.daily import beijing_day
 from app.modules.field import Fault, FaultEvent, FieldSession
 from app.modules.research import Id, Project, ProjectMember, ProjectTask, Registration, Season, active_projects, member_for, require_team
-from app.modules.tasks import Assignment, Task, TaskEntry, TaskProgress, managed_sequences
+from app.modules.tasks import Assignment, Executor, Task, TaskEntry, TaskProgress, managed_sequences
 from app.modules.users.access import scope_ids
 from app.modules.users.models import Department, DepartmentMember, User
 
@@ -40,8 +40,9 @@ def sources(db, user, member, projects, shared):
         .join(Assignment, Assignment.task_sequence == Task.sequence)
         .join(TaskEntry, TaskEntry.task_sequence == Task.sequence)
         .join(User, User.id == Task.owner_id)
-        .where(User.tenant_key == user.tenant_key, Task.done, Assignment.assignee_id == member.id,
-               TaskEntry.assignee_id == member.id, TaskEntry.kind == "approve")
+        .where(User.tenant_key == user.tenant_key, Task.done, TaskEntry.kind == "approve",
+               or_(Assignment.assignee_id == member.id, Task.sequence.in_(
+                   select(Executor.task_sequence).where(Executor.user_id == member.id))))
         .group_by(Task.sequence)
     )
     participants = func.json_each(FieldSession.participant_ids).table_valued("value")

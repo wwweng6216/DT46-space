@@ -1,18 +1,25 @@
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
-from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Path, Response, UploadFile
-from sqlalchemy import case, func, insert, or_, select
-from sqlalchemy.orm import Session, aliased
+from fastapi import APIRouter, Depends, Form, HTTPException, Path, UploadFile
+from pydantic import BaseModel
+from sqlalchemy import ForeignKey, case, func, insert, or_, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Mapped, Session, aliased, mapped_column
+
+from app.core.database import Base
 
 from app.modules.inbox import Activity, ActivityDetail, ActivityTrash, record_task_changes
+from app.modules.task_files import (
+    FileView, TaskFile, attach_files, download_response, files_for, read_attachment, task_file_router,
+)
 from app.modules.tasks import (
-    Assignment, Task, TaskEntry, TaskProgress, TaskView, can_manage, cancel_notices, linked_request,
+    Executor, MemberId, TaskFilter, review_condition, all_complete, can_review, is_executor,
+    Assignment, Task, TaskArchive, TaskEntry, TaskProgress, TaskView, can_manage, cancel_notices, linked_request,
     managed_sequences, task_snapshot, task_stage, visible_tasks,
 )
-from app.modules.users.models import Department, DepartmentMember, User
+from app.modules.users.models import User
 
 OwnerId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 Action = Literal["start", "comment", "submit", "approve", "return", "reopen"]
@@ -20,7 +27,6 @@ LABELS = {
     "start": "开始了任务", "comment": "评论了任务", "submit": "提交了验收",
     "approve": "验收通过", "return": "退回了成果", "reopen": "重新打开了任务",
 }
-MAX_FILE = 8 * 1024 * 1024
 
 
 def link_previous_entries(connection):
@@ -43,31 +49,71 @@ def link_previous_entries(connection):
     connection.execute(insert(ActivityDetail).from_select(["activity_id", "entry_id"], matches))
 
 
-def board_data(db, user):
-    owner = aliased(User)
+class BoardPosition(Base):
+    __tablename__ = "board_positions"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    task_sequence: Mapped[int] = mapped_column(ForeignKey("tasks.sequence", ondelete="CASCADE"), primary_key=True)
+    stage: Mapped[str]
+    position: Mapped[int]
+
+
+class BoardMove(BaseModel):
+    owner_id: MemberId
+    id: UUID
+    anchor_owner_id: MemberId
+    anchor_id: UUID
+    stage: Literal["todo", "doing", "review", "done"]
+    side: Literal["before", "after"]
+
+
+def ordered_tasks(db, user, *columns, scope):
+    from app.modules.daily import involved_tasks
+
+    stage = case((Task.done, "done"), else_=func.coalesce(TaskProgress.stage, "todo"))
+    return (involved_tasks(db, user, *columns, scope=scope)
+            .outerjoin(BoardPosition, (BoardPosition.task_sequence == Task.sequence)
+                       & (BoardPosition.user_id == user.id) & (BoardPosition.stage == stage))
+            .order_by(BoardPosition.position.nulls_last(), Task.due, Task.sequence))
+
+
+def reorder_board(db, user, move):
+    query = ordered_tasks(db, user, Task, TaskProgress, scope="team")
+    lane = {(task.owner_id, task.id): task.sequence for task, progress in db.execute(query)
+            if task_stage(task, progress) == move.stage}
+    source = lane.get((move.owner_id, move.id))
+    anchor = lane.get((move.anchor_owner_id, move.anchor_id))
+    if not source or not anchor or source == anchor:
+        raise HTTPException(409, "任务位置已变更，请刷新看板后重试。")
+    order = list(lane.values())
+    order.remove(source)
+    order.insert(order.index(anchor) + (move.side == "after"), source)
+    statement = sqlite_insert(BoardPosition)
+    db.execute(statement.on_conflict_do_update(
+        index_elements=["user_id", "task_sequence"],
+        set_={"stage": statement.excluded.stage, "position": statement.excluded.position},
+    ), [dict(user_id=user.id, task_sequence=seq, stage=move.stage, position=i)
+        for i, seq in enumerate(order)])
+    db.commit()
+
+
+def board_data(db, user, scope):
+    from app.modules.tasks import Subtask
+
     target = aliased(User)
-    departments = select(Department.open_department_id).join(DepartmentMember).where(
-        DepartmentMember.user_id == user.id, Department.tenant_key == user.tenant_key,
-    )
-    query = (
-        select(Task, TaskProgress, target.id, target.name, owner.name,
-               Task.sequence.in_(managed_sequences(db, user)).label("managed"))
-        .join(owner, owner.id == Task.owner_id)
-        .outerjoin(Assignment, Assignment.task_sequence == Task.sequence)
-        .outerjoin(target, target.id == Assignment.assignee_id)
-        .outerjoin(TaskProgress, TaskProgress.task_sequence == Task.sequence)
-        .where(owner.tenant_key == user.tenant_key)
-        .order_by(Task.group, Task.due, Task.sequence)
-    )
-    participant = or_(Task.owner_id == user.id, target.id == user.id)
-    query = query.where(or_(participant, TaskProgress.shared_department.in_(departments),
-                            Task.sequence.in_(managed_sequences(db, user))))
+    counts = (select(Subtask.task_sequence, func.count().label("total"),
+                     func.count().filter(Subtask.done).label("completed"))
+              .group_by(Subtask.task_sequence).subquery())
+    query = (ordered_tasks(db, user, Task, TaskProgress, target.id, target.name, User.name,
+                            Task.sequence.in_(managed_sequences(db, user)), counts.c.total, counts.c.completed,
+                            review_condition(db, user),
+                            Task.sequence.in_(select(Executor.task_sequence).filter_by(user_id=user.id)), scope=scope)
+             .outerjoin(target, target.id == Assignment.assignee_id)
+             .outerjoin(counts, counts.c.task_sequence == Task.sequence))
     today = datetime.now(timezone(timedelta(hours=8))).date()
     summary = {}
     cards = []
-    for task, progress, target_id, target_name, owner_name, managed in db.execute(query):
-        involved = user.id in (task.owner_id, target_id)
-        shared = bool(progress and progress.shared_department)
+    for task, progress, target_id, target_name, owner_name, managed, total, completed, reviewer, executor in db.execute(query):
         stage = task_stage(task, progress)
         overdue = not task.done and task.due < today
         if managed:
@@ -76,36 +122,52 @@ def board_data(db, user):
             group["done"] += task.done
             group["review"] += stage == "review"
             group["overdue"] += overdue
-        if involved or shared or managed:
-            cards.append(dict(
-                id=task.id, owner_id=task.owner_id, participant=involved, managed=managed, shared=shared,
-                title=task.title, group=task.group, priority=task.priority, due=task.due,
-                stage=stage, overdue=overdue, responsible=target_name or owner_name,
-                assigned=target_id is not None,
-            ))
+        cards.append(dict(
+            id=task.id, owner_id=task.owner_id, assignee_id=target_id, managed=managed,
+            participant=user.id in (task.owner_id, target_id) or executor, shared=True,
+            version=task.version, can_review=reviewer, can_manage=reviewer or target_id == user.id,
+            can_start=executor or target_id == user.id,
+            title=task.title, group=task.group, priority=task.priority, due=task.due,
+            stage=stage, overdue=overdue, responsible=target_name or owner_name,
+            assigned=True, total=total or 0, completed=completed or 0,
+        ))
     result = {"cards": cards}
     if user.role in ("captain", "leader"):
         result["summary"] = list(summary.values())
     return result
 
 
-def require_task(db, user, owner_id, task_id):
-    task = task_snapshot(db, Task.owner_id == owner_id, Task.id == task_id)
-    if not task or db.get(User, owner_id).tenant_key != user.tenant_key or (
-        user.id not in (owner_id, task.assignee_id) and not can_manage(db, user, task)
-    ):
-        raise HTTPException(404, "任务不存在或已撤回")
+def require_task(db, user, owner_id, task_id, *, history=False):
+    from app.modules.task_migration import RequestTask
+
+    tenant = select(User.id).where(User.tenant_key == user.tenant_key)
+    task = task_snapshot(db, Task.owner_id == owner_id, Task.id == task_id, Task.owner_id.in_(tenant))
+    missing = HTTPException(404, "任务不存在或已撤回")
+    if not task:
+        raise missing
+    request_id = linked_request(db, task.sequence)
+    if request_id:
+        # 旧需求链接可读合并后的历史，写入必须使用新任务的编号与版本。
+        migrated = db.get(RequestTask, request_id)
+        if migrated:
+            if not history or migrated.task_sequence is None:
+                raise missing
+            task = task_snapshot(db, Task.sequence == migrated.task_sequence, Task.owner_id.in_(tenant))
+            if not task:
+                raise missing
+        elif user.id not in (owner_id, task.assignee_id) and not can_manage(db, user, task):
+            raise missing
     return task
 
 
 def entries_for(db, user, owner_id, task_id):
-    task = require_task(db, user, owner_id, task_id)
-    # 重新分配后，新负责人只能看到自己参与期间的记录。
+    task = require_task(db, user, owner_id, task_id, history=True)
     query = (
         select(TaskEntry, User.name).join(User, User.id == TaskEntry.author_id)
-        .join(Task, Task.sequence == TaskEntry.task_sequence)
-        .where(Task.owner_id == owner_id, Task.id == task_id, User.tenant_key == user.tenant_key)
+        .where(TaskEntry.task_sequence == task.sequence, User.tenant_key == user.tenant_key)
     )
+    if not linked_request(db, task.sequence):
+        return query
     if task.assignee_id == user.id:
         query = query.where(TaskEntry.assignee_id == user.id)
     elif user.id != owner_id:
@@ -116,18 +178,24 @@ def entries_for(db, user, owner_id, task_id):
 def next_stage(db, kind, current, before, user):
     if kind == "comment":
         return current
-    worker = before.assignee_id or before.owner_id
-    if kind in ("start", "submit") and user.id != worker:
-        raise HTTPException(403, "只有负责人可以开始任务和提交成果。")
+    responsible = before.assignee_id or before.owner_id
+    if kind == "start" and user.id != responsible and not is_executor(db, user, before.sequence):
+        raise HTTPException(403, "只有负责人或执行人可以开始任务。")
+    if kind == "submit" and user.id != responsible:
+        raise HTTPException(403, "只有负责人可以提交成果。")
     if kind in ("approve", "return", "reopen"):
-        if not can_manage(db, user, before):
+        allowed = (can_manage(db, user, before, project_access=False) if kind == "reopen"
+                   else can_review(db, user, before))
+        if not allowed:
             raise HTTPException(403, "没有验收、退回或重开此任务的权限。")
         if kind != "return" and linked_request(db, before.sequence):
             raise HTTPException(409, "请在跨组需求中统一验收。")
+    if kind in ("submit", "approve") and not all_complete(db, before.sequence):
+        raise HTTPException(409, "请先完成所有子任务。")
     transitions = {
         ("todo", "start"): "doing",
-        ("todo", "submit"): "review" if before.assignee_id else "done",
-        ("doing", "submit"): "review" if before.assignee_id else "done",
+        ("todo", "submit"): "review",
+        ("doing", "submit"): "review",
         ("review", "approve"): "done",
         ("review", "return"): "doing",
         ("done", "reopen"): "doing",
@@ -138,23 +206,12 @@ def next_stage(db, kind, current, before, user):
     return stage
 
 
-def read_attachment(file):
-    filename = content = None
-    if file:
-        filename = (file.filename or "").replace("\\", "/").split("/")[-1].strip()
-        content = file.file.read(MAX_FILE + 1)
-        if len(content) > MAX_FILE:
-            raise HTTPException(413, "单个附件不能超过 8 MB。")
-        if not content or not filename or len(filename) > 180 or not filename.isprintable():
-            raise HTTPException(422, "请检查文件名和文件内容。")
-    return filename, content
-
-
 def post_entry(db: Session, user: User, owner_id: int, task_id: UUID, *, kind: Action,
-               version: int, request_id: UUID, text: str, file: UploadFile | None = None) -> TaskView:
+               version: int, request_id: UUID, text: str, file: UploadFile | None = None,
+               attachment_ids: list[UUID] | None = None, mention_ids: list[int] | None = None) -> TaskView:
     text = text.strip()
     filename, content = read_attachment(file)
-    if kind in ("comment", "submit", "return") and not (text or content):
+    if kind in ("comment", "submit", "return") and not (text or content or attachment_ids):
         raise HTTPException(422, "请填写说明或添加附件。")
 
     before = require_task(db, user, owner_id, task_id)
@@ -163,10 +220,14 @@ def post_entry(db: Session, user: User, owner_id: int, task_id: UUID, *, kind: A
         if (previous.author_id, previous.task_sequence, previous.kind, previous.text, previous.filename,
             previous.content) != (user.id, before.sequence, kind, text, filename, content):
             raise HTTPException(409, "提交编号重复，请重新提交。")
+        if [item.id for item in files_for(db, before.sequence, request_id)] != (attachment_ids or []):
+            raise HTTPException(409, "提交编号重复，请重新提交。")
         return visible_tasks(db, user, before.sequence)[0]
     task = db.get(Task, before.sequence)
     if version != task.version:
         raise HTTPException(409, "任务已变更，请重新打开后再提交。")
+    if db.scalar(select(TaskArchive.id).filter_by(task_sequence=before.sequence)):
+        raise HTTPException(409, "任务已归档，请先恢复。")
     progress = db.get(TaskProgress, task.sequence)
     stage = next_stage(db, kind, task_stage(task, progress), before, user)
     if kind != "comment":
@@ -180,9 +241,11 @@ def post_entry(db: Session, user: User, owner_id: int, task_id: UUID, *, kind: A
             cancel_notices(db, task.sequence)
     db.add(TaskEntry(id=request_id, task_sequence=task.sequence, author_id=user.id,
                      assignee_id=before.assignee_id, kind=kind, text=text, filename=filename, content=content))
+    if attachment_ids:
+        attach_files(db, user, task.sequence, attachment_ids, request_id)
     after = task_snapshot(db, Task.sequence == task.sequence)
-    action = "完成了任务" if kind == "submit" and task.done else LABELS[kind]
-    record_task_changes(db, user, before, after, action=action, entry_id=request_id)
+    record_task_changes(db, user, before, after, action=LABELS[kind], entry_id=request_id,
+                        mention_ids=mention_ids if kind == "comment" else None)
     result = visible_tasks(db, user, task.sequence)[0]
     db.commit()
     return result
@@ -191,15 +254,30 @@ def post_entry(db: Session, user: User, owner_id: int, task_id: UUID, *, kind: A
 def collaboration_router(session, current_user):
     router = APIRouter(prefix="/api/tasks")
 
+    router.include_router(task_file_router(session, current_user, entries_for))
+
     @router.get("/board")
-    def board(user: User = Depends(current_user), db: Session = Depends(session)):
-        return board_data(db, user)
+    def board(scope: TaskFilter = "related", user: User = Depends(current_user), db: Session = Depends(session)):
+        return board_data(db, user, scope)
+
+    @router.put("/board/order", status_code=204)
+    def reorder(move: BoardMove, user: User = Depends(current_user), db: Session = Depends(session)):
+        reorder_board(db, user, move)
 
     @router.get("/{owner_id}/{task_id}/entries")
     def history(owner_id: OwnerId, task_id: UUID, user: User = Depends(current_user), db: Session = Depends(session)):
-        query = entries_for(db, user, owner_id, task_id).order_by(TaskEntry.created_at)
-        return [dict(id=item.id, author=name, kind=item.kind, text=item.text, filename=item.filename,
-                     time=int(item.created_at * 1000)) for item, name in db.execute(query)]
+        entries = {}
+        query = (entries_for(db, user, owner_id, task_id)
+                 .add_columns(TaskFile.id, TaskFile.filename)
+                 .outerjoin(TaskFile, TaskFile.entry_id == TaskEntry.id)
+                 .order_by(TaskEntry.created_at, TaskEntry.id, TaskFile.position))
+        for item, name, file_id, filename in db.execute(query):
+            if item.id not in entries:
+                entries[item.id] = dict(id=item.id, author=name, kind=item.kind, text=item.text,
+                                        filename=item.filename, attachments=[], time=int(item.created_at * 1000))
+            if file_id:
+                entries[item.id]["attachments"].append(FileView(id=file_id, filename=filename))
+        return list(entries.values())
 
     @router.get("/{owner_id}/{task_id}/entries/{entry_id}/file")
     def download(owner_id: OwnerId, task_id: UUID, entry_id: UUID,
@@ -208,17 +286,17 @@ def collaboration_router(session, current_user):
         row = db.execute(query.with_only_columns(TaskEntry.filename, TaskEntry.content)).one_or_none()
         if not row or not row.filename:
             raise HTTPException(404, "附件不存在或已撤回")
-        return Response(row.content, media_type="application/octet-stream", headers={
-            "Content-Disposition": "attachment; filename*=UTF-8''" + quote(row.filename, safe=""),
-            "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store",
-        })
+        return download_response(row.filename, row.content)
 
     @router.post("/{owner_id}/{task_id}/entries", response_model=TaskView, response_model_exclude_none=True)
     def post(owner_id: OwnerId, task_id: UUID, kind: Annotated[Action, Form()],
              version: Annotated[int, Form(ge=1)], request_id: Annotated[UUID, Form()],
-             text: Annotated[str, Form(max_length=4000)] = "", file: UploadFile | None = None,
+             text: Annotated[str, Form(max_length=40000)] = "", file: UploadFile | None = None,
+             attachment_ids: Annotated[list[UUID] | None, Form(max_length=50)] = None,
+             mention_ids: Annotated[list[MemberId] | None, Form(max_length=500)] = None,
              user: User = Depends(current_user), db: Session = Depends(session)):
         return post_entry(db, user, owner_id, task_id, kind=kind, version=version,
-                          request_id=request_id, text=text, file=file)
+                          request_id=request_id, text=text, file=file,
+                          attachment_ids=attachment_ids, mention_ids=mention_ids)
 
     return router

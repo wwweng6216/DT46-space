@@ -1,13 +1,16 @@
-import { Link } from 'react-router-dom'
-import { useRef, useState } from 'react'
+import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Download, Paperclip, Pencil, X } from 'lucide-react'
-import { api, errorMessage, useAuth } from './auth'
+import { Download, Pencil } from 'lucide-react'
+import { api, errorMessage, useAuth, type Profile } from './auth'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
-import { stages, taskStage, workflowActions, type Action, type Task } from './workspace'
+import { stages, taskStage, taskSummary, workflowActions, type Action, type Task, type TaskAttachment, type Subtask } from './workspace'
+import { TaskContent } from './TaskContent'
+import { TaskRichEditor, useTaskDraft } from './TaskRichEditor'
+import { TaskPeople } from './TaskPeople'
 
 type Entry = {
+  attachments?: TaskAttachment[]
   id: string
   kind: Action
   author: string
@@ -18,30 +21,23 @@ type Entry = {
 const labels = {
   start: '开始任务', comment: '评论', submit: '提交成果', approve: '验收通过', return: '退回修改', reopen: '重新打开',
 }
-type Props = { task: Task; userId: number; close: () => void; edit?: () => void }
+export type BoardIntent = 'approve' | 'return' | 'reopen' | 'submit'
+type Props = { intent?: BoardIntent; task: Task; userId: number; members?: Profile[]; close: () => void; edit?: (task: Task) => void }
 
-export function TaskDetail({ task, userId, close, edit }: Props) {
-  const quick = !edit
-  const token = useAuth((state) => state.token)
+export function TaskDetail({ task: initial, userId, members = [], close, edit, intent }: Props) {
+  const quick = !edit && (!intent || intent === 'submit')
+  const token = useAuth(state => state.token)
   const client = useQueryClient()
-  const [text, setText] = useState('')
-  const [file, setFile] = useState<File>()
-  const [dragOver, setDragOver] = useState(false)
-  const [uploadError, setUploadError] = useState('')
-  function chooseFile(files: FileList | null) {
-    setDragOver(false)
-    if (!files?.length) return
-    if (files.length > 1 || !files[0].size || files[0].size > 8 * 1024 * 1024) {
-      setUploadError(files.length > 1 ? '一次只能添加一个附件。' : '请选择非空且不超过 8 MB 的文件。')
-      return
-    }
-    setUploadError('')
-    setFile(files[0])
-  }
-  const upload = useRef<HTMLInputElement>(null)
+  const [updated, setUpdated] = useState<Task>()
+  const task = updated && (updated.version ?? 0) > (initial.version ?? 0) ? updated : initial
+  const draft = useTaskDraft()
+  const [mentions, setMentions] = useState<number[]>([])
+  const user = members.find(member => member.id === userId)
+  const name = (id: number) => members.find(member => member.id === id)?.name ?? '#' + id
   const [requestId, setRequestId] = useState(() => crypto.randomUUID())
   const headers = { Authorization: 'Bearer ' + token }
-  const path = '/tasks/' + (task.sender_id ?? userId) + '/' + task.id + '/entries'
+  const base = '/tasks/' + (task.sender_id ?? userId) + '/' + task.id
+  const path = base + '/entries'
   const key = ['entries', userId, path]
   const history = useQuery({
     enabled: !quick,
@@ -60,29 +56,43 @@ export function TaskDetail({ task, userId, close, edit }: Props) {
       setTimeout(() => URL.revokeObjectURL(link.href), 30000)
     },
   })
+  async function refresh() {
+    await Promise.all([
+      client.invalidateQueries({ queryKey: key }),
+      client.invalidateQueries({ queryKey: ['tasks', userId] }),
+      client.invalidateQueries({ queryKey: ['board', userId] }),
+      client.invalidateQueries({ queryKey: ['feed', userId] }),
+      client.invalidateQueries({ queryKey: ['research', userId] }),
+      client.invalidateQueries({ queryKey: ['portfolio', userId] }),
+    ])
+  }
+  const toggle = useMutation({
+    async mutationFn(item: Subtask) {
+      return (await api.patch<Task>(base + '/subtasks/' + item.id, {
+        version: task.version, done: !item.done,
+      }, { headers })).data
+    },
+    onSuccess: setUpdated,
+    onSettled: refresh,
+  })
   const send = useMutation({
     async mutationFn(kind: Action) {
       const data = new FormData()
       data.set('kind', kind)
       data.set('version', String(task.version))
       data.set('request_id', requestId)
-      data.set('text', text.trim())
-      if (file) data.set('file', file)
+      data.set('text', draft.text)
+      for (const file of draft.files) data.append('attachment_ids', file.id)
+      if (kind === 'comment') {
+        for (const id of mentions) data.append('mention_ids', String(id))
+      }
       await api.post(path, data, { headers, timeout: 90000 })
     },
     async onSuccess(_, kind) {
-      setText('')
-      setFile(undefined)
+      draft.setDraft({ text: '', files: [] })
+      setMentions([])
       setRequestId(crypto.randomUUID())
-      await Promise.all([
-        client.invalidateQueries({ queryKey: key }),
-        client.invalidateQueries({ queryKey: ['tasks', userId] }),
-        client.invalidateQueries({ queryKey: ['board', userId] }),
-        client.invalidateQueries({ queryKey: ['requests', userId] }),
-        client.invalidateQueries({ queryKey: ['feed', userId] }),
-        client.invalidateQueries({ queryKey: ['research', userId] }),
-        client.invalidateQueries({ queryKey: ['portfolio', userId] }),
-      ])
+      await refresh()
       if (kind !== 'comment') close()
     },
     onError() {
@@ -90,33 +100,49 @@ export function TaskDetail({ task, userId, close, edit }: Props) {
     },
   })
   const stage = taskStage(task)
-  const actions = workflowActions(task).filter(action => !quick || action === 'submit')
-  const hasContent = Boolean(text.trim() || file)
-  const busy = send.isPending || (!quick && (history.isLoading || history.isError)) || !!uploadError
-  const prompt = stage === 'review' && task.assignee_id
+  const actions = workflowActions(task, userId).filter(action => intent ? action === intent : !quick || action === 'submit')
+  const hasContent = Boolean(draft.text.trim() || draft.files.length)
+  const locked = send.isPending || toggle.isPending
+  const busy = locked || draft.uploading || draft.text.length > 40000
+  const subtasks = task.subtasks ?? []
+  const completed = subtasks.filter(item => item.done).length
+  const prompt = intent === 'return' ? '请说明需要修改的内容' : intent === 'approve' ? '验收意见（选填）'
+    : intent === 'reopen' ? '重新打开的原因（选填）' : stage === 'review' && task.can_review
     ? '填写验收意见，退回时请说明原因'
-    : actions.includes('submit') ? '写一句成果说明、粘贴链接或添加附件' : '写评论或添加附件'
+    : actions.includes('submit') ? '填写成果说明或评论，可直接粘贴截图' : '写评论或添加附件'
   return (
-    <Modal title={quick ? '提交成果' : '任务详情'} close={() => !send.isPending && close()}>
-      {!quick && <div className="flex items-center justify-between gap-2">
-        <span className={'stage-label stage-' + stage}>{stages[stage]}</span>
-        {!task.request_id && (task.can_manage ?? !task.sender_id) && (
-          <Button variant="ghost" className="h-8 px-2" disabled={send.isPending} onClick={edit}>
+    <Modal title={intent ? labels[intent] : quick ? '提交成果' : '任务详情'} close={() => !locked && close()}>
+      <div className="task-detail flex items-center justify-between gap-2">
+        <span className={'stage-label stage-' + stage}>{task.archived_at ? '已归档' : stages[stage]}</span>
+        {edit && task.can_manage && !task.archived_at && (
+          <Button variant="ghost" className="h-8 px-2" disabled={locked || draft.uploading} onClick={() => edit(task)}>
             <Pencil size={14} /> 编辑任务
           </Button>
         )}
-      </div>}
+      </div>
       <h3 className="mt-3 text-lg font-semibold break-all">{task.title}</h3>
       <p className="mt-2 text-sm text-slate-500">{task.group} · {task.priority}优先级 · 截止 {task.due}</p>
       <p className="mt-1 text-sm text-slate-500">
-        {task.sender_id && '来自 ' + task.assigned_by + ' · '}负责人 {task.assignee_name ?? '本人'}
-        {task.shared && ' · 小组可见任务卡片'}
+        发起人 {task.assigned_by ?? '我'} · 负责人 {task.assignee_name ?? name(task.assignee_id ?? userId)} · 团队公开
       </p>
-      {task.request_id && (
-        <Link className="mt-3 inline-block text-sm text-brand" onClick={close}
-          to={'/tasks?view=requests&request=' + task.request_id}>查看跨组需求与统一验收 →</Link>
-      )}
-      {quick && task.return_reason && <p className="mt-2 break-all text-red-600">退回原因 · {task.return_reason}</p>}
+      {!!task.executor_ids?.length && <p className="mt-1 text-sm text-slate-500">执行人 {task.executor_ids.map(name).join('、')}</p>}
+      <TaskContent text={task.description} files={task.attachments} />
+      {subtasks.length > 0 && <section className="my-4">
+        <div className="mb-2 flex items-center gap-3 text-sm">
+          <strong>子任务</strong><progress aria-label="子任务进度" value={completed} max={subtasks.length} />
+          {completed}/{subtasks.length} · {Math.round(completed * 100 / subtasks.length)}%
+        </div>
+        {subtasks.map(item => <label className="people-choice" key={item.id}>
+          <input type="checkbox" checked={item.done} onChange={() => toggle.mutate(item)}
+            disabled={locked || stage === 'done' || stage === 'review' || item.assignee_id !== userId} />
+          <span className={item.done ? 'line-through text-slate-500' : ''}>{item.title}</span>
+          <span className="ml-auto shrink-0 text-slate-500">{name(item.assignee_id)}</span>
+        </label>)}
+        {completed < subtasks.length && task.assignee_id === userId &&
+          <p className="mt-2 text-sm text-slate-500">全部子任务完成后即可提交验收。</p>}
+        {toggle.isError && <p role="alert" className="text-red-600">{errorMessage(toggle.error)}</p>}
+      </section>}
+      {quick && task.return_reason && <p>{taskSummary(task.return_reason)}</p>}
       {!quick && <section className="task-history">
         <h3 className="font-semibold">协作记录</h3>
         {history.isLoading && <p role="status">加载中…</p>}
@@ -131,7 +157,7 @@ export function TaskDetail({ task, userId, close, edit }: Props) {
                 month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
               })}</time>
             </div>
-            {entry.text && <p className="mt-1 whitespace-pre-wrap">{entry.text}</p>}
+            <TaskContent text={entry.text} files={entry.attachments} />
             {entry.filename && (
               <button className="mt-2 flex max-w-full items-center gap-2 text-brand"
                 disabled={download.isPending} onClick={() => download.mutate(entry)}>
@@ -142,50 +168,31 @@ export function TaskDetail({ task, userId, close, edit }: Props) {
         ))}
         {download.isError && <p role="alert">下载失败，请刷新任务后重试。</p>}
       </section>}
-      <textarea autoFocus={quick} aria-label={quick ? '成果说明' : '协作说明'} className="task-note mt-3" placeholder={prompt} maxLength={4000}
-        rows={3} disabled={send.isPending} value={text} onChange={(event) => setText(event.target.value)} />
-      <div className="attachment-target" data-active={dragOver || undefined}
-        onDragOver={event => {
-          if (!event.dataTransfer.types.includes('Files')) return
-          event.preventDefault()
-          if (!send.isPending) setDragOver(true)
-        }}
-        onDragLeave={event => {
-          if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
-          setDragOver(false)
-        }}
-        onDrop={event => {
-          event.preventDefault()
-          if (!send.isPending) chooseFile(event.dataTransfer.files)
-        }}>
-        <input ref={upload} type="file" hidden disabled={send.isPending} onChange={(event) => {
-          chooseFile(event.target.files)
-          event.target.value = ''
-        }} />
-        <Button className="min-w-0 shrink px-1" variant="ghost" disabled={send.isPending}
-          onClick={() => upload.current?.click()}>
-          <Paperclip size={16} className="shrink-0" />
-          <span className="truncate">{dragOver ? '松开添加附件' : file?.name ?? <>添加附件<span className="drag-hint">或拖到这里</span> · 8 MB 以内</>}</span>
-        </Button>
-        {file && <Button variant="ghost" size="icon" aria-label="移除附件" disabled={send.isPending}
-          onClick={() => setFile(undefined)}><X size={16} /></Button>}
-      </div>
-      {uploadError && <p role="alert" className="mb-3 text-red-600">{uploadError}
-        <button className="ml-2 text-brand" onClick={() => setUploadError('')}>取消添加</button>
-      </p>}
-      {send.isError && <p role="alert" className="mb-3 text-red-600">{errorMessage(send.error)}</p>}
-      <div className="flex flex-wrap justify-end gap-2">
-        {quick ? <Button variant="outline" disabled={send.isPending} onClick={close}>取消</Button> :
-          <Button variant={actions.length ? 'outline' : 'default'} disabled={busy || !hasContent}
-            onClick={() => send.mutate('comment')}>发送评论</Button>}
-        {actions.map((action) => (
-          <Button key={action} variant={action === 'return' || action === 'start' ? 'outline' : 'default'}
-            disabled={busy || (['submit', 'return'].includes(action) && !hasContent)}
-            onClick={() => send.mutate(action)}>
-            {action === 'submit' ? task.sender_id ? '提交验收' : '提交并完成' : labels[action]}
-          </Button>
-        ))}
-      </div>
+      {task.archived_at ? (
+        <p className="mt-4 text-sm text-slate-500">已于 {new Date(task.archived_at * 1000).toLocaleDateString('zh-CN')} 归档，恢复后可继续协作。</p>
+      ) : <>
+        <div className="my-3 grid gap-2">
+          <TaskRichEditor key={requestId} draft={draft} label={quick ? '成果说明' : '协作说明'}
+            autoFocus={quick} placeholder={prompt} disabled={locked} />
+          {!quick && !intent && user && <fieldset disabled={locked}>
+            <TaskPeople user={user} roster={members} label="@ 提醒" selected={mentions} onChange={setMentions} />
+          </fieldset>}
+          {draft.text.length > 40000 && <p role="alert">内容过长，请缩短说明。</p>}
+        </div>
+        {send.isError && <p role="alert" className="mb-3 text-red-600">{errorMessage(send.error)}</p>}
+        <div className="flex flex-wrap justify-end gap-2">
+          {quick || intent ? <Button variant="outline" disabled={send.isPending} onClick={close}>取消</Button> :
+            <Button variant={actions.length ? 'outline' : 'default'} disabled={busy || !hasContent}
+              onClick={() => send.mutate('comment')}>发送评论</Button>}
+          {actions.map((action) => (
+            <Button key={action} variant={action === 'return' || action === 'start' ? 'outline' : 'default'}
+              disabled={busy || (action === 'approve' && !history.isSuccess) || !!mentions.length || (['submit', 'return'].includes(action) && !hasContent)}
+              onClick={() => send.mutate(action)}>
+              {action === 'submit' ? '提交验收' : labels[action]}
+            </Button>
+          ))}
+        </div>
+      </>}
     </Modal>
   )
 }

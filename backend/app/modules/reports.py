@@ -7,8 +7,11 @@ from sqlalchemy.orm import Session
 from app.modules.daily import beijing_day
 from app.modules.field import Fault, FaultEvent, FieldSession
 from app.modules.planning import Dependency, plan
-from app.modules.research import Project, ProjectMember, ProjectTask, Registration, Season, Vehicle, active_projects, require_team
-from app.modules.tasks import Assignment, Task, TaskEntry, task_views
+from app.modules.research import (
+    Project, ProjectMember, ProjectTask, Registration, Season, Vehicle, active_projects, linked_sequence,
+    project_task_views, require_team,
+)
+from app.modules.tasks import Assignment, Task, TaskEntry
 from app.modules.users.models import User
 
 
@@ -40,7 +43,7 @@ def weekly_report(db, user, start):
     # 只算当前分配下最后一次验收，重开未结的任务不计入已交付。
     latest = func.max(TaskEntry.created_at)
     approved = (select(ProjectTask.task_sequence, ProjectTask.project_id, latest)
-                .join(Task, Task.sequence == ProjectTask.task_sequence)
+                .select_from(ProjectTask).join(Task, Task.sequence == linked_sequence())
                 .join(Assignment, Assignment.task_sequence == Task.sequence)
                 .join(TaskEntry, TaskEntry.task_sequence == Task.sequence)
                 .where(ProjectTask.project_id.in_(projects), Task.done, TaskEntry.kind == "approve",
@@ -49,7 +52,7 @@ def weekly_report(db, user, start):
                 .having(latest >= since, latest < until))
     accepted = {sequence: (pid, at) for sequence, pid, at in db.execute(approved)}
     if accepted:
-        for sequence, task in task_views(db, user, sequences=accepted, include_managed=True):
+        for sequence, task in project_task_views(db, user, ProjectTask.task_sequence.in_(accepted)).items():
             pid, at = accepted[sequence]
             groups[pid]["accepted"] += 1
             groups[pid]["records"].append(dict(kind="task", at=int(at * 1000), title=task.title,

@@ -2,7 +2,7 @@ import { ArrowUpRight, ChevronRight, Pin, PinOff, Undo2 } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { Button } from './components/ui/button'
 import type { Today } from './tasks'
-import { dueLabel, taskKey, taskStage, type Task } from './workspace'
+import { dueLabel, taskKey, taskStage, taskSummary, type Task } from './workspace'
 
 export function PinButton({ task, toggle, busy }: { task: Task; toggle: (task: Task) => void; busy: boolean }) {
   const label = task.pinned ? '取消今日置顶' : '置顶到今天'
@@ -19,12 +19,12 @@ type Props = {
   submit: (task: Task) => void
   open: (task: Task) => void
   toggle: (task: Task) => void
-  complete: (task: Task) => void
+  userId: number
   busy: boolean
   expand?: () => void
 }
 
-export function TodayPanel({ data, submit, open, toggle, complete, busy, expand }: Props) {
+export function TodayPanel({ data, submit, open, toggle, userId, busy, expand }: Props) {
   return (
     <section className="panel listing daily">
       <div className="section-head">
@@ -47,21 +47,20 @@ export function TodayPanel({ data, submit, open, toggle, complete, busy, expand 
               {taskStage(task) === 'doing' && !task.return_reason && <span>进行中</span>}
               {task.assigned_by && <span>来自 {task.assigned_by}</span>}
             </span>
-            {task.return_reason && <span className="daily-reason"><Undo2 size={14} />退回 · {task.return_reason}</span>}
+            {task.return_reason && <span className="daily-reason"><Undo2 size={14} />退回 · {taskSummary(task.return_reason)}</span>}
           </button>
-          {task.sender_id ?
+          {task.assignee_id === userId && !task.subtasks?.some(sub => !sub.done) ?
             <Button className="h-9 px-3" variant="outline" onClick={() => submit(task)}>
               {task.return_reason ? '重新提交' : '提交成果'}
             </Button> :
-            <label className="daily-check"><input type="checkbox" disabled={busy} checked={false}
-              aria-label={'标记完成 ' + task.title} onChange={() => complete(task)} />完成</label>}
+            <Button variant="outline" onClick={() => open(task)}>查看任务</Button>}
         </article>
       ))}
       {data.more && (expand ?
         <Button variant="ghost" className="w-full" onClick={expand}>显示更多</Button> :
         <Link to="/tasks" className="block py-2 text-center text-brand">查看全部待办</Link>)}
       <div className="daily-follow">
-        <Link to="/tasks?status=review">待我验收 <b>{data.review}</b></Link>
+        <Link to="/tasks?scope=review">待我验收 <b>{data.review}</b></Link>
         <Link to="/tasks?status=waiting">等验收 <b>{data.waiting}</b></Link>
         <Link to="/tasks?status=following">我派出的 <b>{data.following}</b><ArrowUpRight size={14} /></Link>
       </div>

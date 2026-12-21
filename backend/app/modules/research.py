@@ -12,7 +12,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from app.core.database import Base
 from app.modules.inbox import Activity
 from app.modules.tasks import (
-    NewTask, Task, can_manage, dispatch_project_task, task_snapshot, task_views,
+    NewTask, Task, can_manage, dispatch_project_task, notify_project_leaders, project_group, task_snapshot, task_views,
 )
 from app.modules.users.access import audit
 from app.modules.users.models import DirectoryMember, User
@@ -121,9 +121,24 @@ class ProjectTask(Base):
     task_sequence: Mapped[int] = mapped_column(
         ForeignKey("task_assignments.task_sequence", ondelete="CASCADE"), primary_key=True,
     )
+    # 合并的跨组需求可涉及多个项目。每个项目保留独立的排期、依赖与故障外键。
+    parent_sequence: Mapped[int | None] = mapped_column(ForeignKey("tasks.sequence", ondelete="CASCADE"))
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), index=True)
     dispatched: Mapped[bool]
     vehicle_ids: Mapped[list[int]] = mapped_column(JSON, default=list)
+
+
+def linked_sequence():
+    return func.coalesce(ProjectTask.parent_sequence, ProjectTask.task_sequence)
+
+
+def project_task_views(db, user, *filters):
+    # 对外展示统一任务，排期、故障和统计仍用各自项目内的关联序号。
+    links = dict(db.execute(select(ProjectTask.task_sequence, linked_sequence()).where(*filters)).all())
+    if not links:
+        return {}
+    views = dict(task_views(db, user, sequences=set(links.values()), include_managed=True))
+    return {sequence: views[target] for sequence, target in links.items() if target in views}
 
 
 Id = Annotated[int, Field(gt=0, le=2**63 - 1)]
@@ -296,6 +311,35 @@ def can_request_for_project(db, user, project_id):
     return db.scalar(select(ProjectRole.user_id).filter_by(project_id=project_id, user_id=user.id)) is not None
 
 
+def prepare_project_task(db, user, sequence, body):
+    project = get_project(db, user, body.project_id)
+    member = db.get(ProjectMember, (project.id, user.id))
+    dispatch = user.role == "captain" or (
+        member is not None and member.access in ("dispatch", "manage")
+        and db.get(DirectoryMember, user.id) is not None
+    )
+    unrestricted = can_request_for_project(db, user, project.id)
+    if not unrestricted and not dispatch:
+        raise HTTPException(403, "无权向该项目添加任务。")
+    if body.project_version is not None:
+        advance_version(project, ProjectChange(version=body.project_version))
+    elif not unrestricted:
+        raise HTTPException(409, "请从兵种项目打开新建任务。")
+
+    # 项目负责人可以跨组安排任务，只有项目内派发才授予项目管理员排期权限。
+    group_id = None
+    if dispatch and body.project_version is not None:
+        group_id = project_group(db, user, body.assignee_id, body.group, project.id, required=not unrestricted)
+    if not unrestricted and body.executor_ids:
+        members = set(db.scalars(select(ProjectMember.user_id).filter_by(project_id=project.id)))
+        if not set(body.executor_ids) <= members:
+            raise HTTPException(403, "执行人须属于本项目。")
+    if group_id:
+        notify_project_leaders(db, user, body, group_id, sequence)
+    audit(db, user, "新建研发任务", f"{project.name} (#{project.id}) · {body.title}")
+    return ProjectTask(task_sequence=sequence, project_id=project.id, dispatched=group_id is not None, vehicle_ids=[])
+
+
 def update_project_team(db, user, project, team):
     pairs = {(role.discipline.casefold(), role.user_id) for role in team.roles}
     if len(pairs) != len(team.roles):
@@ -440,13 +484,12 @@ def overview(db, user):
         projects[m.project_id]["milestones"].append(dict(id=m.id, name=m.name, planned=m.planned, actual=m.actual))
 
     counts = (select(ProjectTask.project_id, func.count(), func.count().filter(Task.done))
-              .join(Task, Task.sequence == ProjectTask.task_sequence)
+              .select_from(ProjectTask).join(Task, Task.sequence == linked_sequence())
               .where(ProjectTask.project_id.in_(projects)).group_by(ProjectTask.project_id))
     for project_id, total, done in db.execute(counts):
         projects[project_id].update(task_count=total, done_count=done)
     if any(p["task_count"] for p in projects.values()):
-        scope = select(ProjectTask.task_sequence).where(ProjectTask.project_id.in_(projects))
-        visible = dict(task_views(db, user, sequences=scope, include_managed=True))
+        visible = project_task_views(db, user, ProjectTask.project_id.in_(projects))
         if visible:
             links = (select(ProjectTask.task_sequence, ProjectTask.project_id, ProjectTask.vehicle_ids)
                      .where(ProjectTask.task_sequence.in_(visible)).order_by(ProjectTask.task_sequence.desc()))
@@ -636,24 +679,43 @@ def research_router(session, current_user, notifications_enabled):
 
     @router.post("/projects/{project_id}/links")
     def link(project_id: Id, body: TaskLink, user: User = Depends(current_user), db: Session = Depends(session)):
+        from app.modules.task_migration import migrated_children
+
         project = change_project(db, user, project_id, body)
         validate_vehicles(db, project_id, body.vehicle_ids)
-        task = task_snapshot(db, Task.owner_id == body.owner_id, Task.id == body.task_id)
+        task = task_snapshot(db, Task.owner_id == body.owner_id, Task.id == body.task_id,
+                             Task.sequence.not_in(migrated_children()))
         if (not task or not task.assignee_id or db.get(User, body.owner_id).tenant_key != user.tenant_key
                 or not can_manage(db, user, task)):
             raise HTTPException(404, "任务不存在或无权关联。")
         if db.get(Task, task.sequence).version != body.task_version:
             raise HTTPException(409, "任务已变更，请刷新后重试。")
-        existing = db.get(ProjectTask, task.sequence)
+        existing = db.scalar(select(ProjectTask).where(
+            ProjectTask.project_id == project_id, linked_sequence() == task.sequence,
+        ))
         if existing:
-            if existing.project_id != project_id:
-                raise HTTPException(409, "任务已关联其他项目。")
             existing.vehicle_ids = body.vehicle_ids
         else:
+            if db.scalar(select(ProjectTask.task_sequence).where(linked_sequence() == task.sequence)):
+                raise HTTPException(409, "任务已关联其他项目。")
             db.add(ProjectTask(task_sequence=task.sequence, project_id=project_id,
                                dispatched=False, vehicle_ids=body.vehicle_ids))
             db.execute(update(Activity).where(Activity.task_sequence == task.sequence).values(shared_completion=False))
         return finish(db, user, project, "关联研发任务", task.title)
+
+    @router.delete("/projects/{project_id}/links")
+    def unlink(project_id: Id, body: TaskLink, user: User = Depends(current_user), db: Session = Depends(session)):
+        project = change_project(db, user, project_id, body)
+        row = db.execute(select(ProjectTask, Task).join(Task, Task.sequence == linked_sequence()).where(
+            ProjectTask.project_id == project_id, Task.owner_id == body.owner_id, Task.id == body.task_id,
+        )).one_or_none()
+        if not row:
+            raise HTTPException(404, "项目中没有这项任务。")
+        link, task = row
+        if task.version != body.task_version:
+            raise HTTPException(409, "任务已变更，请刷新后重试。")
+        db.delete(link)
+        return finish(db, user, project, "解除任务关联", task.title)
 
     @router.post("/projects/{project_id}/tasks")
     def dispatch(project_id: Id, body: Dispatch, user: User = Depends(current_user), db: Session = Depends(session)):

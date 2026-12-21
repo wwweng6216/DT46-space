@@ -1,0 +1,53 @@
+.modal:has(.task-form, .task-detail) { width: min(640px, 94vw); }
+.task-form { display: grid; grid-template-columns: minmax(0,1fr); gap: 18px; }
+.task-schedule { display: grid; grid-template-columns: 1.1fr .75fr 1.15fr; gap: 12px; }
+.task-schedule :is(input, select) { min-width: 0; height: 44px; }
+.task-people, .task-composer { min-width: 0; border: 1px solid var(--stroke); border-radius: 10px; font-size: 14px; }
+.task-people > button { display: flex; align-items: center; gap: 14px; width: 100%; padding: 10px 12px; }
+.task-people > button span:nth-child(2) { overflow-wrap: anywhere; }
+.task-people > button:disabled svg { display: none; }
+.people-list { border-top: 1px solid var(--line); padding: 0 10px 6px; }
+.people-list summary { padding: 6px 0; cursor: pointer; }
+.modal .people-list input[type=search] { padding: 7px 10px; margin: 8px 0; }
+.modal .people-choice { display: flex; gap: 10px; align-items: center; padding: 7px; border-radius: 6px; overflow-wrap: anywhere; }
+.people-choice:has(input:enabled):hover { cursor: pointer; background: var(--hover); }
+.modal .people-choice input { width: 16px; height: 16px; margin: 0; padding: 0; accent-color: var(--focus); flex-shrink: 0; }
+.task-subrow { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.modal .task-subrow :is(input, select) { margin: 0; padding: 8px; min-width: 0; }
+.task-subrow select { width: 33%; flex-shrink: 0; }
+.task-composer:focus-within, .task-composer[data-active] { border-color: var(--focus); }
+.task-composer[data-active] { background: var(--selected); }
+.rich-tools, .rich-link, .add-task-file, .task-file { display: flex; align-items: center; }
+.rich-tools { gap: 2px; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+.rich-tools button { width: 32px; height: 30px; display: grid; place-items: center; border-radius: 6px; color: var(--secondary); }
+.rich-tools svg { width: 16px; height: 16px; }
+.rich-tools button:hover, .rich-tools button[aria-pressed=true] { color: var(--focus); background: var(--selected); }
+.rich-link { gap: 8px; padding: 6px 10px; white-space: nowrap; }
+.modal .rich-link input { margin: 0; padding: 5px; min-width: 0; }
+.task-rich { font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.task-rich .tiptap { padding: 12px; min-height: 110px; max-height: 38dvh; overflow-y: auto; outline: none; }
+.tiptap:has(> p:only-child > br:only-child)::before { content: attr(data-placeholder); float: left; height: 0; color: var(--muted); pointer-events: none; }
+.task-rich em { font-synthesis: style; }
+.task-rich ul { list-style: disc; padding-left: 22px; }
+.task-rich ol { list-style: decimal; padding-left: 22px; }
+.task-rich blockquote { border-left: 3px solid var(--stroke); padding-left: 10px; }
+.task-rich pre { white-space: pre-wrap; }
+.task-rich a { color: var(--focus); text-decoration: underline; }
+.task-rich img { max-width: 100%; max-height: 420px; object-fit: contain; margin-block: 6px; border-radius: 6px; }
+.inline-picture { position: relative; width: fit-content; min-width: 36px; min-height: 36px; max-width: 100%; }
+.inline-picture > button[aria-label="移除图片"] { position: absolute; right: 4px; top: 4px; border-radius: 50%; padding: 5px; background: var(--surface); box-shadow: var(--shadow); }
+.add-task-file { width: 100%; border-top: 1px dashed var(--stroke); padding: 10px; color: var(--muted); font-size: 13px; gap: 7px; text-align: left; }
+.task-file { margin: 6px 0; padding: 6px 10px; background: var(--subtle); font-size: 13px; gap: 8px; border-radius: 8px; }
+.task-file img { width: 48px; height: 42px; border-radius: 5px; object-fit: cover; }
+@media (max-width: 540px) {
+  .modal:has(.task-form, .task-detail) { padding: 16px; }
+  .task-schedule { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .task-schedule label:last-child { grid-column: 1 / -1; }
+  .task-rich .tiptap { font-size: 16px; }
+  .modal .people-choice, .task-people > button { min-height: 44px; }
+  .rich-tools button { height: 40px; }
+}
+
+.task-thumbnail { display: block; cursor: zoom-in; max-width: 100%; }
+.task-lightbox { position: fixed; z-index: 61; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(94vw, 1500px); }
+.task-lightbox img { width: 100%; height: 80dvh; object-fit: contain; }

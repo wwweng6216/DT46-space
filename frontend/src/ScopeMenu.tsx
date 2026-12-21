@@ -66,7 +66,7 @@ function ProjectMenu({ userId, projectId, close }: Pick<Props, 'userId' | 'proje
 
 function GroupMenu({ rows, groups, roster, preview, selected, close }: Props) {
   const [folded, setFolded] = useState<string[]>([])
-  const prefix = roster ? '/members?department=' : preview ? '/tasks?group=' : '/tasks?view=board&group='
+  const prefix = roster ? '/members?department=' : preview ? '/tasks?group=' : '/board?group='
   return (
     <>
       {rows.map(row => {

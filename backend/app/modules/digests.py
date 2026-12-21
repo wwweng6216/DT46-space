@@ -11,7 +11,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.core.database import Base
 from app.integrations.feishu import send_card
-from app.modules.daily import beijing_day, daily_rows, follow_up_filters, involved_tasks
+from app.modules.daily import beijing_day, daily_rows, involved_tasks
 from app.modules.reports import monday, risks, weekly_report
 from app.modules.tasks import Task
 from app.modules.users.models import DirectoryMember, User
@@ -73,8 +73,7 @@ def daily_message(db, user, today):
     rows, recommended, more = daily_rows(db, user, today, 5)
     if recommended:
         rows = []
-    review = follow_up_filters(db, user)["review"]
-    count = db.scalar(involved_tasks(user, func.count()).where(~Task.done, review))
+    count = db.scalar(involved_tasks(db, user, func.count(), scope="review"))
     lines = []
     if rows:
         titles = dict(db.execute(select(Task.sequence, Task.title).where(

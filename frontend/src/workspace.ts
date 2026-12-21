@@ -9,7 +9,17 @@ export const priorities = ['高', '中', '低']
 export const stages = { todo: '待开始', doing: '进行中', review: '待验收', done: '已完成' }
 export type Stage = keyof typeof stages
 export type Action = 'start' | 'comment' | 'submit' | 'approve' | 'return' | 'reopen'
+export type Subtask = { id: string; title: string; assignee_id: number; done: boolean }
+export type TaskAttachment = { id: string; filename: string }
 export type Task = {
+  archived_at?: number
+  description?: string
+  executor_ids?: number[]
+  subtasks?: Subtask[]
+  attachments?: TaskAttachment[]
+  can_review?: boolean
+  project_id?: number
+  project_version?: number
   id: string
   pinned?: boolean
   return_reason?: string | null
@@ -35,15 +45,18 @@ export function taskStage(task: Task): Stage {
   return task.done ? 'done' : task.stage ?? 'todo'
 }
 
-export function workflowActions(task: Task): Action[] {
+export function workflowActions(task: Task, userId: number): Action[] {
+  if (task.archived_at) return []
   const stage = taskStage(task)
-  if (task.can_manage === false) return []
-  if (stage === 'done') return task.request_id || (task.sender_id && !task.can_manage) ? [] : ['reopen']
-  if (task.request_id && task.assignee_id) return stage === 'review' ? ['return'] : []
-  if (task.assignee_id) return stage === 'review' ? ['approve', 'return'] : []
-  if (stage === 'todo') return ['start', 'submit']
-  return stage === 'doing' ? ['submit'] : []
+  if (stage === 'done') return task.can_manage && !task.schedule_only ? ['reopen'] : []
+  if (stage === 'review') return task.can_review ? ['approve', 'return'] : []
+  const actions: Action[] = []
+  const responsible = task.assignee_id === userId
+  if (stage === 'todo' && (responsible || task.executor_ids?.includes(userId))) actions.push('start')
+  if (responsible && !task.subtasks?.some(item => !item.done)) actions.push('submit')
+  return actions
 }
+
 export type Activity = {
   id: string
   expense_id?: string
@@ -198,4 +211,17 @@ export function changeTask(data: Workspace, task: Task, name: string, remove = f
     unread: false,
   }
   return { ...data, tasks, events: [event, ...data.events] }
+}
+
+export function isRichContent(text: string) {
+  return /^<(p|ul|ol|blockquote|pre|img)\b/i.test(text)
+}
+
+export function taskSummary(text: string) {
+  if (!isRichContent(text)) return text
+  const template = document.createElement('template')
+  template.innerHTML = text
+  for (const image of template.content.querySelectorAll('img')) image.replaceWith('[图片]')
+  for (const block of template.content.querySelectorAll('p, li, br, pre, blockquote')) block.after(' ')
+  return template.content.textContent?.trim() ?? ''
 }

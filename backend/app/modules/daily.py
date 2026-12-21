@@ -10,9 +10,9 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.core.database import Base
 from app.modules.collaboration import OwnerId
-from app.modules.tasks import Assignment, Task, TaskEntry, TaskProgress, managed_sequences, task_snapshot, task_views
-from app.modules.users.access import grants
+from app.modules.tasks import Assignment, Task, TaskArchive, TaskEntry, TaskProgress, TaskFilter, is_executor, scope_condition, task_snapshot, task_views
 from app.modules.users.models import User
+from app.modules.task_files import TaskFile
 
 
 class DailyPin(Base):
@@ -31,17 +31,9 @@ def beijing_day():
 
 
 def follow_up_filters(db, user):
-    from app.modules.requests import RequestPart
-
     review = TaskProgress.stage == "review"
-    sent = (Task.owner_id == user.id) & Assignment.assignee_id.is_not(None)
-    actionable = sent & review
-    if user.role != "captain" and not (user.role == "leader" and grants(user).cross_assign):
-        # 派发授权本身不包含验收。跨组需求由原发起人统一验收。
-        actionable &= or_(
-            Task.sequence.in_(managed_sequences(db, user)),
-            Task.sequence.in_(select(RequestPart.task_sequence).where(RequestPart.task_sequence.is_not(None))),
-        )
+    sent = (Task.owner_id == user.id) & (Assignment.assignee_id != user.id)
+    actionable = scope_condition(db, user, "review")
     return {
         "review": actionable,
         "waiting": review & (Assignment.assignee_id == user.id),
@@ -49,16 +41,17 @@ def follow_up_filters(db, user):
     }
 
 
-def involved_tasks(user, *columns):
-    # 分别利用 owner_id 和 assignee_id 索引，避免每次刷新遍历全队历史。
-    sequences = select(Task.sequence).where(Task.owner_id == user.id).union_all(
-        select(Assignment.task_sequence).where(Assignment.assignee_id == user.id))
+def involved_tasks(db, user, *columns, scope="related", archived=False):
+    from app.modules.task_migration import migrated_children
+
     return (
         select(*columns).select_from(Task)
         .join(User, User.id == Task.owner_id)
+        .outerjoin(TaskArchive, TaskArchive.task_sequence == Task.sequence)
+        .where(TaskArchive.id.is_not(None) if archived else TaskArchive.id.is_(None))
         .outerjoin(Assignment, Assignment.task_sequence == Task.sequence)
         .outerjoin(TaskProgress, TaskProgress.task_sequence == Task.sequence)
-        .where(User.tenant_key == user.tenant_key, Task.sequence.in_(sequences))
+        .where(User.tenant_key == user.tenant_key, Task.sequence.not_in(migrated_children()), scope_condition(db, user, scope))
     )
 
 
@@ -69,18 +62,20 @@ def daily_rows(db, user, today, limit):
                                    TaskEntry.assignee_id == user.id, TaskEntry.kind != "comment")
         .order_by(TaskEntry.created_at.desc(), TaskEntry.id.desc()).limit(1).correlate(Task).scalar_subquery()
     )
+    attachment = (select(TaskFile.filename).where(TaskFile.entry_id == TaskEntry.id)
+                  .order_by(TaskFile.position).limit(1).correlate(TaskEntry).scalar_subquery())
     pinned = DailyPin.day.is_not(None)
     returned = TaskEntry.kind == "return"
     rank = case((pinned, 0), (returned, 1), (Task.due < today, 2), (Task.due == today, 3),
                 (TaskProgress.stage == "doing", 4), else_=5)
     priority = case((Task.priority == "高", 0), (Task.priority == "中", 1), else_=2)
     query = (
-        involved_tasks(user, Task.sequence, pinned.label("pinned"), rank.label("rank"),
-                       TaskEntry.text, TaskEntry.filename)
+        involved_tasks(db, user, Task.sequence, pinned.label("pinned"), rank.label("rank"),
+                       TaskEntry.text, func.coalesce(TaskEntry.filename, attachment).label("filename"))
         .outerjoin(DailyPin, (DailyPin.task_sequence == Task.sequence) & (DailyPin.user_id == user.id)
                    & (DailyPin.day == today))
         .outerjoin(TaskEntry, (TaskProgress.stage == "doing") & (TaskEntry.id == last_action) & returned)
-        .where(~Task.done, or_(Assignment.assignee_id.is_(None), Assignment.assignee_id == user.id),
+        .where(~Task.done, or_(Assignment.assignee_id == user.id, scope_condition(db, user, "executing")),
                TaskProgress.stage.is_distinct_from("review"))
         .order_by(rank, Task.due, priority, Task.sequence)
         .limit(limit + 1)
@@ -111,11 +106,12 @@ def daily_router(session, current_user):
         measures.update({key: pending & condition for key, condition in follow_up_filters(db, user).items()})
         stats = dict.fromkeys(measures, 0)
         groups = []
-        totals = involved_tasks(user, Task.group, *(func.count().filter(test).label(key) for key, test in measures.items()))
+        totals = involved_tasks(db, user, Task.group, *(func.count().filter(test).label(key) for key, test in measures.items()))
         for values in db.execute(totals.group_by(Task.group)).mappings():
             groups.append(dict(name=values["group"], total=values["todo"] + values["done"], done=values["done"]))
             for key in stats:
                 stats[key] += values[key]
+        stats["review"] = db.scalar(involved_tasks(db, user, func.count(), scope="review"))
         rows, recommended, more = daily_rows(db, user, today, limit)
         items = []
         if rows:
@@ -132,7 +128,9 @@ def daily_router(session, current_user):
     def pin(owner_id: OwnerId, task_id: UUID, body: PinChange,
             user: User = Depends(current_user), db: Session = Depends(session)):
         task = task_snapshot(db, Task.owner_id == owner_id, Task.id == task_id)
-        if not task or (task.assignee_id or task.owner_id) != user.id or db.get(User, owner_id).tenant_key != user.tenant_key:
+        if not task or db.get(User, owner_id).tenant_key != user.tenant_key or (
+            task.assignee_id != user.id and not is_executor(db, user, task.sequence)
+        ):
             raise HTTPException(404, "任务不存在或已改派")
         progress = db.get(TaskProgress, task.sequence)
         if body.pinned and (task.done or (progress and progress.stage == "review")):
@@ -147,14 +145,19 @@ def daily_router(session, current_user):
         db.commit()
 
     @router.get("/page")
-    def page(status: Literal["all", "todo", "done", "today", "overdue", "review", "following", "waiting"] = "todo",
+    def page(scope: TaskFilter = "related",
+             status: Literal["all", "todo", "done", "archived", "today", "overdue", "review", "following", "waiting"] = "todo",
              group: list[str] = Query(default=[]), q: str = Query(default="", max_length=200),
              before: int | None = Query(default=None, gt=0, le=2**63 - 1), limit: int = Query(default=30, ge=1, le=100),
              user: User = Depends(current_user), db: Session = Depends(session)):
         today = beijing_day()
         db.connection().exec_driver_sql("BEGIN")
-        query = involved_tasks(user, Task.sequence)
-        if status != "all":
+        if status == "review":
+            scope = "review"
+        archived = status == "archived"
+        cursor = TaskArchive.id if archived else Task.sequence
+        query = involved_tasks(db, user, Task.sequence, cursor.label("cursor"), scope=scope, archived=archived)
+        if status not in ("all", "archived"):
             query = query.where(Task.done == (status == "done"))
         if status == "today":
             query = query.where(Task.due == today)
@@ -167,16 +170,16 @@ def daily_router(session, current_user):
         if q.strip():
             query = query.where(Task.title.contains(q.strip(), autoescape=True))
         if before is not None:
-            query = query.where(Task.sequence < before)
-        ids = db.scalars(query.order_by(Task.sequence.desc()).limit(limit + 1)).all()
+            query = query.where(cursor < before)
+        rows = db.execute(query.order_by(cursor.desc()).limit(limit + 1)).all()
+        ids = [row.sequence for row in rows[:limit]]
         items = []
         if ids:
             pinned = set(db.scalars(select(DailyPin.task_sequence).where(
-                DailyPin.user_id == user.id, DailyPin.day == today, DailyPin.task_sequence.in_(ids[:limit]))))
-            views = task_views(db, user, sequences=ids[:limit])
-            items = [dict(**view.model_dump(exclude_none=True), pinned=seq in pinned)
-                     for seq, view in views]
-        groups = [] if before else db.scalars(involved_tasks(user, Task.group).distinct()).all()
-        return {"items": items, "groups": groups, "next": ids[limit - 1] if len(ids) > limit else None}
+                DailyPin.user_id == user.id, DailyPin.day == today, DailyPin.task_sequence.in_(ids))))
+            views = dict(task_views(db, user, sequences=ids))
+            items = [dict(**views[seq].model_dump(exclude_none=True), pinned=seq in pinned) for seq in ids]
+        groups = [] if before else db.scalars(involved_tasks(db, user, Task.group, scope=scope, archived=archived).distinct()).all()
+        return {"items": items, "groups": groups, "next": rows[limit - 1].cursor if len(rows) > limit else None}
 
     return router

@@ -1,16 +1,25 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { CalendarDays, Flag, GripVertical, List, Users } from 'lucide-react'
-import { useState } from 'react'
+import { Archive, CalendarDays, Flag, GripVertical } from 'lucide-react'
+import { useState, type ReactNode } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { useTaskArchive } from './tasks'
 import { api, errorMessage, useAuth } from './auth'
+import { Modal } from './components/ui/dialog'
+import { Button } from './components/ui/button'
+import type { BoardIntent } from './TaskDetail'
+import { useBoardDrag } from './useBoardDrag'
 import { taskGroupScope, type GroupRow } from './groups'
 import { stages, taskStage, workflowActions, type Stage, type Task } from './workspace'
 
 type Card = Pick<Task, 'id' | 'title' | 'group' | 'priority' | 'due'> & {
+  version: number
+  can_manage: boolean
+  can_review: boolean
+  can_start: boolean
   owner_id: number
-  assigned: boolean
-  participant: boolean
-  managed: boolean
-  shared: boolean
+  assignee_id: number
+  completed: number
+  total: number
   responsible: string
   stage: Stage
   overdue: boolean
@@ -18,80 +27,126 @@ type Card = Pick<Task, 'id' | 'title' | 'group' | 'priority' | 'due'> & {
 type Summary = { group: string; done: number; total: number; review: number; overdue: number }
 type Board = { cards: Card[]; summary?: Summary[] }
 type Props = {
+  scopePicker: ReactNode
+  taskScope: string
   userId: number
   groups: GroupRow[]
   group: string
   select: (group: string) => void
-  showList: () => void
   open: (ownerId: number, id: string) => void
-  submit: (task: Task) => void
+  submit: (task: Task, intent: BoardIntent) => void
 }
 
-function canMove(card: Card, userId: number) {
-  const worker = card.assigned ? card.participant && card.owner_id !== userId : card.owner_id === userId
-  return worker && (card.stage === 'todo' || card.stage === 'doing')
+const lanes = Object.keys(stages) as Stage[]
+const cues = {
+  start: '开始任务', submit: '填写成果', approve: '查看成果并验收', return: '填写退回原因', reopen: '重新打开',
 }
 
-function dropAction(card: Card, stage: Stage) {
-  if (card.stage === 'todo' && stage === 'doing') return 'start'
-  if (stage === (card.assigned ? 'review' : 'done')) return 'submit'
+function cardKey(card: Card) {
+  return card.owner_id + '/' + card.id
 }
 
-export function TaskBoard({ userId, groups, group, select, showList, open, submit }: Props) {
+function dropAction(card: Card, stage: Stage, userId: number) {
+  if (card.stage === 'todo' && stage === 'doing' && card.can_start) return 'start'
+  if ((card.stage === 'todo' || card.stage === 'doing') && stage === 'review' &&
+      card.assignee_id === userId && card.total === card.completed) return 'submit'
+  if (card.stage === 'review' && card.can_review) {
+    if (stage === 'done') return 'approve'
+    if (stage === 'doing') return 'return'
+  }
+  if (card.stage === 'done' && card.can_manage && stage === 'doing') return 'reopen'
+}
+
+type Operation = { card: Card } & (
+  | { action: 'start' | BoardIntent }
+  | { action: 'sort'; anchor: Card; side: 'before' | 'after' }
+)
+
+export function TaskBoard({ scopePicker, userId, taskScope, groups, group, select, open, submit }: Props) {
   const token = useAuth((state) => state.token)
   const [overdue, setOverdue] = useState(false)
   const board = useQuery({
-    queryKey: ['board', userId],
+    queryKey: ['board', userId, taskScope],
     staleTime: 0,
     refetchInterval: 15000,
     queryFn: async ({ signal }) => (await api.get<Board>('/tasks/board', {
-      headers: { Authorization: 'Bearer ' + token }, signal,
+      headers: { Authorization: 'Bearer ' + token }, signal, params: { scope: taskScope },
     })).data,
   })
   const client = useQueryClient()
-  const [dragging, setDragging] = useState<Card>()
-  const [target, setTarget] = useState<Stage>()
+  const [params] = useSearchParams()
+  const archiveParams = new URLSearchParams(params)
+  archiveParams.set('archive', '1')
+  archiveParams.delete('view')
+  const archive = useTaskArchive(userId)
+  const [menu, setMenu] = useState<Card>()
   const move = useMutation({
-    async mutationFn({ card, action }: { card: Card; action: 'start' | 'submit' }) {
-      const path = '/tasks/' + card.owner_id + '/' + card.id
+    async mutationFn(operation: Operation) {
+      const { card, action } = operation
+      const path = '/tasks/' + cardKey(card)
       const headers = { Authorization: 'Bearer ' + token }
-      const { data: task } = await api.get<Task>(path, { headers })
-      if (taskStage(task) !== card.stage || card.assigned !== Boolean(task.sender_id) ||
-          !workflowActions(task).includes(action)) return 'stale'
-      if (action === 'submit') return task
+      if (action === 'sort') {
+        await api.put('/tasks/board/order', {
+          owner_id: card.owner_id, id: card.id, stage: card.stage, side: operation.side,
+          anchor_owner_id: operation.anchor.owner_id, anchor_id: operation.anchor.id,
+        }, { headers })
+        return '已保存个人排序'
+      }
+      if (action !== 'start') {
+        const { data: task } = await api.get<Task>(path, { headers })
+        if (taskStage(task) !== card.stage || !workflowActions(task, userId).includes(action)) {
+          return '任务已变更，请重新确认。'
+        }
+        return { task, action }
+      }
       const data = new FormData()
       data.set('kind', action)
-      data.set('version', String(task.version))
+      data.set('version', String(card.version))
       data.set('request_id', crypto.randomUUID())
       await api.post(path + '/entries', data, { headers })
-      return 'started'
+      return '已开始任务'
     },
-    async onSettled(result) {
+    onSuccess(result) {
+      if (typeof result === 'object') submit(result.task, result.action)
+    },
+    async onSettled(result, _, operation) {
       if (typeof result === 'object') return
-      await Promise.all(['board', 'tasks', 'research', 'feed', 'requests'].map(key =>
-        client.invalidateQueries({ queryKey: [key, userId] })))
+      const keys = operation.action === 'sort' ? ['board'] : ['board', 'tasks', 'research', 'feed', 'portfolio']
+      await Promise.all(keys.map(key => client.invalidateQueries({ queryKey: [key, userId] })))
     },
   })
-  function moveCard(card: Card, action: 'start' | 'submit') {
-    if (move.isPending) return
-    move.mutate({ card, action }, {
-      onSuccess(result) {
-        if (typeof result === 'object') submit(result)
-      },
-    })
+  function advance(card: Card, action: keyof typeof cues) {
+    setMenu(undefined)
+    move.mutate({ card, action })
   }
-  function endDrag() {
-    setDragging(undefined)
-    setTarget(undefined)
+  function sort(card: Card, anchor: Card, side: 'before' | 'after') {
+    setMenu(undefined)
+    move.mutate({ card, action: 'sort', anchor, side })
   }
   const scope = taskGroupScope(groups, group)
   const cards = board.data?.cards.filter((card) => (!group || scope.has(card.group)) && (!overdue || card.overdue)) ?? []
   const summary = board.data?.summary?.filter(row => !group || scope.has(row.group))
+  const { drag, begin, suppressClick } = useBoardDrag<Card>((card, { stage, position }) => {
+    if (stage !== card.stage) {
+      const action = dropAction(card, stage, userId)
+      if (action) advance(card, action)
+      return
+    }
+    if (!position) return
+    const items = cards.filter(item => item.stage === stage)
+    const index = items.findIndex(item => cardKey(item) === cardKey(card))
+    const anchor = items.findIndex(item => cardKey(item) === position.anchor)
+    if (index < 0 || anchor < 0 || anchor === index) return
+    const destination = anchor + Number(position.side === 'after') - Number(index < anchor)
+    if (index !== destination) sort(card, items[anchor], position.side)
+  })
+  const siblings = menu ? cards.filter(item => item.stage === menu.stage) : []
+  const current = menu ? siblings.findIndex(item => cardKey(item) === cardKey(menu)) : -1
   return (
     <section className="board">
-      <div className="board-toolbar">
-        <h2>{group ? '小组看板' : '全部任务'}<span className="board-count">{cards.length}</span></h2>
-        <button className="view-switch" onClick={showList}><List size={16} />任务列表</button>
+      <div className="board-toolbar board-filters">
+        {scopePicker}
+        <Link className="archive-link" aria-label="已归档" to={'/board?' + archiveParams}><Archive size={18} /><span>已归档</span></Link>
         <div className="flex items-center gap-3">
           <button className="overdue-filter" aria-pressed={overdue} onClick={() => setOverdue(!overdue)}>仅逾期</button>
           <select aria-label="看板小组" value={group} onChange={(event) => select(event.target.value)}>
@@ -100,85 +155,115 @@ export function TaskBoard({ userId, groups, group, select, showList, open, submi
           </select>
         </div>
       </div>
-      <span className="sr-only" role="status">
-        {move.data === 'started' && move.variables.card.title + ' 已开始'}
-      </span>
+      {archive.isError && <p role="alert">{errorMessage(archive.error)}</p>}
+      {archive.isSuccess && archive.variables.action === 'archive' && (
+        <div className="archive-feedback" role="status">
+          <span className="truncate">已归档「{archive.variables.title}」</span>
+          <button onClick={() => archive.mutate({ ...archive.variables, action: 'restore', version: archive.variables.version + 1 })}>撤销</button>
+        </div>
+      )}
+      {drag && <div className="board-ghost" aria-hidden style={{
+        left: Math.max(8, Math.min(drag.x + 12, innerWidth - 228)), top: Math.max(8, Math.min(drag.y + 12, innerHeight - 72)),
+      }}>{drag.card.title}</div>}
+      {menu && <Modal title="移动任务" close={() => setMenu(undefined)}>
+        <strong className="block break-all">{menu.title}</strong>
+        <div className="mt-4 grid gap-3">
+          <p className="text-sm">列内顺序仅对自己生效</p>
+          <div className="grid grid-cols-2 gap-2">
+            <Button variant="outline" disabled={current <= 0}
+              onClick={() => sort(menu, siblings[current - 1], 'before')}>上移</Button>
+            <Button variant="outline" disabled={current < 0 || current >= siblings.length - 1}
+              onClick={() => sort(menu, siblings[current + 1], 'after')}>下移</Button>
+          </div>
+          {lanes.map(stage => {
+            const action = dropAction(menu, stage, userId)
+            return action && <Button key={stage} onClick={() => advance(menu, action)}>{cues[action]}</Button>
+          })}
+        </div>
+      </Modal>}
+      <span className="sr-only" role="status">{typeof move.data === 'string' && move.data}</span>
       {move.isError && <p role="alert">{errorMessage(move.error)}</p>}
-      {move.data === 'stale' && <p role="status">任务已变更，已刷新看板，请重新确认。</p>}
+      {move.data === '任务已变更，请重新确认。' && <p role="status">{move.data}</p>}
       {board.isLoading && <p role="status">正在加载看板…</p>}
       {board.isError && <p role="alert">{errorMessage(board.error)}</p>}
       {board.data && (
-        <div className="board-lanes">
-          {(Object.keys(stages) as Stage[]).map((stage) => {
-            const action = dragging && dropAction(dragging, stage)
-            const items = cards.filter((card) => card.stage === stage)
-            return (
-              <section className={'lane stage-' + stage} key={stage} aria-label={stages[stage]}
-                data-drop={action && (target === stage ? 'over' : 'ready')}
-                onDragOver={event => {
-                  if (!action) return
-                  event.preventDefault()
-                  event.dataTransfer.dropEffect = 'move'
-                  setTarget(stage)
-                }}
-                onDragLeave={event => {
-                  if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
-                  if (target === stage) setTarget(undefined)
-                }}
-                onDrop={event => {
-                  if (!dragging || !action) return
-                  event.preventDefault()
-                  moveCard(dragging, action)
-                  endDrag()
-                }}>
-                <h3><i />{stages[stage]} <span>{items.length}</span></h3>
-                {action && <p className="drop-cue">{action === 'start' ? '松开开始任务' : '松开填写成果'}</p>}
-                {items.map(card => {
-                  const movable = canMove(card, userId)
-                  const busy = move.isPending && move.variables.card.id === card.id && move.variables.card.owner_id === card.owner_id
-                  return (
-                    <article className="board-card" key={card.owner_id + '/' + card.id}
-                      aria-busy={busy} draggable={movable && !move.isPending}
-                      data-dragging={card === dragging || undefined}
-                      onDragStart={event => {
-                        if (!movable || move.isPending) return event.preventDefault()
-                        event.dataTransfer.effectAllowed = 'move'
-                        event.dataTransfer.setData('application/x-dt46-task', card.id)
-                        setDragging(card)
-                      }}
-                      onDragEnd={endDrag}>
-                      <button className="board-open" disabled={busy || (!card.participant && !card.managed)}
-                        onClick={() => open(card.owner_id, card.id)}>
-                        <span className="flex items-center gap-2">
-                          {movable && <GripVertical className="grip" size={15} />}
-                          <span className="truncate">{card.group}</span>
-                          {!card.assigned && <span>个人</span>}
-                          {card.shared && <Users size={14} aria-label="小组公开" />}
-                          <Flag size={14} className={'ml-auto flag priority-' + card.priority} aria-label={card.priority + '优先级'} />
-                        </span>
-                        <strong>{card.title}</strong>
-                        <span className="flex flex-wrap items-center justify-between gap-1">
-                          <span className="truncate">{card.responsible}</span>
-                          <time dateTime={card.due} title={card.due} className={card.overdue ? 'urgent' : ''}>
-                            <CalendarDays size={13} />{card.overdue && '逾期 '}{card.due.slice(5).replace('-', '/')}
-                          </time>
-                        </span>
-                      </button>
-                      {movable && <div className="board-actions">
-                        {card.stage === 'todo' && <button disabled={move.isPending}
-                          onClick={() => moveCard(card, 'start')}>开始</button>}
-                        <button disabled={move.isPending} onClick={() => moveCard(card, 'submit')}>
-                          提交成果
+        <>
+          <div className="lane-jump" role="group" aria-label="跳转到任务状态">
+            {lanes.map(stage => (
+              <button key={stage} className={'stage-' + stage} data-lane={drag ? stage : undefined}
+                data-drop={drag && dropAction(drag.card, stage, userId) && (drag.target?.stage === stage ? 'over' : 'ready')}
+                onClick={() => document.getElementById('lane-' + stage)?.scrollIntoView()}>
+                {stages[stage]}<b>{cards.filter(card => card.stage === stage).length}</b>
+              </button>
+            ))}
+          </div>
+          <div className="board-lanes">
+            {lanes.map(stage => {
+              const action = drag && dropAction(drag.card, stage, userId)
+              const items = cards.filter(card => card.stage === stage)
+              const hovering = drag?.target?.stage === stage
+              const position = hovering && drag.card.stage === stage ? drag.target?.position : undefined
+              return (
+                <section className={'lane stage-' + stage} key={stage} id={'lane-' + stage} aria-label={stages[stage]} data-lane={stage}
+                  data-drop={action && (hovering ? 'over' : 'ready')}>
+                  <h3><i />{stages[stage]} <span>{items.length}</span></h3>
+                  {action && <p className="drop-cue">松开{cues[action]}</p>}
+                  {items.map(card => {
+                    const key = cardKey(card)
+                    const busy = move.isPending && cardKey(move.variables.card) === key
+                    const start = dropAction(card, 'doing', userId) === 'start'
+                    const deliver = dropAction(card, 'review', userId) === 'submit'
+                    const canArchive = card.stage === 'done' && card.can_manage
+                    const review = card.stage === 'review' && card.can_review
+                    return (
+                      <article className="board-card" key={key} data-card={key} aria-busy={busy}
+                        data-insert={position?.anchor === key ? position.side : undefined}
+                        data-dragging={drag && cardKey(drag.card) === key || undefined}
+                        onPointerDown={event => {
+                          if (!move.isPending) begin(event, card)
+                        }}
+                        onClickCapture={event => {
+                          if (event.detail && suppressClick.current) {
+                            event.stopPropagation()
+                            suppressClick.current = false
+                          }
+                        }}>
+                        <button className="board-grip" title="拖动排序，或点击移动任务" aria-label={'移动任务 ' + card.title}
+                          disabled={move.isPending} onClick={() => setMenu(card)}>
+                          <GripVertical size={17} />
                         </button>
-                      </div>}
-                    </article>
-                  )
-                })}
-                {!action && !items.length && <p>暂无任务</p>}
-              </section>
-            )
-          })}
-        </div>
+                        <button className="board-open" disabled={busy} onClick={() => open(card.owner_id, card.id)}>
+                          <span className="flex items-center gap-2">
+                            <span className="truncate">{card.group}</span>
+                            {card.total > 0 && <small>子任务 {card.completed}/{card.total}</small>}
+                            <Flag size={14} className={'ml-auto flag priority-' + card.priority} aria-label={card.priority + '优先级'} />
+                          </span>
+                          <strong>{card.title}</strong>
+                          <span className="flex flex-wrap items-center justify-between gap-1">
+                            <span className="truncate">{card.responsible}</span>
+                            <time dateTime={card.due} title={card.due} className={card.overdue ? 'urgent' : ''}>
+                              <CalendarDays size={13} />{card.overdue && '逾期 '}{card.due.slice(5).replace('-', '/')}
+                            </time>
+                          </span>
+                        </button>
+                        {(start || deliver || canArchive || review) && <div className="board-actions">
+                          {start && <button disabled={move.isPending} onClick={() => advance(card, 'start')}>开始</button>}
+                          {deliver && <button disabled={move.isPending} onClick={() => advance(card, 'submit')}>提交成果</button>}
+                          {review && <button disabled={move.isPending} onClick={() => open(card.owner_id, card.id)}>验收成果</button>}
+                          {canArchive && <button className="board-archive" disabled={move.isPending || archive.isPending}
+                            onClick={() => archive.mutate({ ...card, action: 'archive' })}>
+                            <Archive size={14} />归档
+                          </button>}
+                        </div>}
+                      </article>
+                    )
+                  })}
+                  {!action && !items.length && <p>暂无任务</p>}
+                </section>
+              )
+            })}
+          </div>
+        </>
       )}
       {summary && (
         <section className="panel listing board-summary">

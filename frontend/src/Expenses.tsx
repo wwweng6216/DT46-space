@@ -359,7 +359,7 @@ function ClaimForm({ groups, initial, claim, submit, busy, canResubmit = false }
           </fieldset>
         )}
       </section>
-      <div className="flex flex-wrap justify-end gap-2">
+      <div className="form-actions flex flex-wrap justify-end gap-2">
         <Button disabled={busy || reading} variant={canResubmit ? 'outline' : 'default'}>
           {busy ? '正在保存…' : claim ? '保存修改' : '提交申请'}
         </Button>

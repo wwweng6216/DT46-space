@@ -100,6 +100,8 @@ def begin_card_write(db):
 
 
 def handle_action(db, settings, callback):
+    from app.modules.task_migration import migrated_children
+
     action = callback.action
     value = action.value
     # 与网页写请求一样，在读取成员状态、当前派发和版本之前取得写锁。
@@ -111,6 +113,7 @@ def handle_action(db, settings, callback):
         .join(Task, Task.sequence == TaskNotice.task_sequence)
         .join(Assignment, Assignment.task_sequence == Task.sequence)
         .where(TaskNotice.id == value.notice_id, Assignment.assignee_id == User.id,
+               Task.sequence.not_in(migrated_children()),
                User.tenant_key == callback.tenant_key, User.open_id == callback.open_id, User.active)
     ).one_or_none()
     if not row:

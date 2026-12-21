@@ -12,7 +12,6 @@ const roles = { member: '队员', leader: '组长', captain: '管理员' }
 const permissions = [
   ['finance', '财务', '审核报销、登记打款和导出明细'],
   ['budget', '预算查看', '查看全队按月、按组汇总的已打款金额'],
-  ['cross_assign', '跨组派发', '向管理范围外的成员派发任务'],
   ['manage_members', '成员同步', '从飞书同步成员和小组'],
 ] as const
 
@@ -161,7 +160,6 @@ function AccessEditor({ member, self, groups, close, saved }: {
           <fieldset className="grid gap-3">
             <legend className="mb-3 text-sm font-medium">附加权限</legend>
             {permissions.map(([key, label, detail]) => {
-              if (key === 'cross_assign' && draft.role !== 'leader') return null
               return (
                 <label className="share-choice" key={key}>
                   <input type="checkbox" className="shrink-0" checked={draft[key]}

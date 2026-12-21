@@ -177,26 +177,22 @@ class FieldTests(unittest.TestCase):
         missing = self.call("POST", base + "faults/9999/fix", "队员", 404, json=body)
         self.assertEqual(hidden, missing)
 
-    def test_restricted_repair_task_hidden_and_withdrawal_keeps_fault(self):
+    def test_public_repair_task_and_deletion_keeps_fault(self):
         path = self.report()
         ref = dict(owner_id=self.ids["队长"], task_id=self.task["id"])
         ticket = {**self.ticket, "severity": "normal", "task": ref}
         self.call("POST", "tasks", expected=201, json=self.task)
         self.change("PUT", path, expected=404, **ticket)
         self.change("POST", "links", task_version=1, **ref)
-        self.change("PUT", path, "负责人", 404, **ticket)
-        self.change("PUT", path, **ticket)
+        self.change("PUT", path, "负责人", **ticket)
         self.assert_status("pending", False)
         for actor in ("旁观者", "负责人"):
-            field = self.field(actor)
-            self.assertIsNone(field["faults"][0]["task"])
-            self.assertNotIn(self.task["id"], str(field))
-            self.assertNotIn(self.task["title"], str(field))
+            self.assertEqual(self.field(actor)["faults"][0]["task"], ref)
         self.change("PUT", path, "负责人", **{**ticket, "task": None})
-        self.assertEqual(self.field("队员")["faults"][0]["task"], ref)
+        self.assertIsNone(self.field("队员")["faults"][0]["task"])
+        self.change("PUT", path, **ticket)
         self.change("PUT", path, expected=404, **{**ticket, "task": {**ref, "task_id": str(uuid4())}})
-        edit = {k: v for k, v in self.task.items() if k not in ("id", "assignee_id")}
-        self.call("PUT", f"tasks/{self.task['id']}", json=dict(**edit, version=1, done=False, assignee_id=None))
+        self.call("DELETE", f"tasks/{self.task['id']}?version=1", expected=204)
         fault, = self.field()["faults"]
         self.assertIsNone(fault["task"])
         self.assertEqual(fault["status"], "open")

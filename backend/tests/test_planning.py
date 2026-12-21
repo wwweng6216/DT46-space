@@ -86,7 +86,7 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(self.plan()["milestones"][0]["predecessors"], [])
         self.assertTrue(any(row["action"] == "添加依赖" for row in self.call("GET", "members/audit")))
 
-    def test_hidden_middle_of_chain_cannot_leak_or_allow_cycles(self):
+    def test_public_chain_still_blocks_cycles_and_unauthorized_changes(self):
         a = self.task_row("加工", "2027-01-12")["sequence"]
         hidden = self.task_row("受限记录", "2027-01-09", legacy=True)
         b = hidden["sequence"]
@@ -97,20 +97,16 @@ class PlanningTests(unittest.TestCase):
         milestone = self.plan()["milestones"][0]["id"]
         self.link(b, milestone, "milestone")
         self.change("PUT", f"plan/tasks/{b}/start", start="2027-01-08")
-        self.assertEqual(self.plan("旁观者")["tasks"], [])
-        visible = self.plan("负责人")
-        self.assertEqual({t["sequence"] for t in visible["tasks"]}, {a, c})
-        for item in [*visible["tasks"], *visible["milestones"]]:
-            self.assertEqual(item["predecessors"], [])
-            self.assertEqual(item["risks"], [])
+        for actor in ("旁观者", "负责人"):
+            visible = self.plan(actor)
+            self.assertEqual({t["sequence"] for t in visible["tasks"]}, {a, b, c})
+            self.assertTrue(visible["milestones"][0]["predecessors"])
         self.link(c, a, actor="负责人", expected=409)
-        self.link(c, b, actor="负责人", expected=404)
-        self.unlink(b, c, actor="负责人", expected=404)
+        self.link(c, b, actor="负责人", expected=409)
+        self.unlink(b, c, actor="队员", expected=403)
         self.link(c, a, actor="队员", expected=403)
-        self.change("PUT", f"plan/tasks/{b}/start", actor="负责人", start=None, expected=404)
-        edit = dict(version=1, done=False, group="视觉", title=hidden["title"], priority="中",
-                    due=hidden["due"], assignee_id=None)
-        self.call("PUT", f"tasks/{hidden['id']}", json=edit)
+        self.change("PUT", f"plan/tasks/{b}/start", actor="旁观者", start=None, expected=403)
+        self.call("DELETE", f"tasks/{hidden['id']}?version=1", expected=204)
         with Session(self.engine) as db:
             self.assertIsNone(db.scalar(select(Dependency)))
             self.assertIsNone(db.get(TaskStart, b))

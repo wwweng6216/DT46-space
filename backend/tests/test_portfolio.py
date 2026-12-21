@@ -36,8 +36,8 @@ class PortfolioTests(unittest.TestCase):
                                                               request_id=str(uuid4())))
 
     def test_acceptance_rework_reopen_and_sharing(self):
-        self.call("POST", "tasks", "队员", 201, json=dict(
-            id=str(uuid4()), group="视觉", title="私事", done=True, priority="中", due="2027-01-10"))
+        self.call("POST", "tasks", "队员", 409, json=dict(
+            id=str(uuid4()), group="视觉", title="跳过验收", done=True, priority="中", due="2027-01-10"))
         self.call("POST", "tasks", expected=201, json=dict(**self.task, shared=True))
         self.action("submit", "旧稿 https://old.example.com")
         self.action("return", "补测试", "组长")

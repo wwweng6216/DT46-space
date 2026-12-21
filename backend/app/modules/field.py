@@ -10,9 +10,10 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from app.core.database import Base
 from app.modules.research import (
     Id, Name, Project, ProjectChange, ProjectTask, Registration, ResearchInput, Season, VehicleLog,
-    advance_version, change_project, finish, get_project, project_owner, project_registration, require_team, validate_vehicles,
+    advance_version, change_project, finish, get_project, linked_sequence, project_owner, project_registration,
+    project_task_views, require_team, validate_vehicles,
 )
-from app.modules.tasks import Task, task_views
+from app.modules.tasks import Task
 from app.modules.users.models import DirectoryMember, User
 
 
@@ -146,12 +147,11 @@ def get_session(db, project_id, session_id):
 
 
 def repair_sequence(db, user, project_id, task):
-    sequence = db.scalar(select(Task.sequence).join(ProjectTask, ProjectTask.task_sequence == Task.sequence)
-                         .where(ProjectTask.project_id == project_id, Task.owner_id == task.owner_id,
-                                Task.id == task.task_id))
-    if sequence is None or not next(task_views(db, user, sequence), None):
+    target = select(Task.sequence).where(Task.owner_id == task.owner_id, Task.id == task.task_id)
+    visible = project_task_views(db, user, ProjectTask.project_id == project_id, linked_sequence().in_(target))
+    if not visible:
         raise HTTPException(404, "修复任务不存在或不可见。")
-    return sequence
+    return next(iter(visible))
 
 
 def project_faults(db, user, rows):
@@ -159,7 +159,7 @@ def project_faults(db, user, rows):
     visible = {}
     sequences = {f.task_sequence for f in rows if f.task_sequence is not None}
     if sequences:
-        for sequence, view in task_views(db, user, sequences=sequences, include_managed=True):
+        for sequence, view in project_task_views(db, user, ProjectTask.task_sequence.in_(sequences)).items():
             visible[sequence] = dict(owner_id=view.sender_id or user.id, task_id=view.id)
     for fault in rows:
         faults[fault.id] = dict(
@@ -284,7 +284,7 @@ def field_router(session, current_user):
             fault.task_sequence = repair_sequence(db, user, project_id, body.task)
         elif "task" in body.model_fields_set and fault.task_sequence is not None:
             # 看不到原任务时，编辑表单中的空值不能移除原关联。
-            if next(task_views(db, user, fault.task_sequence), None):
+            if project_task_views(db, user, ProjectTask.task_sequence == fault.task_sequence):
                 fault.task_sequence = None
         kind = "open" if fault.status == "quick" else "edit"
         fault.status = "open"

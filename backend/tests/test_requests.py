@@ -3,7 +3,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
-from unittest.mock import DEFAULT, patch
+from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -15,7 +15,6 @@ from app.core.config import Settings
 from app.core.database import create_database
 from app.core.security import issue_token
 from app.main import create_app
-from app.modules.inbox import record_task_changes
 from app.modules.tasks import Task, TaskEntry, TaskNotice
 from app.modules.users.access import MemberAccess
 from app.modules.users.models import Department, DepartmentMember, DepartmentParent, DirectoryMember, User
@@ -53,26 +52,9 @@ class RequestTests(unittest.TestCase):
             for user, group in zip(users[1:], (0, 1, 2, 1, 3, 0)):
                 db.add(DepartmentMember(user_id=user.id, department_id=departments[group].id))
             db.commit()
-        self.form = dict(id=str(uuid4()), origin_id=self.origin, target_ids=[self.control, self.mech],
-                         title="调试底盘", description="合并各组测试结果", due="2027-01-10", priority="高")
-        self.path = "/api/requests/" + self.form["id"]
-
-    def create(self, actor=1, **fields):
-        return self.client.post("/api/requests", headers=self.headers[actor], data={**self.form, **fields},
-                                files={"file": ("../说明.txt", b"request")})
-
-    def detail(self, actor=1):
-        response = self.client.get(self.path, headers=self.headers[actor])
-        self.assertEqual(response.status_code, 200, response.text)
-        return response.json()
-
-    def act(self, actor, kind, target=None, expected=200, **data):
-        body = dict(request_id=str(uuid4()), kind=kind, target_id=target)
-        if "version" not in data:
-            body["version"] = self.detail()["version"]
-        response = self.client.post(self.path + "/actions", json={**body, **data}, headers=self.headers[actor])
-        self.assertEqual(response.status_code, expected, response.text)
-        return response.json()
+        self.task = dict(id=str(uuid4()), group="视觉", title="调试底盘", description="合并各组测试结果",
+                         due="2027-01-10", priority="高", assignee_id=self.ids[4], executor_ids=[self.ids[5]])
+        self.path = f"/api/tasks/{self.ids[1]}/{self.task['id']}"
 
     def entry(self, actor, part, kind, expected=200):
         path = f"/api/tasks/{self.ids[1]}/{part['task_id']}/entries"
@@ -81,6 +63,29 @@ class RequestTests(unittest.TestCase):
         ))
         self.assertEqual(response.status_code, expected, response.text)
         return response.json()
+
+    def test_personal_board_order_with_shared_task_ids(self):
+        task = dict(self.task, executor_ids=[self.ids[5]])
+        for actor in (1, 4):
+            self.client.post("/api/tasks", headers=self.headers[actor], json=task).raise_for_status()
+
+        def cards(actor):
+            return self.client.get("/api/tasks/board?scope=team", headers=self.headers[actor]).json()["cards"]
+
+        first, second = cards(5)
+        self.assertTrue(first["can_start"])
+        self.assertFalse(first["can_manage"])
+        self.assertTrue(cards(1)[0]["can_manage"])
+        move = dict(id=task["id"], owner_id=second["owner_id"], anchor_id=task["id"],
+                    anchor_owner_id=first["owner_id"], stage="todo", side="before")
+        path = "/api/tasks/board/order"
+        for _ in range(2):
+            self.assertEqual(self.client.put(path, headers=self.headers[5], json=move).status_code, 204)
+        self.assertEqual(cards(5), [second, first])
+        self.assertEqual([c["owner_id"] for c in cards(4)], [first["owner_id"], second["owner_id"]])
+        move["stage"] = "done"
+        self.assertEqual(self.client.put(path, headers=self.headers[5], json=move).status_code, 409)
+        self.assertEqual(cards(5), [second, first])
 
     def test_daily_pin_handoff_and_quick_delivery(self):
         def today(actor):
@@ -120,8 +125,13 @@ class RequestTests(unittest.TestCase):
         headers = self.headers[4]
         for i in range(9):
             task = dict(id=str(uuid4()), group="电控", title=f"测试 {i}", priority="中",
-                        due="2000-01-01" if i == 0 else "2099-02-02", done=i > 4)
+                        due="2000-01-01" if i == 0 else "2099-02-02")
             self.client.post("/api/tasks", headers=headers, json=task).raise_for_status()
+            if i > 4:
+                path = f"/api/tasks/{self.ids[4]}/{task['id']}/entries"
+                for version, kind in enumerate(("submit", "approve"), 1):
+                    self.client.post(path, headers=headers, data=dict(
+                        request_id=str(uuid4()), version=version, kind=kind, text="已完成")).raise_for_status()
         summary = self.client.get("/api/tasks/today", headers=headers).json()
         self.assertEqual([t["title"] for t in summary["items"]], ["测试 0"])
         self.assertEqual(summary["stats"]["done"], 4)
@@ -134,7 +144,7 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(len(self.client.get(search, headers=headers).json()["items"]), 1)
         self.assertEqual(self.client.get(search, headers=self.headers[0]).json()["items"], [])
 
-    def test_managed_scope_cross_assignment_and_private_activity(self):
+    def test_public_cross_assignment_and_managed_activity(self):
         user = self.headers
         task = dict(id=str(uuid4()), group="底盘", title="校验", priority="中", due="2027-01-09")
         assigned = dict(**task, assignee_id=self.ids[5])
@@ -142,28 +152,22 @@ class RequestTests(unittest.TestCase):
         personal.raise_for_status()
         own = f"/api/tasks/{self.ids[5]}/{task['id']}"
         for actor in (0, 3, 1):
-            self.assertEqual(self.client.get(own, headers=user[actor]).status_code, 404)
-            self.assertEqual(self.client.get(own + "/entries", headers=user[actor]).status_code, 404)
-        self.assertEqual(self.client.post("/api/tasks", headers=user[1], json=assigned).status_code, 403)
-        self.assertEqual(self.client.post("/api/tasks", headers=user[3],
-                                          json={**assigned, "assignee_id": self.ids[4]}).status_code, 403)
-        with Session(self.engine) as db:
-            db.get(MemberAccess, self.ids[1]).cross_assign = True
-            db.commit()
+            self.assertEqual(self.client.get(own, headers=user[actor]).status_code, 200)
+            self.assertEqual(self.client.get(own + "/entries", headers=user[actor]).status_code, 200)
         self.client.post("/api/tasks", headers=user[1], json=assigned).raise_for_status()
-        notice, = self.client.get("/api/inbox", headers=user[3]).json()["items"]
-        self.assertEqual(notice["action"], "直接派发了任务")
+        notice, = self.client.get("/api/inbox", headers=user[5]).json()["items"]
+        self.assertEqual(notice["action"], "分配了任务")
         self.assertTrue(notice["linked"])
-        board = self.client.get("/api/tasks/board", headers=user[3]).json()
-        self.assertEqual([card["title"] for card in board["cards"]], ["校验"])
-        self.assertEqual(board["summary"][0]["total"], 1)
+        board = self.client.get("/api/tasks/board?scope=team", headers=user[3]).json()
+        self.assertEqual(len(board["cards"]), 2)
+        self.assertEqual(board["summary"][0]["total"], 2)
         url = f"/api/tasks/{self.ids[1]}/{task['id']}"
         self.assertTrue(self.client.get(url, headers=user[3]).json()["can_manage"])
-        self.assertEqual(self.client.get(url, headers=user[2]).status_code, 404)
-        self.assertEqual(self.client.get(url + "/entries", headers=user[2]).status_code, 404)
+        self.assertFalse(self.client.get(url, headers=user[2]).json()["can_manage"])
+        self.assertEqual(self.client.get(url + "/entries", headers=user[2]).status_code, 200)
         edit = {**assigned, "version": 1, "done": False, "title": "调整"}
         del edit["id"]
-        self.assertEqual(self.client.put(url, headers=user[3], json={**edit, "assignee_id": None}).status_code, 403)
+        self.assertEqual(self.client.put(url, headers=user[2], json=edit).status_code, 404)
         self.client.put(url, headers=user[3], json=edit).raise_for_status()
         part = dict(task_id=task["id"], task_version=2)
         self.entry(5, part, "start")
@@ -185,140 +189,67 @@ class RequestTests(unittest.TestCase):
         with Session(self.engine) as db:
             db.get(MemberAccess, self.ids[1]).cross_assign = False
             db.commit()
-        self.assertEqual(self.client.put(url, headers=user[1], json={**edit, "version": 5}).status_code, 404)
+        self.assertEqual(self.client.put(url, headers=user[1], json={**edit, "version": 5, "done": True}).status_code, 200)
 
-    def test_request_visibility_responses_and_retry(self):
-        self.assertEqual(self.create(actor=6).status_code, 403)
-        self.assertEqual(self.create(actor=2).status_code, 403)
-        for targets in ([self.origin], [self.control] * 2, ["bad"]):
-            self.assertEqual(self.create(target_ids=targets).status_code, 422)
-        response = self.create()
-        self.assertEqual(response.status_code, 201, response.text)
-        self.assertEqual(self.create().json(), response.json())
-        self.assertEqual(self.create(title="其他标题").status_code, 409)
-        alerts = self.client.get("/api/inbox", headers=self.headers[2]).json()["items"]
-        self.assertEqual([item["request_id"] for item in alerts], [self.form["id"]])
-        self.assertEqual(self.client.get("/api/requests", headers=self.headers[6]).json(), [])
-        for url in (self.path, self.path + "/file"):
-            self.assertEqual(self.client.get(url, headers=self.headers[6]).status_code, 404)
-        self.assertEqual(self.client.get(self.path + "/file", headers=self.headers[2]).content, b"request")
-        self.assertEqual(self.detail(2)["filename"], "说明.txt")
-        self.act(2, "reject", self.mech, reason="不归本组", expected=403)
-        self.act(2, "reject", self.control, reason=" ", expected=422)
-        self.act(2, "reject", self.control, reason="时间冲突")
-        self.act(2, "accept", self.control, assignee_id=self.ids[4], expected=409)
-        self.act(1, "revise", self.control, reason="调整排期", due="2027-01-12")
-        self.act(3, "propose", self.mech, reason="测试时间", due="2027-01-13")
-        confirmed = self.act(1, "confirm", self.mech)
-        part = next(p for p in confirmed["parts"] if p["target_id"] == self.mech)
-        self.assertEqual((part["status"], part["due"], part["proposed_due"]), ("pending", "2027-01-13", None))
-        for invalid in (1, 5, 6):
-            self.act(2, "accept", self.control, assignee_id=self.ids[invalid], expected=422)
-        acceptance = dict(request_id=str(uuid4()), version=self.detail()["version"], assignee_id=self.ids[4])
-        result = self.act(2, "accept", self.control, **acceptance)
-        self.assertEqual(self.act(2, "accept", self.control, **acceptance), result)
-        self.act(2, "reject", self.control, expected=409, reason="重复编号",
-                 request_id=acceptance["request_id"], version=acceptance["version"])
-        self.act(3, "accept", self.mech, assignee_id=self.ids[5], version=acceptance["version"], expected=409)
-        self.assertEqual(len(self.detail(4)["history"]), 5)
+    def test_old_request_writes_require_refresh(self):
+        for url in ("/api/requests", f"/api/requests/{uuid4()}/actions"):
+            result = self.client.post(url, headers=self.headers[1], data={"title": "旧页面"})
+            self.assertEqual(result.status_code, 409)
+        self.assertEqual(self.client.get("/api/requests", headers=self.headers[1]).json(), [])
+
+    def test_direct_assignment_retry_and_tenant_validation(self):
+        def send(**patch):
+            return self.client.post("/api/tasks", headers=self.headers[1], json={**self.task, **patch})
+
         with Session(self.engine) as db:
-            task = db.scalars(select(Task)).one()
-            self.assertEqual((task.owner_id, task.group, task.due.isoformat()), (self.ids[1], "电控", "2027-01-12"))
-            self.assertEqual(db.scalars(select(TaskNotice.assignee_id)).all(), [self.ids[4]])
-
-    def test_linked_task_cannot_be_repurposed_or_deleted(self):
-        self.assertEqual(self.create().status_code, 201)
-        result = self.act(2, "accept", self.control, assignee_id=self.ids[4])
-        part = next(p for p in result["parts"] if p["target_id"] == self.control)
-        task_url = f"/api/tasks/{self.ids[1]}/{part['task_id']}"
-        self.assertEqual(self.client.get(task_url, headers=self.headers[2]).json()["request_id"], self.form["id"])
-        other_part = next(p for p in self.detail(3)["parts"] if p["target_id"] == self.control)
-        self.assertFalse(other_part["can_open_task"])
-        self.assertEqual(self.client.get(task_url, headers=self.headers[3]).status_code, 404)
-        path = "/api/tasks/" + part["task_id"]
-        edit = dict(version=part["task_version"], title="其他任务", group="电控", priority="低",
-                    due="2027-01-10", done=False)
-        self.assertEqual(self.client.put(path, headers=self.headers[1], json=edit).status_code, 409)
-        self.assertEqual(self.client.delete(path, headers=self.headers[1], params={"version": 1}).status_code, 409)
-        self.assertEqual(self.detail()["version"], result["version"])
-
-    def test_single_group_without_attachment_and_admin_approval(self):
-        form = {**self.form, "target_ids": [self.mech]}
-        response = self.client.post("/api/requests", headers=self.headers[1], data=form)
-        self.assertEqual(response.status_code, 201, response.text)
-        self.assertEqual(self.client.get(self.path + "/file", headers=self.headers[0]).status_code, 404)
-        with Session(self.engine) as db:
-            db.get(User, self.ids[5]).active = False
+            db.get(User, self.ids[6]).active = False
             outsider = User(tenant_key="other", open_id="外校", name="外校")
             db.add(outsider)
             db.flush()
             outsider_id = outsider.id
             db.add(DirectoryMember(user_id=outsider_id))
             db.commit()
-        self.act(3, "accept", self.mech, assignee_id=self.ids[5], expected=422)
-        self.act(3, "accept", self.mech, assignee_id=outsider_id, expected=422)
-        part = self.act(0, "accept", self.mech, assignee_id=self.ids[3])["parts"][0]
-        self.entry(3, part, "start")
-        part["task_version"] += 1
-        self.entry(3, part, "submit")
-        with Session(self.engine) as db:
-            db.get(User, self.ids[3]).role = "captain"
-            db.commit()
-        self.assertFalse(self.detail(3)["can_approve"])
-        self.act(3, "approve", expected=403)
-        self.assertEqual(self.act(0, "approve")["status"], "done")
-        self.assertEqual(self.client.get("/api/activity", headers=self.headers[6]).json()["items"], [])
-
-    def test_simultaneous_acceptance_creates_one_assignment(self):
-        response = self.create(target_ids=[self.control])
-        self.assertEqual(response.status_code, 201, response.text)
-        version = response.json()["version"]
-
-        def accept(actor):
-            return self.client.post(self.path + "/actions", headers=self.headers[actor], json=dict(
-                kind="accept", request_id=str(uuid4()), version=version,
-                target_id=self.control, assignee_id=self.ids[4],
-            )).status_code
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            self.assertCountEqual(pool.map(accept, (0, 2)), [200, 409])
-        self.assertEqual(len(self.detail()["history"]), 1)
+        for uid in (self.ids[6], outsider_id):
+            self.assertEqual(send(assignee_id=uid).status_code, 404)
+            self.assertEqual(send(executor_ids=[uid]).status_code, 404)
+        first = send()
+        self.assertEqual(first.status_code, 201, first.text)
+        self.assertEqual(send().json(), first.json())
+        self.assertEqual(send(title="不同").status_code, 409)
         with Session(self.engine) as db:
             self.assertEqual(db.scalar(select(func.count()).select_from(Task)), 1)
             self.assertEqual(db.scalar(select(func.count()).select_from(TaskNotice)), 1)
 
-    def test_review_includes_every_current_submission(self):
-        self.assertEqual(self.create().status_code, 201)
-        self.act(2, "accept", self.control, assignee_id=self.ids[4])
-        self.act(3, "accept", self.mech, assignee_id=self.ids[5])
-        for actor in (4, 5):
-            self.act(1, "approve", expected=409)
-            part = next(p for p in self.detail()["parts"] if p["assignee_id"] == self.ids[actor])
-            self.entry(actor, part, "start")
-            part["task_version"] += 1
-            self.entry(actor, part, "submit")
-        ready = self.detail()
-        self.assertTrue(ready["can_approve"])
-        self.assertEqual(ready["status"], "review")
-        self.act(2, "approve", expected=403)
-        part = next(p for p in ready["parts"] if p["target_id"] == self.mech)
-        self.assertEqual(part["due"], self.form["due"])
-        self.entry(1, part, "approve", expected=409)
-        self.entry(1, part, "return")
-        self.act(1, "approve", expected=409)
-        part["task_version"] += 1
-        self.entry(5, part, "submit")
-        self.act(1, "approve", version=ready["version"], expected=409)
-        approval = dict(version=self.detail()["version"], request_id=str(uuid4()))
-        # 第二组写入失败时，第一组的验收、通知和版本也必须回滚。
-        with patch("app.modules.requests.record_task_changes", wraps=record_task_changes,
-                   side_effect=[DEFAULT, HTTPException(503, "测试回滚")]):
-            self.act(1, "approve", expected=503, **approval)
-        self.assertEqual(self.detail()["status"], "review")
-        result = self.act(1, "approve", **approval)
-        self.assertEqual(self.act(1, "approve", **approval), result)
-        self.assertEqual(result["status"], "done")
-        self.assertEqual([p["stage"] for p in result["parts"]], ["done", "done"])
-        self.entry(1, result["parts"][0], "reopen", expected=409)
+    def test_simultaneous_review_records_one_approval(self):
+        self.client.post("/api/tasks", headers=self.headers[1], json=self.task).raise_for_status()
+        part = dict(task_id=self.task["id"], task_version=1)
+        self.entry(5, part, "submit", 403)
+        self.entry(4, part, "submit")
+        for actor in (0, 1, 2, 3):
+            page = self.client.get("/api/tasks/page?scope=review", headers=self.headers[actor]).json()
+            self.assertEqual([item["id"] for item in page["items"]], [self.task["id"]])
+        def approve(actor):
+            return self.client.post(self.path + "/entries", headers=self.headers[actor], data=dict(
+                kind="approve", request_id=str(uuid4()), version=2)).status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(approve, (0, 2)), [200, 409])
         with Session(self.engine) as db:
-            self.assertEqual(db.scalar(select(func.count()).select_from(TaskEntry).filter_by(kind="approve")), 2)
+            self.assertEqual(db.scalar(select(func.count()).select_from(TaskEntry).filter_by(kind="approve")), 1)
+
+    def test_review_rollback_rework_and_retry(self):
+        self.client.post("/api/tasks", headers=self.headers[1], json=self.task).raise_for_status()
+        part = dict(task_id=self.task["id"], task_version=1)
+        self.entry(4, part, "submit")
+        part["task_version"] = 2
+        self.entry(1, part, "return")
+        part["task_version"] = 3
+        self.entry(4, part, "submit")
+        approval = dict(kind="approve", version=4, request_id=str(uuid4()))
+        def approve():
+            return self.client.post(self.path + "/entries", headers=self.headers[3], data=approval)
+        with patch("app.modules.collaboration.record_task_changes", side_effect=HTTPException(503, "测试回滚")):
+            self.assertEqual(approve().status_code, 503)
+        self.assertEqual(self.client.get(self.path, headers=self.headers[1]).json()["stage"], "review")
+        result = approve()
+        self.assertTrue(result.json()["done"])
+        self.assertEqual(approve().json(), result.json())

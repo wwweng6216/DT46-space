@@ -178,12 +178,9 @@ class ResearchTests(unittest.TestCase):
                 self.assertEqual(db.scalar(select(func.count()).select_from(model)), 1, model)
         self.assertEqual(self.call("GET", "tasks", "队员")[0]["id"], self.task["id"])
 
-    def test_purged_project_request_can_still_be_accepted_after_name_reuse(self):
+    def test_purged_project_task_survives_name_reuse(self):
         project = self.project()
-        target = self.call("GET", "users/me")["group_tree"][0]["id"]
-        request = self.call("POST", "requests", expected=201, data=dict(
-            id=str(uuid4()), project_id=self.pid, target_ids=[target], title="联调",
-            description="复测", priority="高", due="2027-01-01"))
+        task = self.call("POST", "tasks", expected=201, json={**self.task, "project_id": self.pid})
         path = f"research/projects/{self.pid}"
         self.call("DELETE", path, json=dict(version=project["version"]))
         item, = self.call("GET", "research")["trash"]
@@ -192,11 +189,7 @@ class ResearchTests(unittest.TestCase):
             name=project["name"], season_id=project["season_id"]))["id"]
         self.assertNotEqual(self.pid, project["id"])
         self.call("PUT", f"research/projects/{self.pid}", json=dict(name="新项目", version=1))
-        result = self.call("POST", f"requests/{request['id']}/actions", "组长", json=dict(
-            kind="accept", request_id=str(uuid4()), version=request["version"], target_id=target,
-            assignee_id=self.ids["队员"]))
-        self.assertEqual(result["origin_name"], project["name"])
-        self.assertTrue(result["parts"][0]["task_id"])
+        self.assertEqual(self.call("GET", "tasks")[0]["id"], task["id"])
         self.assertEqual(self.project()["task_count"], 0)
 
     def edit_team(self, actor="队长", expected=200, *, version=None, changes=None, **team):
@@ -238,12 +231,10 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual([m["name"] for m in project["members"] if m["lead"]], ["协调员"])
         self.change("PUT", "status", "队员", 403, status="ready")
         self.change("POST", "tasks", "队员", 403, **self.task)
-        target = self.call("GET", "users/me")["group_tree"][0]["id"]
 
         def request(actor, expected, pid=self.pid):
-            self.call("POST", "requests", actor, expected, data=dict(
-                id=str(uuid4()), project_id=pid, target_ids=[target], title="联调",
-                description="复测", priority="中", due="2027-01-01"))
+            self.call("POST", "tasks", actor, expected, json={
+                **self.task, "id": str(uuid4()), "project_id": pid, "description": "复测"})
 
         request("队员", 201)
         request("队员", 403, self.create("2028"))
@@ -279,35 +270,22 @@ class ResearchTests(unittest.TestCase):
         with Session(self.engine) as db:
             self.assertIsNone(db.scalar(select(ProjectRole)))
 
-    def test_project_lead_request_uses_existing_acceptance_workflow(self):
+    def test_project_lead_direct_assignment_and_review(self):
         self.grant("协调员", lead=True)
         self.grant("旁观者")
-        target = self.call("GET", "users/me")["group_tree"][0]["id"]
-        fields = dict(id=str(uuid4()), project_id=self.pid, target_ids=[target], title="联调",
-                      description="复测", priority="高", due="2027-01-01")
-        self.call("POST", "requests", "旁观者", 403, data=fields)
-        item = self.call("POST", "requests", "协调员", 201, data=fields)
-        self.assertEqual(item["origin_name"], "全向步兵")
-        path = f"requests/{item['id']}/actions"
+        fields = {**self.task, "project_id": self.pid, "description": "复测"}
+        self.call("POST", "tasks", "旁观者", 403, json=fields)
+        item = self.call("POST", "tasks", "协调员", 201, json=fields)
         self.call("PUT", f"research/projects/{self.pid}", json=dict(name="步兵 B", version=self.project()["version"]))
-        self.assertEqual(self.call("GET", f"requests/{item['id']}")["origin_name"], "步兵 B")
-        accepted = self.call("POST", path, "组长", json=dict(
-            kind="accept", request_id=str(uuid4()), version=item["version"], target_id=target,
-            assignee_id=self.ids["队员"],
-        ))
-        part = accepted["parts"][0]
-        self.assertEqual(self.project()["task_count"], 1)
-        task = f"tasks/{self.ids['协调员']}/{part['task_id']}/entries"
+        self.assertEqual(self.project()["tasks"][0]["task"]["id"], item["id"])
+        task = f"tasks/{self.ids['协调员']}/{item['id']}/entries"
         self.call("POST", task, "队员", data=dict(
-            kind="submit", version=part["task_version"], request_id=str(uuid4()), text="已复测"))
-        self.call("POST", task, "协调员", 409, data=dict(
-            kind="approve", version=part["task_version"] + 1, request_id=str(uuid4())))
-        detail = self.call("GET", f"requests/{item['id']}", "协调员")
-        self.call("POST", path, "协调员", json=dict(
-            kind="approve", version=detail["version"], request_id=str(uuid4())))
+            kind="submit", version=item["version"], request_id=str(uuid4()), text="已复测"))
+        self.call("POST", task, "协调员", data=dict(
+            kind="approve", version=item["version"] + 1, request_id=str(uuid4())))
         self.assertEqual(self.project()["done_count"], 1)
         self.grant("协调员", None)
-        self.call("POST", "requests", "协调员", 403, data={**fields, "id": str(uuid4())})
+        self.call("POST", "tasks", "协调员", 403, json={**fields, "id": str(uuid4())})
 
     def test_registration_history_milestones_and_stale_writes(self):
         self.grant("队员")
@@ -351,18 +329,19 @@ class ResearchTests(unittest.TestCase):
         vehicles = [v["id"] for v in self.project()["vehicles"]]
         self.change("POST", "tasks", "协调员", 403, **self.task)
         self.grant("协调员", "dispatch", lead=True)
-        self.call("POST", "tasks", "协调员", 403, json=self.task)
+        self.call("POST", "tasks", "协调员", 201, json={**self.task, "id": str(uuid4())})
+        self.assertEqual(self.project()["task_count"], 0)
         self.change("POST", "tasks", "协调员", 403, **{**self.task, "assignee_id": self.ids["旁观者"]})
         self.change("POST", "tasks", "协调员", 422, vehicle_ids=[vehicles[0]] * 2, **self.task)
         self.change("POST", "tasks", "协调员", vehicle_ids=vehicles, **self.task)
         self.change("POST", "tasks", "协调员", 409, vehicle_ids=vehicles, **self.task)
         self.assertEqual(self.project("负责人")["task_count"], 1)
         self.assertEqual(self.project("旁观者")["task_count"], 1)
-        self.assertEqual(self.project("旁观者")["tasks"], [])
+        self.assertEqual(len(self.project("旁观者")["tasks"]), 1)
         self.assertEqual(self.project("队员")["tasks"][0]["vehicle_ids"], vehicles)
         self.assertEqual(self.call("GET", "inbox", "组长")["items"][0]["action"], "直接派发了任务")
         task = f"tasks/{self.ids['协调员']}/{self.task['id']}"
-        self.assertFalse(self.call("GET", task, "协调员")["can_manage"])
+        self.assertTrue(self.call("GET", task, "协调员")["can_manage"])
         self.assertTrue(self.call("GET", task, "负责人")["schedule_only"])
         self.assertTrue(self.call("GET", task, "队员")["project_dispatched"])
         self.assertNotIn("schedule_only", self.call("GET", task, "组长"))
@@ -376,13 +355,13 @@ class ResearchTests(unittest.TestCase):
             kind="submit", text="升级完成", version=2, request_id=str(uuid4()),
         ))
         daily = self.call("GET", "tasks/today", "协调员")
-        self.assertEqual((daily["review"], daily["following"]), (0, 1))
+        self.assertEqual((daily["review"], daily["following"]), (1, 1))
         data = dict(kind="approve", version=3, request_id=str(uuid4()))
         self.call("POST", task + "/entries", "队员", 403, data=data)
         self.grant("负责人", None)
-        self.call("GET", task, "负责人", 404)
-        self.call("GET", task + "/entries", "负责人", 404)
-        self.call("POST", task + "/entries", "负责人", 404, data=data)
+        self.assertFalse(self.call("GET", task, "负责人")["can_manage"])
+        self.call("GET", task + "/entries", "负责人")
+        self.call("POST", task + "/entries", "负责人", 403, data=data)
         self.grant("协调员", "manage")
         self.assertEqual(self.call("GET", "tasks/today", "协调员")["review"], 1)
         self.call("POST", task + "/entries", "协调员", data=data)
@@ -390,7 +369,7 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(self.call("GET", "activity", "旁观者")["items"], [])
         self.assertTrue(any(row["action"] == "变更项目授权" for row in self.call("GET", "members/audit")))
         with Session(self.engine) as db:
-            self.assertEqual(db.scalar(select(func.count()).select_from(Task)), 1)
+            self.assertEqual(db.scalar(select(func.count()).select_from(Task)), 2)
             self.assertEqual(db.scalar(select(func.count()).select_from(ProjectTask)), 1)
 
     def test_project_grants_do_not_follow_users_to_other_projects_or_survive_directory_removal(self):
@@ -405,21 +384,49 @@ class ResearchTests(unittest.TestCase):
         self.change("POST", "tasks", "负责人", 403, **{**self.task, "id": str(uuid4())})
         self.grant("负责人")
         self.change("POST", "tasks", **{**self.task, "id": str(uuid4())})
-        self.assertEqual(self.project("负责人")["tasks"], [])
+        self.assertFalse(self.project("负责人")["tasks"][0]["task"]["can_manage"])
         self.pid = first
         with Session(self.engine) as db:
             db.delete(db.get(DirectoryMember, self.ids["负责人"]))
             db.commit()
-        self.call("GET", task, "负责人", 404)
+        self.assertFalse(self.call("GET", task, "负责人")["can_manage"])
         self.call("GET", "research", "负责人", 403)
         self.change("POST", "tasks", "负责人", 403, **{**self.task, "id": str(uuid4())})
 
-    def test_legacy_links_keep_source_permissions_and_disappear_on_withdrawal(self):
+    def test_unified_project_task_and_unlink(self):
+        self.grant("协调员", "dispatch")
+        self.grant("队员")
+        self.grant("负责人", "manage")
+        version = self.project()["version"]
+        fields = dict(self.task, project_id=self.pid, project_version=version, description="核对图纸",
+                      executor_ids=[self.ids["协调员"]], subtasks=[dict(
+                          id=str(uuid4()), title="检查", assignee_id=self.ids["队员"])])
+        self.call("POST", "tasks", "协调员", 403, json={**fields, "assignee_id": self.ids["旁观者"]})
+        self.call("POST", "tasks", "协调员", 409, json={**fields, "project_version": version - 1})
+        created = self.call("POST", "tasks", "协调员", 201, json=fields)
+        self.assertTrue(created["project_dispatched"])
+        self.assertEqual(created["description"], fields["description"])
+        self.assertEqual(self.call("POST", "tasks", "协调员", 201, json=fields), created)
+        self.assertTrue(self.project("负责人")["tasks"][0]["task"]["schedule_only"])
+        ref = dict(task_id=created["id"], owner_id=self.ids["协调员"], task_version=1)
+        self.assertEqual(self.call("GET", "tasks?linkable=true"), [])
+        self.change("DELETE", "links", "队员", 403, **ref)
+        self.change("DELETE", "links", "负责人", 409, **{**ref, "task_version": 2})
+        self.change("DELETE", "links", "负责人", **ref)
+        self.assertEqual(self.project()["task_count"], 0)
+        task = self.call("GET", f"tasks/{ref['owner_id']}/{created['id']}", "负责人")
+        self.assertFalse(task["can_manage"])
+        self.assertEqual(task["subtasks"], created["subtasks"])
+        self.assertEqual(self.call("GET", "tasks?linkable=true")[0]["id"], created["id"])
+        self.assertEqual(self.call("GET", "tasks?linkable=true", "旁观者"), [])
+        self.change("DELETE", "links", "负责人", 404, **ref)
+
+    def test_links_keep_source_permissions_and_disappear_on_deletion(self):
         self.grant("负责人", "manage")
         personal = {k: v for k, v in self.task.items() if k != "assignee_id"}
         self.call("POST", "tasks", expected=201, json=personal)
         link = dict(task_id=self.task["id"], owner_id=self.ids["队长"], task_version=1)
-        self.change("POST", "links", expected=404, **link)
+        self.change("POST", "links", **link)
         edit = {k: v for k, v in self.task.items() if k != "id"}
         task = f"tasks/{self.task['id']}"
         self.call("PUT", task, json=dict(**edit, version=1, done=False))
@@ -427,7 +434,7 @@ class ResearchTests(unittest.TestCase):
         link["task_version"] = 2
         self.change("POST", "links", "负责人", 404, **link)
         self.change("POST", "links", **link)
-        self.assertEqual(self.project("负责人")["tasks"], [])
+        self.assertFalse(self.project("负责人")["tasks"][0]["task"]["can_manage"])
         self.assertEqual(self.project("队员")["task_count"], 1)
         self.change("POST", "vehicles", code="03")
         car = self.project()["vehicles"][0]["id"]
@@ -435,5 +442,7 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(self.project("组长")["tasks"][0]["vehicle_ids"], [car])
         edit["assignee_id"] = None
         self.call("PUT", task, json=dict(**edit, version=2, done=False))
-        self.assertEqual(self.project()["task_count"], 0)
+        self.assertEqual(self.project()["task_count"], 1)
         self.assertEqual(len(self.call("GET", "tasks")), 1)
+        self.call("DELETE", task + "?version=3", expected=204)
+        self.assertEqual(self.project()["task_count"], 0)

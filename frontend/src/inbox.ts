@@ -6,7 +6,7 @@ import type { Activity, Task } from './workspace'
 type FeedPage = { items: Activity[]; unread: number; has_more: boolean; completed_count?: number }
 type ReadRequest = { id: string } | { through: string }
 
-export type ActivityAction = 'remove' | 'restore' | 'purge'
+export type ActivityAction = 'thread' | 'remove' | 'restore' | 'purge'
 
 export function useActivityPages(userId: number, preview: boolean, source: string) {
   const token = useAuth((state) => state.token)
@@ -41,8 +41,9 @@ export function useInbox(userId: number, preview: boolean, inbox: boolean, trash
     lastSeen.current = newest ?? '0'
   }, [client, userId, newest, feed.isSuccess, trash])
   const manage = useMutation({
-    mutationFn: async ({ ids, action }: { ids: string[]; action: ActivityAction }) => {
+    mutationFn: async ({ ids, action, count }: { ids: string[]; action: ActivityAction; count?: number }) => {
       if (action === 'remove') await api.delete('/activity/' + ids[0], { headers })
+      else if (action === 'thread') await api.delete('/activity/' + ids[0] + '/thread', { headers, params: { count } })
       else await api.post('/activity/trash/batch', { ids, action }, { headers })
     },
     onSettled: () => client.invalidateQueries({ queryKey: key }),

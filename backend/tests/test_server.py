@@ -108,27 +108,34 @@ class ServerTests(unittest.TestCase):
             client.headers.update(self.auth(client))
             created = client.post("/api/tasks", json={**self.task, "title": " 完成算法联调 "})
             self.assertEqual(created.status_code, 201)
-            self.assertEqual(created.json(), {**self.task, "done": False, "version": 1})
-            client.post("/api/tasks", json=self.task)
+            owner = client.get("/api/users/me").json()["id"]
+            self.assertEqual(created.json()["assignee_id"], owner)
+            self.assertEqual(created.json()["title"], self.task["title"])
+            self.assertEqual(created.json()["stage"], "todo")
+            retry = client.post("/api/tasks", json=self.task)
+            self.assertEqual(retry.json(), created.json())
             self.assertEqual(client.get("/api/tasks").json(), [created.json()])
             path = "/api/tasks/" + self.task["id"]
-            edit = {**created.json(), "title": "检查结果", "group": "队长团",
-                    "priority": "低", "due": "2027-01-10", "done": True}
-            del edit["id"]
+            edit = {"title": "检查结果", "group": "队长团", "version": 1,
+                    "priority": "低", "due": "2027-01-10", "done": False}
+            self.assertEqual(client.put(path, json={**edit, "done": True}).status_code, 409)
             saved = client.put(path, json=edit)
-            self.assertEqual(saved.json(), {**edit, "id": self.task["id"], "version": 2})
+            self.assertEqual(saved.json(), {**created.json(), **edit, "version": 2})
             self.assertEqual(client.put(path, json=edit).status_code, 409)
             self.assertEqual(client.delete(path + "?version=1").status_code, 409)
+            self.entry(client, {}, owner, "submit", 2, "联调记录").raise_for_status()
+            approved = self.entry(client, {}, owner, "approve", 3)
+            self.assertTrue(approved.json()["done"])
 
         with self.client() as client:
             client.headers.update(self.auth(client))
-            self.assertEqual(client.get("/api/tasks").json(), [saved.json()])
-            reopened = client.put(path, json={**edit, "version": 2, "done": False})
+            self.assertEqual(client.get("/api/tasks").json(), [approved.json()])
+            reopened = self.entry(client, {}, owner, "reopen", 4)
             self.assertFalse(reopened.json()["done"])
-            self.assertEqual(client.delete(path + "?version=3").status_code, 204)
+            self.assertEqual(client.delete(path + "?version=5").status_code, 204)
             self.assertEqual(client.get("/api/tasks").json(), [])
 
-    def test_tasks_are_private_even_if_another_member_knows_the_id(self):
+    def test_other_member_can_read_but_cannot_edit_or_delete(self):
         with self.client() as client:
             self.assertEqual(client.get("/api/tasks").status_code, 401)
             self.assertEqual(client.post("/api/tasks", json=self.task).status_code, 401)
@@ -136,9 +143,10 @@ class ServerTests(unittest.TestCase):
             other = self.auth(client, "ou_456")
             created = client.post("/api/tasks", headers=owner, json=self.task)
             self.assertEqual(client.get("/api/tasks", headers=other).json(), [])
-            fields = created.json()
-            path = "/api/tasks/" + fields.pop("id")
-            self.assertEqual(client.put(path, headers=other, json={**fields, "done": True}).status_code, 404)
+            fields = {**self.task, "version": 1, "done": False, "title": "改标题"}
+            path = f"/api/tasks/{created.json()['assignee_id']}/" + fields.pop("id")
+            self.assertFalse(client.get(path, headers=other).json()["can_manage"])
+            self.assertEqual(client.put(path, headers=other, json=fields).status_code, 404)
             self.assertEqual(client.delete(path + "?version=1", headers=other).status_code, 404)
             self.assertEqual(client.get("/api/tasks", headers=owner).json(), [created.json()])
 
@@ -312,8 +320,9 @@ class ServerTests(unittest.TestCase):
         self.settings.FEISHU_DIRECTORY_SYNC_MINUTES = 30
         with patch("app.scheduler.BackgroundScheduler") as scheduler:
             start_scheduler(None, self.settings)
-            scheduler.return_value.add_job.assert_called_once()
-            self.assertEqual(scheduler.return_value.add_job.call_args.kwargs["minutes"], 30)
+            jobs = scheduler.return_value.add_job.call_args_list
+            self.assertEqual([job.args[0].__name__ for job in jobs], ["enqueue_due", "refresh_directory"])
+            self.assertEqual(jobs[-1].kwargs["minutes"], 30)
 
     def test_roster_sync_is_captain_only_and_preserves_roles_and_disabled_users(self):
         with self.client() as client:
@@ -340,7 +349,7 @@ class ServerTests(unittest.TestCase):
             "request_id": str(key or uuid4()), "kind": kind, "version": version, "text": text,
         }, files={"file": file} if file else None)
 
-    def test_personal_progress_survives_edit_and_history_is_private(self):
+    def test_self_assigned_progress_survives_edit_and_requires_review(self):
         with self.client() as client:
             user = self.auth(client)
             other = self.auth(client, "ou_other")
@@ -354,18 +363,19 @@ class ServerTests(unittest.TestCase):
             too_big = ("large.dat", bytes(8 * 1024 * 1024 + 1))
             self.assertEqual(self.entry(client, user, owner, "submit", 3, file=too_big).status_code, 413)
             result = self.entry(client, user, owner, "submit", 3, file=("成果.txt", b"result"))
-            self.assertTrue(result.json()["done"])
+            self.assertEqual(result.json()["stage"], "review")
+            self.assertFalse(result.json()["done"])
             entries = f"/api/tasks/{owner}/{self.task['id']}/entries"
             history = client.get(entries, headers=user).json()
             self.assertEqual(len(history), 2)
             download = entries + "/" + history[-1]["id"] + "/file"
-            self.assertEqual(client.get(download, headers=other).status_code, 404)
+            self.assertEqual(client.get(download, headers=other).content, b"result")
             client.delete(path + "?version=4", headers=user).raise_for_status()
             client.post("/api/tasks", headers=user, json=self.task).raise_for_status()
             self.assertEqual(client.get(download, headers=user).status_code, 404)
             self.assertEqual(client.get(entries, headers=user).json(), [])
 
-    def test_board_reviews_and_private_attachments(self):
+    def test_board_reviews_and_attachment_history_after_transfer(self):
         with self.client() as client:
             captain = self.captain(client)
             member = self.auth(client, "ou_456")
@@ -377,20 +387,16 @@ class ServerTests(unittest.TestCase):
             client.post("/api/tasks", headers=captain, json=task).raise_for_status()
             board = "/api/tasks/board"
             self.assertEqual(client.get(board, headers=other).json()["cards"], [])
-            with closing(sqlite3.connect(self.db)) as db:
-                db.execute("INSERT INTO directory_members SELECT id FROM users WHERE open_id='ou_789'")
-                db.execute("INSERT INTO department_members SELECT u.id,d.id FROM users u, departments d "
-                           "WHERE u.open_id='ou_789' AND d.name='算法组'")
-                db.commit()
-            shared = client.get(board, headers=other).json()
+            shared = client.get(board + "?scope=team", headers=other).json()
             self.assertEqual(shared["cards"][0]["title"], task["title"])
             self.assertFalse(shared["cards"][0]["participant"])
             self.assertNotIn("summary", shared)
             self.assertEqual(client.get("/api/tasks", headers=other).json(), [])
             self.assertEqual(client.get(board, headers=captain).json()["summary"][0]["overdue"], 1)
             path = f"/api/tasks/{owner}/{task['id']}/entries"
-            self.assertEqual(client.get(path, headers=other).status_code, 404)
-            self.assertEqual(self.entry(client, other, owner, "comment", 1, "越权").status_code, 404)
+            self.assertEqual(client.get(path, headers=other).json(), [])
+            self.entry(client, other, owner, "comment", 1, "建议增加测试").raise_for_status()
+            self.assertEqual(self.entry(client, other, owner, "start", 1).status_code, 403)
             self.assertEqual(self.entry(client, member, owner, "submit", 1).status_code, 422)
             self.assertEqual(self.entry(client, member, owner, "start", 1).json()["stage"], "doing")
             self.assertEqual(self.entry(client, member, owner, "submit", 2).status_code, 422)
@@ -400,9 +406,9 @@ class ServerTests(unittest.TestCase):
             result = self.entry(client, member, owner, "submit", 2, "第一版", ("日志.txt", b"ok"))
             self.assertEqual(result.json()["stage"], "review")
             history = client.get(path, headers=captain).json()
-            self.assertEqual([item["kind"] for item in history], ["start", "comment", "submit"])
+            self.assertEqual([item["kind"] for item in history], ["comment", "start", "comment", "submit"])
             download = path + "/" + history[-1]["id"] + "/file"
-            self.assertEqual(client.get(download, headers=other).status_code, 404)
+            self.assertEqual(client.get(download, headers=other).content, b"ok")
             self.assertEqual(client.get(download, headers=captain).content, b"ok")
             self.assertEqual(self.entry(client, member, owner, "approve", 3).status_code, 403)
             self.assertEqual(self.entry(client, captain, owner, "return", 3, "补充数据").json()["stage"], "doing")
@@ -416,9 +422,10 @@ class ServerTests(unittest.TestCase):
             self.entry(client, captain, owner, "reopen", 6).raise_for_status()
             fields = {**self.task, "version": 7, "assignee_id": None, "done": False}
             client.put("/api/tasks/" + fields.pop("id"), json=fields, headers=captain).raise_for_status()
-            self.assertEqual(client.get(download, headers=member).status_code, 404)
+            self.assertEqual(client.get(download, headers=member).content, b"ok")
             self.assertEqual(client.get(board, headers=other).json()["cards"], [])
-            self.assertEqual(client.get(board, headers=captain).json()["summary"], [])
+            self.assertEqual(client.get(board, headers=captain).json()["cards"][0]["assignee_id"], owner)
+            self.assertEqual(self.entry(client, member, owner, "submit", 8, "旧结果").status_code, 403)
 
     def test_activity_groups_before_pagination_and_keeps_task_timeline(self):
         with self.client() as client:
@@ -480,6 +487,31 @@ class ServerTests(unittest.TestCase):
             db.commit()
         with self.client() as client:
             self.assertNotIn("text", client.get(path, headers=user).json()["items"][0])
+
+    def test_remove_activity_thread_checks_count_and_every_permission(self):
+        with self.client() as client:
+            captain = self.captain(client)
+            member = self.auth(client, "ou_456")
+            roster = self.sync_directory(client, captain).json()
+            target = next(m["id"] for m in roster if m["role"] == "member")
+            client.post("/api/tasks", headers=captain, json={**self.task, "assignee_id": target}).raise_for_status()
+            owner = client.get("/api/users/me", headers=captain).json()["id"]
+            self.entry(client, member, owner, "comment", 1, "已收到").raise_for_status()
+            feed = "/api/activity"
+            latest, = client.get(feed, headers=captain).json()["items"]
+            self.assertEqual(latest["count"], 2)
+            path = feed + "/" + latest["id"]
+            self.assertEqual(client.delete(path + "/thread?count=1", headers=captain).status_code, 409)
+            self.assertFalse(client.get(feed, headers=member).json()["items"][0]["can_delete"])
+            self.assertEqual(client.delete(path + "/thread?count=2", headers=member).status_code, 403)
+            self.assertEqual(client.get(feed + "/trash", headers=captain).json()["items"], [])
+            client.delete(path + "/thread?count=2", headers=captain).raise_for_status()
+            self.assertEqual(client.get(feed, headers=captain).json()["items"], [])
+            self.assertEqual(client.get(feed, headers=member).json()["items"], [])
+            ids = [row["id"] for row in client.get(feed + "/trash", headers=captain).json()["items"]]
+            self.assertEqual(len(ids), 2)
+            client.post(feed + "/trash/batch", headers=captain, json={"action": "restore", "ids": ids}).raise_for_status()
+            self.assertEqual(client.get(feed, headers=captain).json()["items"], [latest])
 
     def test_activity_trash_permissions_restore_and_permanent_removal(self):
         with self.client() as client:
@@ -681,7 +713,7 @@ class ServerTests(unittest.TestCase):
             events = client.get("/api/inbox", headers=member).json()["items"]
             self.assertEqual([e["action"] for e in events], ["撤回了任务", "更新了任务", "分配了任务"])
             self.assertEqual(events[0]["title"], "联调变更")
-            self.assertFalse(any(e["linked"] for e in events))
+            self.assertTrue(all(e["linked"] for e in events))
             timeline = "/api/activity/" + events[0]["id"] + "/history"
             history = client.get(timeline, headers=member).json()["items"]
             self.assertEqual(len(history), 3)
@@ -696,7 +728,7 @@ class ServerTests(unittest.TestCase):
             self.assertTrue(inbox["items"][0]["linked"])
             self.assertEqual(client.get("/api/inbox").status_code, 401)
 
-    def notification_setup(self, client, *, fail_first=False):
+    def notification_setup(self, client, *, fail_first=False, recipients=("ou_456",)):
         from app.core.database import create_database
         from app.scheduler import dispatch
 
@@ -714,7 +746,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(request.url.path, "/open-apis/im/v1/messages")
             self.assertEqual(request.url.params["receive_id_type"], "open_id")
             payload = json.loads(request.content)
-            self.assertEqual(payload["receive_id"], "ou_456")
+            self.assertIn(payload["receive_id"], recipients)
             self.assertEqual(payload["msg_type"], "interactive")
             messages.append(payload)
             if fail_first and len(messages) == 1:
@@ -722,8 +754,12 @@ class ServerTests(unittest.TestCase):
             return httpx2.Response(200, json={"code": 0, "data": {"message_id": "msg"}})
 
         def deliver():
-            upstream = httpx2.Client(transport=httpx2.MockTransport(feishu))
-            with patch("app.integrations.feishu.httpx2.Client", return_value=upstream):
+            client_type = httpx2.Client
+
+            def upstream(**options):
+                return client_type(transport=httpx2.MockTransport(feishu), **options)
+
+            with patch("app.integrations.feishu.httpx2.Client", side_effect=upstream):
                 dispatch(engine, self.settings)
 
         client.headers.update(captain)
@@ -993,13 +1029,15 @@ class ServerTests(unittest.TestCase):
 
         self.settings.FEISHU_NOTIFICATIONS_ENABLED = True
         with patch("app.main.start_scheduler"), self.client() as client:
-            engine, task, messages, deliver = self.notification_setup(client)
+            engine, task, messages, deliver = self.notification_setup(client, recipients=("ou_456", "ou_123"))
             client.post("/api/tasks", json=task).raise_for_status()
             path = "/api/tasks/" + task.pop("id")
             enqueue_due(engine, date.fromisoformat(task["due"]))
             edit = {**task, "done": False}
             client.put(path, json={**edit, "version": 1, "assignee_id": None}).raise_for_status()
             deliver()
+            self.assertEqual([m["receive_id"] for m in messages], ["ou_456"])
+            self.assertIn("任务安排有变更", messages.pop()["content"])
             client.put(path, json={**edit, "version": 2}).raise_for_status()
             self.assertEqual(client.put(path, json={**edit, "version": 3, "done": True}).status_code, 409)
             member = self.auth(client, "ou_456")
@@ -1008,11 +1046,14 @@ class ServerTests(unittest.TestCase):
             self.entry(client, member, owner, "submit", 4, "成果").raise_for_status()
             enqueue_due(engine, date.fromisoformat(task["due"]))
             deliver()
-            self.assertEqual(messages, [])
+            self.assertEqual([m["receive_id"] for m in messages], ["ou_123"])
+            self.assertIn("提交了验收", messages.pop()["content"])
             client.put(path, json={**edit, "version": 5, "assignee_id": None}).raise_for_status()
             client.put(path, json={**edit, "version": 6}).raise_for_status()
             deliver()
-            self.assertEqual(len(messages), 1)
+            self.assertEqual([m["receive_id"] for m in messages], ["ou_456", "ou_456"])
+            self.assertIn("你有一项新任务", messages[0]["content"])
+            self.assertIn("任务安排有变更", messages[1]["content"])
 
     def test_assignment_visibility_status_and_revocation(self):
         with self.client() as client:
@@ -1022,16 +1063,16 @@ class ServerTests(unittest.TestCase):
             target = next(m["id"] for m in sync.json() if m["role"] == "member")
             member = self.auth(client, "ou_456")
             other = self.auth(client, "ou_789")
-            private = client.post("/api/tasks", headers=other, json=self.task)
-            self.assertEqual(private.status_code, 201)
+            personal = client.post("/api/tasks", headers=other, json=self.task)
+            self.assertEqual(personal.status_code, 201)
             self.assertEqual(client.get("/api/tasks", headers=captain).json(), [])
             data = {**self.task, "assignee_id": target}
-            self.assertEqual(client.post("/api/tasks", headers=other, json=data).status_code, 403)
+            self.assertEqual(client.post("/api/tasks", headers=other, json=data).status_code, 409)
             self.assertEqual(client.post("/api/tasks", headers=captain,
                                          json={**data, "assignee_id": 9999}).status_code, 404)
             created = client.post("/api/tasks", headers=captain, json=data)
             self.assertEqual(created.json()["assignee_id"], target)
-            self.assertEqual(client.get("/api/tasks", headers=other).json(), [private.json()])
+            self.assertEqual(client.get("/api/tasks", headers=other).json(), [personal.json()])
 
         with self.client() as client:
             received, = client.get("/api/tasks", headers=member).json()
@@ -1043,14 +1084,19 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(client.delete(path + "?version=1", headers=member).status_code, 404)
             status = {"version": 1, "done": True, "sender_id": received["sender_id"]}
             self.assertEqual(client.patch(path + "/status", headers=other, json=status).status_code, 404)
-            self.entry(client, member, received["sender_id"], "start", 1).raise_for_status()
+            assigned_path = f"/api/tasks/{received['sender_id']}/{received['id']}"
+            updated = client.put(assigned_path, headers=member, json={**edit, "title": "负责人更新"})
+            self.assertEqual(updated.json()["title"], "负责人更新")
+            self.entry(client, member, received["sender_id"], "start", 2).raise_for_status()
             self.assertEqual(client.patch(path + "/status", headers=member, json=status).status_code, 409)
             self.assertFalse(client.get("/api/tasks", headers=captain).json()[0]["done"])
-            revoked = client.put(path, headers=captain, json={**edit, "version": 2, "assignee_id": None})
+            revoked = client.put(path, headers=captain, json={**edit, "version": 3, "assignee_id": None})
             self.assertEqual(revoked.status_code, 200)
+            self.assertEqual(revoked.json()["assignee_id"], received["sender_id"])
+            self.assertFalse(client.get(assigned_path, headers=member).json()["can_manage"])
             self.assertEqual(client.get("/api/tasks", headers=member).json(), [])
             self.assertEqual(client.patch(path + "/status", headers=member,
-                                          json={**status, "version": 3}).status_code, 404)
+                                          json={**status, "version": 4}).status_code, 404)
 
     def test_in_memory_database_is_visible_to_request_threads(self):
         self.settings.DATABASE_URL = "sqlite:///:memory:"

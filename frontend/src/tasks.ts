@@ -41,16 +41,16 @@ export type Today = {
   date: string
 }
 type Page = { items: Task[]; next: number | null; groups: string[] }
-export function useTaskPages(userId: number, enabled: boolean, status: string, groups: string[], q = '') {
+export function useTaskPages(userId: number, enabled: boolean, status: string, groups: string[], q = '', scope = 'related') {
   const token = useAuth(state => state.token)
   return useInfiniteQuery({
-    queryKey: ['tasks', userId, 'page', status, groups, q, day()],
+    queryKey: ['tasks', userId, 'page', scope, status, groups, q, day()],
     enabled: enabled && !!token,
     staleTime: 0,
     refetchInterval: 60000,
     initialPageParam: undefined as number | undefined,
     queryFn: async ({ signal, pageParam }) => {
-      const params = new URLSearchParams({ status, q })
+      const params = new URLSearchParams({ status, q, scope })
       for (const name of groups) params.append('group', name)
       if (pageParam) params.set('before', String(pageParam))
       return (await api.get<Page>('/tasks/page', {
@@ -82,21 +82,22 @@ export function useTasks(userId: number, home: boolean, limit: number) {
   })
 
   const detail = useMutation({
-    mutationFn: async ({ ownerId, id }: { ownerId: number; id: string }) =>
-      (await api.get<Task>('/tasks/' + ownerId + '/' + id, { headers })).data,
+    mutationFn: async ({ ownerId, id }: { ownerId: number | 'legacy'; id: string }) =>
+      (await api.get<Task>('/tasks/' + ownerId + '/' + encodeURIComponent(id), { headers })).data,
   })
   const change = useMutation({
     async mutationFn({ task, remove }: TaskChange) {
-      const { id, version, title, group, due, priority, done, assignee_id, shared } = task
+      const { id, version, title, group, due, priority, done, assignee_id, description, executor_ids, subtasks } = task
       const path = '/tasks/' + (task.sender_id ? task.sender_id + '/' : '') + id
       if (remove) {
         await api.delete(path, { headers, params: { version: task.version } })
         return task
       }
+      const fields = { title, group, due, priority, done, version, assignee_id, description, executor_ids,
+        subtasks, attachment_ids: task.attachments?.map(file => file.id) }
       if (task.version === undefined) {
-        return (await api.post<Task>('/tasks', task, { headers })).data
+        return (await api.post<Task>('/tasks', { ...fields, id, project_id: task.project_id, project_version: task.project_version }, { headers })).data
       }
-      const fields = { title, group, due, priority, done, version, assignee_id, shared }
       return (await api.put<Task>(path, fields, { headers })).data
     },
     onSettled() {
@@ -109,4 +110,32 @@ export function useTasks(userId: number, home: boolean, limit: number) {
   })
   const invalid = axios.isAxiosError(change.error) && change.error.response?.status === 422
   return { today, pin, change, invalid, detail }
+}
+
+type ArchiveOperation = {
+  action: 'archive' | 'restore' | 'delete'
+  id: string
+  owner_id: number
+  title: string
+  version: number
+}
+
+export function useTaskArchive(userId: number) {
+  const token = useAuth(state => state.token)
+  const client = useQueryClient()
+  return useMutation({
+    async mutationFn({ action, id, owner_id, version }: ArchiveOperation) {
+      const headers = { Authorization: 'Bearer ' + token }
+      const path = '/tasks/' + owner_id + '/' + id
+      if (action === 'delete') {
+        await api.delete(path, { headers, params: { version } })
+      } else {
+        await api.patch(path + '/archive', { version, archived: action === 'archive' }, { headers })
+      }
+    },
+    async onSettled() {
+      await Promise.all(['tasks', 'board', 'research', 'feed', 'portfolio'].map(key =>
+        client.invalidateQueries({ queryKey: [key, userId] })))
+    },
+  })
 }

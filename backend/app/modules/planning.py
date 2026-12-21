@@ -10,9 +10,8 @@ from app.core.database import Base
 from app.modules.daily import beijing_day
 from app.modules.research import (
     Id, Milestone, Name, Project, ProjectChange, ProjectTask, change_project, finish, get_project,
-    require_captain, require_team,
+    project_task_views, require_captain, require_team,
 )
-from app.modules.tasks import task_views
 from app.modules.users.models import User
 
 
@@ -74,7 +73,7 @@ def project_sequences(project_id):
 
 
 def visible_tasks(db, user, project_id):
-    return dict(task_views(db, user, sequences=project_sequences(project_id), include_managed=True))
+    return project_task_views(db, user, ProjectTask.project_id == project_id)
 
 
 def plan(db, user, project):

@@ -19,7 +19,6 @@ import {
   Inbox,
   Kanban,
   LayoutDashboard,
-  List,
   LogOut,
   Menu,
   PanelLeftClose,
@@ -36,6 +35,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { errorMessage, type Profile } from './auth'
+import type { BoardIntent } from './TaskDetail'
 import { useMembers, useTasks, useTaskPages, type GroupTotal } from './tasks'
 import { PinButton, TodayPanel } from './Today'
 import { statuses, useExpenses } from './expenses'
@@ -54,6 +54,7 @@ import {
   taskGroups,
   stages,
   taskStage,
+  taskSummary,
   overview,
   previewData,
   previewFeed,
@@ -65,25 +66,31 @@ import {
 } from './workspace'
 
 const Members = lazy(() => import('./Members'))
+const TaskArchive = lazy(() => import('./TaskArchive').then(module => ({ default: module.TaskArchive })))
 const TaskBoard = lazy(() => import('./TaskBoard').then(module => ({ default: module.TaskBoard })))
 const TaskEditor = lazy(() => import('./TaskEditor').then(module => ({ default: module.TaskEditor })))
 const TaskDetail = lazy(() => import('./TaskDetail').then(module => ({ default: module.TaskDetail })))
 const Research = lazy(() => import('./Research'))
 const Reports = lazy(() => import('./Reports'))
 const Portfolio = lazy(() => import('./Portfolio'))
-const Requests = lazy(() => import('./Requests'))
 const Expenses = lazy(() => import('./Expenses'))
 
 const links: [string, string, LucideIcon][] = [
   ['/', '工作台', LayoutDashboard],
   ['/tasks', '我的任务', SquareCheckBig],
+  ['/board', '任务看板', Kanban],
   ['/research', '研发中心', Bot],
   ['/expenses', '报销管理', ReceiptText],
   ['/activity', '团队动态', Activity],
   ['/inbox', '收件箱', Inbox],
   ['/members', '战队成员', Users],
 ]
+const mobileLinks = links.filter(([path]) => ['/', '/tasks', '/board', '/research'].includes(path))
 const storeKey = 'dt46.preview.v1'
+const taskScopes = [
+  ['related', '与我相关'], ['responsible', '我负责的'], ['executing', '我执行的'],
+  ['initiated', '我发起的'], ['review', '待我验收'], ['team', '全队任务'],
+] as const
 const followFilters = [
   { value: 'review', label: '待我验收' },
   { value: 'waiting', label: '等验收' },
@@ -159,25 +166,34 @@ export function Workspace({ user, preview, logout }: Props) {
     }
   })
   const sidebarLabel = collapsed ? '展开侧边栏' : '收起侧边栏'
-  const [confirmEvent, setConfirmEvent] = useState<{ items: Event[]; action: 'remove' | 'purge' } | null>(null)
+  const [confirmEvent, setConfirmEvent] = useState<{ items: Event[]; action: Exclude<ActivityAction, 'restore'> } | null>(null)
   const [checkedIds, setCheckedIds] = useState<string[]>([])
   const [clearRequest, setClearRequest] = useState<{ through: string; count: number } | null>(null)
   const [clearedCount, setClearedCount] = useState<number | null>(null)
   const [dialog, setDialog] = useState<Dialog>(null)
-  const [submission, submit] = useState<Task>()
+  const [submission, setSubmission] = useState<{ task: Task; intent: BoardIntent }>()
+  function submit(task: Task, intent: BoardIntent = 'submit') {
+    setSubmission({ task, intent })
+  }
   const [missingTask, setMissingTask] = useState(false)
   const [query, setQuery] = useState('')
   const [localData, setData] = useState(() => (preview ? loadPreview() : empty))
   const [dailyLimit, setDailyLimit] = useState(8)
-  const active = links.find(([path]) => path === pathname) ?? links[0]
+  const legacyBoard = pathname === '/tasks' && params.get('view') === 'board'
+  const board = !preview && (pathname === '/board' || legacyBoard)
+  const archive = board && params.get('archive') === '1'
+  const active = links.find(([path]) => path === (board ? '/board' : pathname)) ?? links[0]
   const home = active[0] === '/'
   const research = !preview && pathname === '/research'
   const researchView = params.get('view')
   const { today, pin, change, invalid, detail } = useTasks(user.id, home && !preview, dailyLimit)
   const captain = !preview && user.role === 'captain'
   const { members, sync } = useMembers(user)
-  const manager = captain || (!preview && user.role === 'leader')
-  const requests = !preview && pathname === '/tasks' && params.get('view') === 'requests'
+  const legacyRequest = pathname === '/tasks' ? params.get('request') : null
+  const projectCreation = pathname === '/tasks' && params.get('create') === '1'
+  const requestedScope = board ? params.get('scope') ?? (legacyBoard ? 'related' : 'team')
+    : params.get('status') === 'review' ? 'review' : params.get('scope')
+  const [taskScope] = taskScopes.find(([key]) => key === requestedScope) ?? taskScopes[0]
   const openTask = (ownerId: number, id: string) => detail.mutate({ ownerId, id }, { onSuccess: setDialog })
   const expensePage = !preview && pathname === '/expenses'
   const expenses = useExpenses(user, expensePage || dialog === 'search')
@@ -185,17 +201,16 @@ export function Workspace({ user, preview, logout }: Props) {
   const inbox = pathname === '/inbox'
   const trash = pathname === '/activity' && params.get('view') === 'trash'
   const onRoster = pathname === '/members' && !preview
-  const board = !preview && pathname === '/tasks' && params.get('view') === 'board'
   const tree = user.group_tree ?? []
   const directory = flattenGroups(tree)
-  const requestedGroup = pathname === '/tasks' ? params.get('group') || '' : ''
+  const requestedGroup = board || pathname === '/tasks' ? params.get('group') || '' : ''
   const selectedGroups = taskGroupScope(directory, requestedGroup)
   if (requestedGroup) selectedGroups.add(requestedGroup)
   const filters = preview ? taskFilters : [...taskFilters, ...followFilters]
   const filter = filters.find(item => item.value === params.get('status')) ?? taskFilters[0]
-  const listing = pathname === '/tasks' && !board && !requests
-  const list = useTaskPages(user.id, listing && !preview, filter.value || 'todo', [...selectedGroups])
-  const search = useTaskPages(user.id, dialog === 'search' && !preview, 'all', [], query.trim())
+  const listing = pathname === '/tasks' && !board
+  const list = useTaskPages(user.id, listing && !preview, filter.value || 'todo', [...selectedGroups], '', taskScope)
+  const search = useTaskPages(user.id, dialog === 'search' && !preview, 'all', [], query.trim(), 'team')
   const { feed, events: remoteEvents, unread, mark, details, manage, complete, clear, completedCount } =
     useInbox(user.id, preview, inbox, trash)
   const data = preview ? localData : {
@@ -242,7 +257,7 @@ export function Workspace({ user, preview, logout }: Props) {
   const allChecked = checked.length > 0 && checked.length === events.length
   const readyToClear = preview ? events.filter(item => item.completed).length : completedCount
   const role = preview ? '本地预览' : captain ? '管理员' : user.role === 'leader' ? '组长' : '队员'
-  const newLabel = expensePage ? '申请报销' : requests && manager ? '发起需求' : '新建任务'
+  const newLabel = expensePage ? '申请报销' : '新建任务'
   const stats = preview ? {
     todo: counts.todo,
     today: filterTasks(data.tasks, 'today', '').length,
@@ -318,6 +333,14 @@ export function Workspace({ user, preview, logout }: Props) {
 
   const loadTask = detail.mutate
   useEffect(() => {
+    if (preview) return
+    if (projectCreation) setDialog('create')
+    if (legacyRequest) {
+      navigate('/tasks', { replace: true })
+      loadTask({ ownerId: 'legacy', id: legacyRequest }, { onSuccess: setDialog, onError: () => setMissingTask(true) })
+    }
+  }, [legacyRequest, projectCreation, preview, loadTask, navigate])
+  useEffect(() => {
     if (!linkedTask || preview) return
     const [owner, id] = linkedTask.split('/')
     navigate('/tasks', { replace: true })
@@ -327,7 +350,7 @@ export function Workspace({ user, preview, logout }: Props) {
     }
     loadTask({ ownerId: owner === 'me' ? user.id : Number(owner), id }, {
       onSuccess(task) {
-        if (directSubmit && workflowActions(task).includes('submit')) submit(task)
+        if (directSubmit && workflowActions(task, user.id).includes('submit')) submit(task)
         else setDialog(task)
       },
       onError: () => setMissingTask(true),
@@ -335,6 +358,7 @@ export function Workspace({ user, preview, logout }: Props) {
   }, [linkedTask, directSubmit, loadTask, navigate, preview, user.id])
 
   function close() {
+    if (projectCreation) navigate('/tasks', { replace: true })
     change.reset()
     details.reset()
     setDialog(null)
@@ -342,7 +366,8 @@ export function Workspace({ user, preview, logout }: Props) {
   }
   function save(task: Task, remove = false) {
     function onSuccess() {
-      if (dialog === 'create' && board && group && !scope.has(task.group)) setFilter('group', '')
+      if (dialog === 'create' && archive) navigate('/board')
+      else if (dialog === 'create' && board && group && !scope.has(task.group)) setFilter('group', '')
       if (dialog === 'create' && !board && (!home || filter.value || group)) navigate('/tasks')
       if (dialog) close()
     }
@@ -350,7 +375,8 @@ export function Workspace({ user, preview, logout }: Props) {
       setData((current) => changeTask(current, task, user.name, remove))
       onSuccess()
     } else {
-      change.mutate({ task, remove }, { onSuccess })
+      const project = projectCreation && dialog === 'create' && Number(params.get('project'))
+      change.mutate({ task: project ? { ...task, project_id: project } : task, remove }, { onSuccess })
     }
   }
   function read(id?: string) {
@@ -368,7 +394,7 @@ export function Workspace({ user, preview, logout }: Props) {
     if (event.unread) read(event.id)
     if (event.request_id) {
       close()
-      navigate('/tasks?view=requests&request=' + event.request_id)
+      navigate('/tasks?request=' + event.request_id)
       return
     }
     if (event.expense_id) {
@@ -380,21 +406,25 @@ export function Workspace({ user, preview, logout }: Props) {
     setDialog(event)
     if (inbox && event.linked) details.mutate(event.id, { onSuccess: (task) => setDialog(task) })
   }
-  function confirmRemoval(event: Event) {
+  function confirmRemoval(event: Event, action: 'remove' | 'thread' | 'purge' = 'remove') {
     manage.reset()
-    setConfirmEvent({ items: [event], action: trash ? 'purge' : 'remove' })
+    setConfirmEvent({ items: [event], action })
   }
   function changeEvents(items: Event[], action: ActivityAction) {
     const ids = items.map(item => item.id)
     function onSuccess() {
       setConfirmEvent(null)
       setCheckedIds([])
-      if (action === 'remove') close()
+      if (action === 'remove' || action === 'thread') close()
     }
     if (preview) {
       setData(current => ({
         ...current,
         events: current.events.flatMap(item => {
+          if (action === 'thread') {
+            const sameThread = (item.thread_id ?? item.id) === (items[0].thread_id ?? items[0].id)
+            return sameThread ? [{ ...item, trashed: true }] : [item]
+          }
           if (!ids.includes(item.id)) return [item]
           if (action === 'purge') return item.avatar === 0 ? [] : [{ ...item, inboxOnly: true }]
           return [{ ...item, trashed: action === 'remove' }]
@@ -403,7 +433,7 @@ export function Workspace({ user, preview, logout }: Props) {
       onSuccess()
       return
     }
-    manage.mutate({ ids, action }, { onSuccess })
+    manage.mutate({ ids, action, count: items[0]?.count }, { onSuccess })
   }
   function toggleCompleted(event: Event) {
     setClearedCount(null)
@@ -439,6 +469,23 @@ export function Workspace({ user, preview, logout }: Props) {
     else next.delete(key)
     setParams(next)
   }
+  function selectScope(key: string) {
+    const next = new URLSearchParams(params)
+    next.set('scope', key)
+    next.delete('status')
+    setParams(next)
+  }
+  const scopePicker = preview ? null : mobile ? (
+    <select className="scope-picker" aria-label="任务范围" value={taskScope} onChange={e => selectScope(e.target.value)}>
+      {taskScopes.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+    </select>
+  ) : (
+    <div className="task-scopes" role="group" aria-label="任务范围">
+      {taskScopes.map(([key, label]) => (
+        <button key={key} aria-pressed={taskScope === key} onClick={() => selectScope(key)}>{label}</button>
+      ))}
+    </div>
+  )
   const term = query.trim().toLowerCase()
   const matches = preview ? data.tasks : search.data?.pages.flatMap(page => page.items) ?? []
   const results = [
@@ -470,7 +517,7 @@ export function Workspace({ user, preview, logout }: Props) {
       </div>
       <div className="sidebar-links">
         <nav aria-label="主要导航">
-          {links.filter(([path]) => !preview || !['/members', '/research'].includes(path)).map(([path, name, Icon]) => (
+          {links.filter(([path]) => !preview || !['/members', '/research', '/board'].includes(path)).map(([path, name, Icon]) => (
             <Link
               key={path}
               to={path}
@@ -504,7 +551,18 @@ export function Workspace({ user, preview, logout }: Props) {
         <header>
           {mobile ? <Drawer.Root open={dialog === 'navigation'}
             onOpenChange={open => setDialog(open ? 'navigation' : null)}>
-            <Drawer.Trigger className="sidebar-toggle" aria-label="展开侧边栏"><Menu size={22} /></Drawer.Trigger>
+            {preview ? <Drawer.Trigger className="sidebar-toggle" aria-label="展开侧边栏"><Menu size={22} /></Drawer.Trigger> :
+            <nav className="mobile-nav" aria-label="快捷导航">
+              {mobileLinks.map(([path, name, Icon]) => (
+                <Link key={path} to={path} aria-current={active[0] === path ? 'page' : undefined}
+                  onClick={() => window.scrollTo(0, 0)}>
+                  <Icon size={20} />{name}
+                </Link>
+              ))}
+              <Drawer.Trigger aria-label="更多，展开侧边栏" data-active={!mobileLinks.includes(active)}>
+                <Menu size={20} />更多
+              </Drawer.Trigger>
+            </nav>}
             <Drawer.Portal>
               <Drawer.Overlay className="drawer-backdrop" />
               <Drawer.Content asChild aria-describedby={undefined}>
@@ -531,15 +589,10 @@ export function Workspace({ user, preview, logout }: Props) {
             <PanelLeftClose size={20} className={collapsed ? 'rotate-180' : undefined} />
           </button>}
           <h1>
-            <span>{requests ? '跨组需求' : group || (board ? '小组看板' : active[1])}</span>
+            <span>{group || (board ? '任务看板' : active[1])}</span>
             {!preview && <button className="scope-trigger" onClick={() => setDialog('scope')}
               aria-label="切换小组或兵种" aria-haspopup="dialog"><ChevronDown size={17} /></button>}
           </h1>
-          {requests && (
-            <Link className="view-switch request-back" aria-label="任务列表" title="任务列表" to="/tasks">
-              <List size={16} /><span>任务列表</span>
-            </Link>
-          )}
           <button className="search" aria-label="搜索" onClick={() => setDialog('search')}>
             <Search size={17} />
             <span>搜索任务、动态…</span>
@@ -550,17 +603,16 @@ export function Workspace({ user, preview, logout }: Props) {
             <Bell size={20} />
             {unreadCount > 0 && <i />}
           </button>
-          <Button className="new-task" aria-label={newLabel} disabled={change.isPending}
-            onClick={() => expensePage ? setFilter('expense', 'new') : requests && manager
-              ? setParams({ view: 'requests', create: '1' }) : setDialog('create')}>
+          {!research && <Button className="new-task" aria-label={newLabel} disabled={change.isPending}
+            onClick={() => expensePage ? setFilter('expense', 'new') : setDialog('create')}>
             <Plus size={18} />
             <span>{newLabel}</span>
-          </Button>
+          </Button>}
         </header>
         <main className="workspace">
           {storageError && <p role="alert">浏览器无法保存预览数据，刷新后更改可能丢失。</p>}
           {mark.isError && <p role="alert">标记已读失败，{errorMessage(mark.error)}</p>}
-          {detail.isError && (board || requests || research) && <p role="alert">{errorMessage(detail.error)}</p>}
+          {detail.isError && (board || research) && <p role="alert">{errorMessage(detail.error)}</p>}
           {pin.isError && <p role="alert">{errorMessage(pin.error)}</p>}
           {research && (
             <Suspense fallback={<Empty text="正在加载研发项目…" />}>
@@ -579,11 +631,6 @@ export function Workspace({ user, preview, logout }: Props) {
           {onRoster && (
             <Suspense fallback={<Empty text="加载成员…" />}>
               <Members user={user} roster={roster} members={members} sync={sync} />
-            </Suspense>
-          )}
-          {requests && (
-            <Suspense fallback={<Empty text="加载跨组需求…" />}>
-              <Requests user={user} roster={roster} openTask={openTask} />
             </Suspense>
           )}
           {home && (
@@ -614,10 +661,15 @@ export function Workspace({ user, preview, logout }: Props) {
             </section>
           )}
           <div className={home ? 'columns' : ''}>
-            {board && (
+            {archive && (
+              <Suspense fallback={<Empty text="正在加载归档…" />}>
+                <TaskArchive userId={user.id} open={openTask} groups={taskRows} />
+              </Suspense>
+            )}
+            {board && !archive && (
               <Suspense fallback={<Empty text="正在加载看板…" />}>
-                <TaskBoard userId={user.id} groups={taskRows} group={group}
-                  select={(value) => setFilter('group', value)} showList={() => setFilter('view', '')} open={openTask} submit={submit} />
+                <TaskBoard scopePicker={scopePicker} userId={user.id} taskScope={taskScope} groups={taskRows} group={group}
+                  select={(value) => setFilter('group', value)} open={openTask} submit={submit} />
               </Suspense>
             )}
             {home && !preview && (
@@ -627,7 +679,7 @@ export function Workspace({ user, preview, logout }: Props) {
                   <Button variant="ghost" onClick={() => today.refetch()}>重试</Button></p> :
                   today.data ? <TodayPanel data={today.data} submit={submit} open={setDialog}
                     toggle={pin.mutate} busy={pin.isPending || change.isPending}
-                    complete={task => save({ ...task, done: true })}
+                    userId={user.id}
                     expand={dailyLimit < 100 ? () => setDailyLimit(Math.min(100, dailyLimit + 20)) : undefined} /> :
                     <Empty text="正在加载今日任务…" />}
               </div>
@@ -635,13 +687,7 @@ export function Workspace({ user, preview, logout }: Props) {
             {((home && preview) || listing) && (
               <section className="panel listing task-list">
                 <div className="section-head flex-wrap py-2">
-                  <h2>我的任务</h2>
-                  {!home && !preview && <Link className="view-switch" to="/tasks?view=requests">跨组需求</Link>}
-                  {!home && !preview && (
-                    <button className="view-switch" onClick={() => setFilter('view', 'board')}>
-                      <Kanban size={16} />小组看板
-                    </button>
-                  )}
+                  {scopePicker ?? <h2>我的任务</h2>}
                   {home ? (
                     <Link to="/tasks">
                       查看全部 <ChevronRight size={15} />
@@ -659,8 +705,8 @@ export function Workspace({ user, preview, logout }: Props) {
                     </select>
                   )}
                 </div>
-                <div className="tabs">
-                  {filters.map(({ value, label }) => (
+                {taskScope !== 'review' && <div className="tabs">
+                  {filters.filter(item => item.value !== 'review' && (!item.value || item.value !== 'following' || filter.value === 'following')).map(({ value, label }) => (
                     <button
                       key={value}
                       aria-pressed={filter.value === value}
@@ -669,7 +715,7 @@ export function Workspace({ user, preview, logout }: Props) {
                       {label}
                     </button>
                   ))}
-                </div>
+                </div>}
                 {missingTask && <p role="alert" className="my-4 text-sm">该任务已撤回、已删除或当前账号无权查看。</p>}
                 {list.isError && (
                   <p role="alert" className="my-4 text-sm text-red-700">
@@ -680,7 +726,7 @@ export function Workspace({ user, preview, logout }: Props) {
                 {!dialog && taskError && <p role="alert" className="my-4 text-sm text-red-700">{taskError}</p>}
                 {tasks.slice(0, home ? 5 : undefined).map((task) => (
                   <div className="task" key={taskKey(task)}>
-                    {!preview && !task.done && !task.assignee_id && taskStage(task) !== 'review' &&
+                    {!preview && !task.done && (task.assignee_id === user.id || task.executor_ids?.includes(user.id)) && taskStage(task) !== 'review' &&
                       <PinButton task={task} toggle={pin.mutate} busy={pin.isPending} />}
                     {task.sender_id || task.assignee_id ? (
                       <button className={'stage-label stage-' + taskStage(task)} onClick={() => setDialog(task)}>
@@ -696,6 +742,9 @@ export function Workspace({ user, preview, logout }: Props) {
                     <button className="task-main" disabled={change.isPending} onClick={() => setDialog(task)}>
                       <span>
                         <span className={task.done ? 'line-through text-slate-400' : ''}>{task.title}</span>
+                        {!!task.subtasks?.length && <small className="ml-2 text-brand">
+                          子任务 {task.subtasks.filter(sub => sub.done).length}/{task.subtasks.length}
+                        </small>}
                         {task.assigned_by && <small className="block truncate text-slate-500">来自 {task.assigned_by}</small>}
                         {task.assignee_name && <small className="block truncate text-slate-500">负责人 {task.assignee_name}</small>}
                       </span>
@@ -716,7 +765,7 @@ export function Workspace({ user, preview, logout }: Props) {
                 {list.hasNextPage && !preview && <Button className="w-full" variant="ghost"
                   disabled={list.isFetching} onClick={() => list.fetchNextPage()}>加载更多任务</Button>}
                 {!tasks.length && !list.isError && (
-                  !list.isLoading && !data.tasks.length && !filter.value && !group ? (
+                  !list.isLoading && !data.tasks.length && !filter.value && !group && taskScope === 'related' ? (
                     <div className="first-task">
                       <ClipboardList size={30} />
                       <p>还没有任务</p>
@@ -725,7 +774,7 @@ export function Workspace({ user, preview, logout }: Props) {
                       </Button>
                     </div>
                   ) : (
-                    <Empty text={list.isLoading ? '正在加载任务…' : '暂无' + filter.label + '任务'} />
+                    <Empty text={list.isLoading ? '正在加载任务…' : taskScope === 'review' ? '暂无待验收任务' : '暂无' + filter.label + '任务'} />
                   )
                 )}
               </section>
@@ -793,7 +842,7 @@ export function Workspace({ user, preview, logout }: Props) {
                   )}
                   {manage.isError && !confirmEvent && <p role="alert">{errorMessage(manage.error)}</p>}
                   {events.slice(0, home ? 5 : undefined).map(event => (
-                    <div className="event-row" key={event.thread_id ?? event.id}
+                    <div className="event-row" key={trash || inbox ? event.id : event.thread_id ?? event.id}
                       data-selected={trash && checkedIds.includes(event.id)}>
                       {trash && (
                         <input type="checkbox" aria-label={'选择 ' + event.name + ' ' + event.action + ' ' + event.title}
@@ -829,8 +878,8 @@ export function Workspace({ user, preview, logout }: Props) {
                       {!inbox && !checked.length && (preview || event.can_delete) && (!trash || event.can_purge !== false) && (
                         <button className="event-remove" disabled={manage.isPending}
                           aria-label={(trash ? '彻底删除 ' : '删除动态 ') + event.title}
-                          title={trash ? '彻底删除' : '将最新一条记录移入回收站'}
-                          onClick={() => confirmRemoval(event)}>
+                          title={trash ? '彻底删除' : '将这组动态移入回收站'}
+                          onClick={() => confirmRemoval(event, trash ? 'purge' : 'thread')}>
                           <Trash2 size={16} />{trash && '彻底删除'}
                         </button>
                       )}
@@ -906,13 +955,17 @@ export function Workspace({ user, preview, logout }: Props) {
         </Modal>
       )}
       {confirmEvent && (
-        <Modal title={confirmEvent.action === 'purge' ? '彻底删除 ' + confirmEvent.items.length + ' 条动态？' : '将这条动态移入回收站？'}
+        <Modal title={confirmEvent.action === 'purge' ? '彻底删除 ' + confirmEvent.items.length + ' 条动态？'
+          : confirmEvent.action === 'thread' ? '将 ' + confirmEvent.items[0].count + ' 条记录移入回收站？'
+          : '将这条记录移入回收站？'}
           close={() => { if (!manage.isPending) setConfirmEvent(null) }}>
           <ul className="mb-4 max-h-[36dvh] space-y-2 overflow-auto break-all rounded-lg bg-slate-50 p-4">
             {confirmEvent.items.map(item => <li key={item.id}>{item.name} {item.action} · {item.title}</li>)}
           </ul>
           <p className="text-sm text-slate-500">
-            {confirmEvent.action === 'purge' ? '彻底删除后无法恢复。' : '仅移除这一次操作，其他记录仍可查看。可在回收站恢复。'}
+            {confirmEvent.action === 'purge' ? '彻底删除后无法恢复。'
+              : confirmEvent.action === 'thread' ? '这组记录将从工作台和团队动态中移除，可在回收站恢复。'
+              : '仅移除这一次操作，其他记录仍可查看。可在回收站恢复。'}
             关联任务和已送达的收件箱消息将保留。
           </p>
           {manage.isError && <p role="alert" className="mt-3 text-red-700">{errorMessage(manage.error)}</p>}
@@ -944,8 +997,8 @@ export function Workspace({ user, preview, logout }: Props) {
           </Button>
         </Modal>
       )}
-      {submission && <Suspense fallback={<p role="status">正在打开提交表单…</p>}>
-        <TaskDetail task={submission} userId={user.id} close={() => submit(undefined)} />
+      {submission && <Suspense fallback={<p role="status">正在打开任务…</p>}>
+        <TaskDetail members={roster} task={submission.task} intent={submission.intent} userId={user.id} close={() => setSubmission(undefined)} />
       </Suspense>}
       {dialog === 'scope' && <Modal title="切换视图" close={close}>
         <ScopeMenu {...scopeProps} close={close} />
@@ -978,7 +1031,7 @@ export function Workspace({ user, preview, logout }: Props) {
           <TaskEditor
             user={user}
             task={dialog === 'create' ? undefined : dialog}
-            members={manager ? roster.filter((member) => member.id !== user.id) : undefined}
+            members={preview ? undefined : roster}
             groups={available}
             group={available.includes(group) ? group :
               directory.find(row => user.managed_groups?.includes(row.id))?.name || user.departments?.[0] || available[0]}
@@ -1048,7 +1101,7 @@ function ActivityTimeline({ userId, event, preview, localEvents, close, remove, 
                 <div className="min-w-0 flex-1">
                   <p><strong>{item.name}</strong> {item.action}</p>
                   <EventTime time={item.time} compact={false} />
-                  {item.text && <p className="timeline-note">{item.text}</p>}
+                  {item.text && <p className="timeline-note">{taskSummary(item.text)}</p>}
                   {!item.text && item.title !== latest.title && <p className="mt-1">{item.title}</p>}
                   {item.filename && <p className="mt-1 flex items-center gap-1"><Paperclip size={13} />{item.filename}</p>}
                 </div>
