@@ -49,9 +49,13 @@ export function workflowActions(task: Task, userId: number): Action[] {
   if (task.archived_at) return []
   const stage = taskStage(task)
   if (stage === 'done') return task.can_manage && !task.schedule_only ? ['reopen'] : []
-  if (stage === 'review') return task.can_review ? ['approve', 'return'] : []
   const actions: Action[] = []
   const responsible = task.assignee_id === userId
+  if (stage === 'review') {
+    if (responsible && task.subtasks?.length) actions.push('submit')
+    if (task.can_review) actions.push('approve', 'return')
+    return actions
+  }
   if (stage === 'todo' && (responsible || task.executor_ids?.includes(userId))) actions.push('start')
   if (responsible && !task.subtasks?.some(item => !item.done)) actions.push('submit')
   return actions

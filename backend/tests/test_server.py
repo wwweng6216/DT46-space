@@ -321,7 +321,7 @@ class ServerTests(unittest.TestCase):
         with patch("app.scheduler.BackgroundScheduler") as scheduler:
             start_scheduler(None, self.settings)
             jobs = scheduler.return_value.add_job.call_args_list
-            self.assertEqual([job.args[0].__name__ for job in jobs], ["enqueue_due", "refresh_directory"])
+            self.assertEqual([job.args[0].__name__ for job in jobs], ["clean_files", "enqueue_due", "refresh_directory"])
             self.assertEqual(jobs[-1].kwargs["minutes"], 30)
 
     def test_roster_sync_is_captain_only_and_preserves_roles_and_disabled_users(self):
@@ -361,7 +361,8 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(client.put(path, headers=user, json=edit).json()["stage"], "doing")
             self.assertEqual(client.get("/api/tasks/board", headers=other).json()["cards"], [])
             too_big = ("large.dat", bytes(8 * 1024 * 1024 + 1))
-            self.assertEqual(self.entry(client, user, owner, "submit", 3, file=too_big).status_code, 413)
+            with patch("app.modules.task_files.MAX_FILE", 8 * 1024 * 1024):
+                self.assertEqual(self.entry(client, user, owner, "submit", 3, file=too_big).status_code, 413)
             result = self.entry(client, user, owner, "submit", 3, file=("成果.txt", b"result"))
             self.assertEqual(result.json()["stage"], "review")
             self.assertFalse(result.json()["done"])
@@ -482,7 +483,8 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(client.get(path, headers=user).json()["items"][0]["text"], "已有的评论")
         with closing(sqlite3.connect(self.db)) as db:
             db.execute("DROP TABLE activity_details")
-            db.execute("INSERT INTO task_entries SELECT ?, task_sequence, author_id, assignee_id, kind, "
+            db.execute("INSERT INTO task_entries (id, task_sequence, author_id, assignee_id, kind, text, "
+                       "created_at, filename, content) SELECT ?, task_sequence, author_id, assignee_id, kind, "
                        "'另一条评论', created_at, filename, content FROM task_entries", (uuid4().hex,))
             db.commit()
         with self.client() as client:

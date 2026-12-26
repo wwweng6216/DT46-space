@@ -39,6 +39,9 @@ test('负责人在子任务全部完成后提交，执行人只能开始任务',
   const sub = { id: '1', assignee_id: 3, title: '测试', done: false }
   expect(workflowActions({ ...task, stage: 'doing', subtasks: [sub] }, 2)).toEqual([])
   expect(workflowActions({ ...task, stage: 'doing', subtasks: [{ ...sub, done: true }] }, 2)).toEqual(['submit'])
+  const review = { ...task, stage: 'review' as const, subtasks: [{ ...sub, done: true }] }
+  expect(workflowActions(review, 2)).toEqual(['submit'])
+  expect(workflowActions(review, 3)).toEqual([])
 })
 
 test('管理权限与验收权限独立', () => {

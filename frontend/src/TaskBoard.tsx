@@ -212,7 +212,8 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
                     const key = cardKey(card)
                     const busy = move.isPending && cardKey(move.variables.card) === key
                     const start = dropAction(card, 'doing', userId) === 'start'
-                    const deliver = dropAction(card, 'review', userId) === 'submit'
+                    const supplement = card.stage === 'review' && card.total > 0 && card.assignee_id === userId
+                    const deliver = supplement || dropAction(card, 'review', userId) === 'submit'
                     const canArchive = card.stage === 'done' && card.can_manage
                     const review = card.stage === 'review' && card.can_review
                     return (
@@ -248,7 +249,7 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
                         </button>
                         {(start || deliver || canArchive || review) && <div className="board-actions">
                           {start && <button disabled={move.isPending} onClick={() => advance(card, 'start')}>开始</button>}
-                          {deliver && <button disabled={move.isPending} onClick={() => advance(card, 'submit')}>提交成果</button>}
+                          {deliver && <button disabled={move.isPending} onClick={() => advance(card, 'submit')}>{supplement ? '补交成果' : '提交成果'}</button>}
                           {review && <button disabled={move.isPending} onClick={() => open(card.owner_id, card.id)}>验收成果</button>}
                           {canArchive && <button className="board-archive" disabled={move.isPending || archive.isPending}
                             onClick={() => archive.mutate({ ...card, action: 'archive' })}>

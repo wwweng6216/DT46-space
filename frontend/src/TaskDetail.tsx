@@ -14,6 +14,8 @@ type Entry = {
   id: string
   kind: Action
   author: string
+  mine: boolean
+  revision: number
   time: number
   text: string
   filename?: string
@@ -24,10 +26,61 @@ const labels = {
 export type BoardIntent = 'approve' | 'return' | 'reopen' | 'submit'
 type Props = { intent?: BoardIntent; task: Task; userId: number; members?: Profile[]; close: () => void; edit?: (task: Task) => void }
 
+type CommentAction = { kind: 'edit' | 'delete'; entry: Entry }
+
+function CommentForm({ action, path, cancel, refresh }: {
+  action: CommentAction
+  path: string
+  cancel: () => void
+  refresh: () => Promise<void>
+}) {
+  const { entry, kind } = action
+  const token = useAuth(state => state.token)
+  const draft = useTaskDraft(entry.text, entry.attachments)
+  const [removeFile, setRemoveFile] = useState(false)
+  const change = useMutation({
+    async mutationFn() {
+      const url = path + '/' + entry.id
+      const headers = { Authorization: 'Bearer ' + token }
+      if (kind === 'delete') {
+        await api.delete(url, { headers, params: { revision: entry.revision } })
+      } else {
+        await api.put(url, {
+          revision: entry.revision, text: draft.text, remove_file: removeFile,
+          attachment_ids: draft.files.map(file => file.id),
+        }, { headers })
+      }
+    },
+    onSuccess: cancel,
+    onSettled: refresh,
+  })
+  const busy = change.isPending || draft.uploading
+  const empty = !taskSummary(draft.text).trim() && !draft.files.length && (!entry.filename || removeFile)
+  return <div className="mt-2 grid gap-2">
+    {kind === 'delete' ? <p>删除这条评论及其附件？删除后无法恢复。</p> : <>
+      <TaskRichEditor draft={draft} label="编辑评论" placeholder="修改评论或添加附件" autoFocus disabled={change.isPending} />
+      {entry.filename && <label className="break-all">
+        <input type="checkbox" checked={removeFile} disabled={busy} onChange={event => setRemoveFile(event.target.checked)} />
+        {' '}移除附件 {entry.filename}
+      </label>}
+      {draft.text.length > 40000 && <p role="alert">内容过长，请缩短评论。</p>}
+    </>}
+    {change.isError && <p role="alert" className="text-red-600">{errorMessage(change.error)}</p>}
+    <div className="flex justify-end gap-2">
+      <Button type="button" variant="outline" disabled={busy} onClick={cancel}>取消</Button>
+      <Button type="button" className={kind === 'delete' ? 'bg-red-600 hover:bg-red-700' : ''}
+        disabled={busy || (kind === 'edit' && (empty || draft.text.length > 40000))} onClick={() => change.mutate()}>
+        {kind === 'delete' ? '确认删除' : '保存修改'}
+      </Button>
+    </div>
+  </div>
+}
+
 export function TaskDetail({ task: initial, userId, members = [], close, edit, intent }: Props) {
   const quick = !edit && (!intent || intent === 'submit')
   const token = useAuth(state => state.token)
   const client = useQueryClient()
+  const [comment, setComment] = useState<CommentAction>()
   const [updated, setUpdated] = useState<Task>()
   const task = updated && (updated.version ?? 0) > (initial.version ?? 0) ? updated : initial
   const draft = useTaskDraft()
@@ -102,7 +155,9 @@ export function TaskDetail({ task: initial, userId, members = [], close, edit, i
   const stage = taskStage(task)
   const actions = workflowActions(task, userId).filter(action => intent ? action === intent : !quick || action === 'submit')
   const hasContent = Boolean(draft.text.trim() || draft.files.length)
-  const locked = send.isPending || toggle.isPending
+  const activeComment = !task.archived_at && history.data?.some(entry => entry.id === comment?.entry.id)
+    ? comment : undefined
+  const locked = send.isPending || toggle.isPending || !!activeComment
   const busy = locked || draft.uploading || draft.text.length > 40000
   const subtasks = task.subtasks ?? []
   const completed = subtasks.filter(item => item.done).length
@@ -111,7 +166,7 @@ export function TaskDetail({ task: initial, userId, members = [], close, edit, i
     ? '填写验收意见，退回时请说明原因'
     : actions.includes('submit') ? '填写成果说明或评论，可直接粘贴截图' : '写评论或添加附件'
   return (
-    <Modal title={intent ? labels[intent] : quick ? '提交成果' : '任务详情'} close={() => !locked && close()}>
+    <Modal title={intent ? labels[intent] : quick ? '提交成果' : '任务详情'} close={() => !send.isPending && !toggle.isPending && close()}>
       <div className="task-detail flex items-center justify-between gap-2">
         <span className={'stage-label stage-' + stage}>{task.archived_at ? '已归档' : stages[stage]}</span>
         {edit && task.can_manage && !task.archived_at && (
@@ -139,7 +194,7 @@ export function TaskDetail({ task: initial, userId, members = [], close, edit, i
           <span className="ml-auto shrink-0 text-slate-500">{name(item.assignee_id)}</span>
         </label>)}
         {completed < subtasks.length && task.assignee_id === userId &&
-          <p className="mt-2 text-sm text-slate-500">全部子任务完成后即可提交验收。</p>}
+          <p className="mt-2 text-sm text-slate-500">全部子任务完成后自动进入待验收，负责人可补交成果。</p>}
         {toggle.isError && <p role="alert" className="text-red-600">{errorMessage(toggle.error)}</p>}
       </section>}
       {quick && task.return_reason && <p>{taskSummary(task.return_reason)}</p>}
@@ -153,17 +208,28 @@ export function TaskDetail({ task: initial, userId, members = [], close, edit, i
             <div className="flex flex-wrap items-center gap-2">
               <strong>{entry.author}</strong>
               <span className="text-brand">{labels[entry.kind]}</span>
+              {entry.revision > 1 && <span className="text-slate-500">已编辑</span>}
               <time className="ml-auto">{new Date(entry.time).toLocaleString('zh-CN', {
                 month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
               })}</time>
             </div>
-            <TaskContent text={entry.text} files={entry.attachments} />
+            {!(activeComment?.entry.id === entry.id && activeComment.kind === 'edit') &&
+              <TaskContent text={entry.text} files={entry.attachments} />}
             {entry.filename && (
               <button className="mt-2 flex max-w-full items-center gap-2 text-brand"
                 disabled={download.isPending} onClick={() => download.mutate(entry)}>
                 <Download size={15} className="shrink-0" /><span className="truncate">{entry.filename}</span>
               </button>
             )}
+            {activeComment?.entry.id === entry.id ?
+              <CommentForm action={activeComment} path={path} cancel={() => setComment(undefined)} refresh={refresh} /> :
+              entry.kind === 'comment' && entry.mine && entry.revision > 0 && !task.archived_at &&
+              <div className="mt-1 flex justify-end gap-3">
+                <button type="button" className="px-1 py-2 text-brand" disabled={locked}
+                  onClick={() => setComment({ kind: 'edit', entry })}>编辑</button>
+                <button type="button" className="px-1 py-2 text-red-600" disabled={locked}
+                  onClick={() => setComment({ kind: 'delete', entry })}>删除</button>
+              </div>}
           </article>
         ))}
         {download.isError && <p role="alert">下载失败，请刷新任务后重试。</p>}
@@ -188,7 +254,7 @@ export function TaskDetail({ task: initial, userId, members = [], close, edit, i
             <Button key={action} variant={action === 'return' || action === 'start' ? 'outline' : 'default'}
               disabled={busy || (action === 'approve' && !history.isSuccess) || !!mentions.length || (['submit', 'return'].includes(action) && !hasContent)}
               onClick={() => send.mutate(action)}>
-              {action === 'submit' ? '提交验收' : labels[action]}
+              {action === 'submit' ? (stage === 'review' ? '补交成果' : '提交验收') : labels[action]}
             </Button>
           ))}
         </div>

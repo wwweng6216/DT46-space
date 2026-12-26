@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { EditorContent, NodeViewWrapper, ReactNodeViewRenderer, useEditor, type NodeViewProps } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
 import Image from '@tiptap/extension-image'
-import { Bold, ImagePlus, Italic, Link, List, ListOrdered, Paperclip, X } from 'lucide-react'
+import { Bold, ImagePlus, Italic, Link, List, ListOrdered, Paperclip, Video, X } from 'lucide-react'
 import { api, errorMessage, useAuth } from './auth'
 import { cleanContent, FileListView, isPicture, TaskImage } from './TaskContent'
 import { isRichContent, type TaskAttachment } from './workspace'
@@ -45,8 +45,10 @@ type Props = {
 export function TaskRichEditor({ draft, label, placeholder, disabled = false, autoFocus }: Props) {
   const token = useAuth(state => state.token)
   const imageInput = useRef<HTMLInputElement>(null)
+  const videoInput = useRef<HTMLInputElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const [error, setError] = useState('')
+  const [progress, setProgress] = useState('')
   const [drag, setDrag] = useState(false)
   const [link, setLink] = useState<string>()
   const allFiles = useRef(new Map(draft.files.map(file => [file.id, file])))
@@ -89,9 +91,9 @@ export function TaskRichEditor({ draft, label, placeholder, disabled = false, au
     draft.setUploading(true)
     setError('')
     const failures: string[] = []
-    for (const file of items) {
-      if (!file.size || file.size > 8 * 1024 * 1024) {
-        failures.push(file.name + ' 需为非空且不超过 8 MB 的文件。')
+    for (const [index, file] of items.entries()) {
+      if (!file.size || file.size > 200 * 1024 * 1024) {
+        failures.push(file.name + ' 需为非空且不超过 200 MB 的文件。')
         continue
       }
       if (pictures && !isPicture(file.name)) {
@@ -99,10 +101,16 @@ export function TaskRichEditor({ draft, label, placeholder, disabled = false, au
         continue
       }
       try {
+        const position = items.length > 1 ? (index + 1) + '/' + items.length + ' ' : ''
+        setProgress(position + '上传中 0%')
         const body = new FormData()
         body.append('file', file)
         const { data } = await api.post<TaskAttachment>('/tasks/uploads', body, {
-          headers: { Authorization: 'Bearer ' + token }, timeout: 90000,
+          headers: { Authorization: 'Bearer ' + token }, timeout: 0,
+          onUploadProgress({ progress }) {
+            const percent = Math.floor((progress ?? 0) * 100)
+            setProgress(position + (percent === 100 ? '正在保存…' : '上传中 ' + percent + '%'))
+          },
         })
         if (editor.isDestroyed) break
         allFiles.current.set(data.id, data)
@@ -169,10 +177,13 @@ export function TaskRichEditor({ draft, label, placeholder, disabled = false, au
       <button type="button" aria-label="有序列表" aria-pressed={editor.isActive('orderedList')}
         onClick={() => editor.chain().focus().toggleOrderedList().run()}><ListOrdered /></button>
       <button type="button" aria-label="插入图片" onClick={() => imageInput.current?.click()}><ImagePlus /></button>
+      <button type="button" aria-label="添加视频" title="添加视频（支持 MOV）" onClick={() => videoInput.current?.click()}><Video /></button>
       <button type="button" aria-label="插入链接" aria-pressed={editor.isActive('link')}
         onClick={() => setLink(link === undefined ? editor.getAttributes('link').href ?? '' : undefined)}><Link /></button>
       <input type="file" hidden multiple accept="image/jpeg,image/png,image/gif,image/webp,image/bmp,image/avif" ref={imageInput}
         onChange={event => { void upload(event.target.files, true); event.target.value = '' }} />
+      <input type="file" hidden multiple accept=".mov,video/quicktime,.mp4,.m4v,.webm,.ogv,video/mp4,video/webm,video/ogg" ref={videoInput}
+        onChange={event => { void upload(event.target.files, false); event.target.value = '' }} />
     </fieldset>
     {link !== undefined && <div className="rich-link">
       <input type="url" autoFocus aria-label="链接地址" placeholder="https://" value={link} disabled={locked}
@@ -187,7 +198,7 @@ export function TaskRichEditor({ draft, label, placeholder, disabled = false, au
     <input type="file" hidden multiple ref={fileInput} disabled={locked}
       onChange={event => { void upload(event.target.files, false); event.target.value = '' }} />
     <button type="button" disabled={locked} className="add-task-file" onClick={() => fileInput.current?.click()}>
-      <Paperclip size={15} />{draft.uploading ? '上传中…' : drag ? '松开添加附件' : '添加附件或拖到这里 · 每个文件 ≤ 8 MB'}
+      <Paperclip size={15} />{draft.uploading ? progress : drag ? '松开添加附件' : '添加附件或拖到这里 · 每个文件 ≤ 200 MB'}
     </button>
     <FileListView files={draft.files.filter(file => !inline.current.has(file.id))} remove={locked ? undefined : id => {
       allFiles.current.delete(id)

@@ -13,6 +13,7 @@ from app.integrations.feishu import authorize_app, send_expense_card, send_task_
 from app.modules.digests import DigestNotice, claim_digest, enqueue_digests, send_digest
 from app.modules.inbox import Activity, ExpenseNotice
 from app.modules.task_notifications import TaskEventNotice, claim_card, enqueue_due
+from app.modules.task_files import clean_files
 from app.modules.tasks import TaskNotice
 from app.modules.users.directory import sync_directory
 from app.modules.users.models import DirectoryMember, User
@@ -91,6 +92,7 @@ def refresh_directory(engine, settings):
 
 def start_scheduler(engine, settings):
     scheduler = BackgroundScheduler(timezone=BEIJING)
+    scheduler.add_job(clean_files, "cron", hour=4, args=[engine])
     scheduler.add_job(enqueue_due, "cron", hour=9, minute=0, args=[engine], misfire_grace_time=60)
     if settings.FEISHU_NOTIFICATIONS_ENABLED:
         if settings.FEISHU_DIGESTS_ENABLED:

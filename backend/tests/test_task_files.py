@@ -1,6 +1,9 @@
+import shutil
 import sqlite3
+import subprocess
 import unittest
 from contextlib import closing
+from unittest.mock import patch
 from uuid import uuid4
 
 import test_server
@@ -114,6 +117,41 @@ class TaskFileTests(unittest.TestCase):
         self.api.delete(self.path + "?version=1", headers=self.owner).raise_for_status()
         self.assertEqual(self.api.get(path, headers=self.reader).status_code, 404)
 
+    def test_only_author_can_edit_and_delete_a_comment(self):
+        self.api.post("/api/tasks", headers=self.owner, json=self.task).raise_for_status()
+        old = self.upload(self.reader, "old.txt", b"old")
+        self.entry(self.reader, "comment", text="初稿", attachment_ids=[old["id"]], mention_ids=[2]).raise_for_status()
+        entry, = self.api.get(self.entries, headers=self.reader).json()
+        self.assertTrue(entry["mine"])
+        self.assertFalse(self.api.get(self.entries, headers=self.owner).json()[0]["mine"])
+        url = self.entries + "/" + entry["id"]
+        new = self.upload(self.reader, "new.txt", b"new")
+        edit = dict(revision=1, text="修改后", attachment_ids=[new["id"]])
+        for actor in (self.owner, self.member):
+            self.assertEqual(self.api.put(url, headers=actor, json=edit).status_code, 403)
+            self.assertEqual(self.api.delete(url + "?revision=1", headers=actor).status_code, 403)
+        empty = dict(edit, text=" ", attachment_ids=[])
+        self.assertEqual(self.api.put(url, headers=self.reader, json=empty).status_code, 422)
+        self.assertEqual(self.api.put(url, headers=self.reader, json=edit).status_code, 204)
+        self.assertEqual(self.api.put(url, headers=self.reader, json=edit).status_code, 409)
+        self.assertEqual(self.api.delete(url + "?revision=1", headers=self.reader).status_code, 409)
+        edited, = self.api.get(self.entries, headers=self.member).json()
+        self.assertEqual((edited["revision"], edited["text"], edited["attachments"]), (2, "修改后", [new]))
+        self.assertEqual(self.api.get(self.uploads + "/" + old["id"], headers=self.reader).status_code, 404)
+        self.assertEqual(self.api.get(self.uploads + "/" + new["id"], headers=self.owner).content, b"new")
+        self.assertEqual(self.api.delete(url + "?revision=2", headers=self.reader).status_code, 204)
+        self.assertEqual(self.api.get(self.entries, headers=self.reader).json(), [])
+        self.assertEqual(self.api.get(self.uploads + "/" + new["id"], headers=self.owner).status_code, 404)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM activity_logs WHERE action='评论了任务'").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM task_event_notices WHERE entry_id IS NOT NULL").fetchone())
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+        self.entry(self.member, "start").raise_for_status()
+        start, = self.api.get(self.entries, headers=self.member).json()
+        action = self.entries + "/" + start["id"]
+        self.assertEqual(self.api.put(action, headers=self.member, json=edit).status_code, 403)
+        self.assertEqual(self.api.delete(action + "?revision=1", headers=self.member).status_code, 403)
+
     def test_replace_description_files_and_expire_drafts(self):
         old = self.upload(self.owner, "old.txt", b"old")
         self.api.post("/api/tasks", headers=self.owner, json={
@@ -142,9 +180,81 @@ class TaskFileTests(unittest.TestCase):
         self.assertEqual(self.api.get(self.uploads + "/" + new["id"], headers=self.member).status_code, 404)
         self.assertEqual(self.api.get(self.entries, headers=self.member).status_code, 404)
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg unavailable")
+    def test_hevc_preview_preserves_original(self):
+        source = self.db.parent / "source.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=160x90:duration=1",
+                        "-c:v", "libx265", "-x265-params", "pools=1:log-level=error", "-tag:v", "hvc1",
+                        str(source)], check=True)
+        original = source.read_bytes()
+        video = self.upload(self.owner, "联调.mp4", original)
+        path = self.uploads + "/" + video["id"]
+        access = path + "/access?play=true"
+        self.assertEqual(self.api.get(access, headers=self.owner).status_code, 202)
+        self.assertEqual(self.api.get(access, headers=self.owner).status_code, 204)
+        preview = self.api.get(path + "/media?play=true", headers={"Range": "bytes=0-2047"})
+        self.assertEqual(preview.status_code, 206)
+        self.assertIn(b"avcC", preview.content)
+        self.assertEqual(self.api.get(path + "/media").content, original)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg unavailable")
+    def test_mov_submission_and_compatible_playback(self):
+        source = self.db.parent / "source.MOV"
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=160x90:duration=1",
+            "-f", "lavfi", "-i", "anullsrc=duration=1", "-c:v", "libx264", "-c:a", "pcm_s16le",
+            str(source),
+        ], check=True)
+        self.api.post("/api/tasks", headers=self.owner, json=self.task).raise_for_status()
+        original = source.read_bytes()
+        video = self.upload(self.member, "测试.MOV", original)
+        result = self.entry(self.member, "submit", attachment_ids=[video["id"]])
+        self.assertEqual(result.json()["stage"], "review")
+        path = self.uploads + "/" + video["id"]
+        access = path + "/access?play=true"
+        self.assertEqual(self.api.get(access, headers=self.owner).status_code, 202)
+        self.assertEqual(self.api.get(access, headers=self.owner).status_code, 204)
+        preview = self.api.get(path + "/media?play=true")
+        self.assertEqual(preview.headers["content-type"], "video/mp4")
+        self.assertIn(b"avcC", preview.content)
+        self.assertIn(b"mp4a", preview.content)
+        self.assertEqual(self.api.get(path + "/media").content, original)
+
+    def test_video_range_and_legacy_download(self):
+        data = b"v" * (9 * 1024 * 1024)
+        video = self.upload(self.owner, "联调.mp4", data)
+        path = self.uploads + "/" + video["id"]
+        self.assertEqual(self.api.get(path + "/media").status_code, 401)
+        self.assertEqual(self.api.get(path + "/access", headers=self.reader).status_code, 404)
+        self.api.get(path + "/access", headers=self.owner).raise_for_status()
+        part = self.api.get(path + "/media?play=true", headers={"Range": "bytes=5-14"})
+        self.assertEqual(part.status_code, 206)
+        self.assertEqual(part.headers["content-type"], "video/mp4")
+        self.assertEqual(part.content, data[5:15])
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT length(content) FROM task_files").fetchone(), (0,))
+            db.execute("UPDATE task_files SET content = ?", (b"legacy",))
+            db.commit()
+        self.assertEqual(self.api.get(path, headers=self.owner).content, b"legacy")
+
+    def test_only_last_subtask_sends_to_review_and_return_stays_open(self):
+        subtasks = [dict(id=str(uuid4()), title=title, assignee_id=1) for title in ("设计", "制作", "装配")]
+        self.api.post("/api/tasks", headers=self.owner, json={
+            **self.task, "executor_ids": [1], "subtasks": subtasks,
+        }).raise_for_status()
+        for version, sub in enumerate(subtasks, 1):
+            path = self.path + "/subtasks/" + sub["id"]
+            response = self.api.patch(path, headers=self.owner, json={"version": version, "done": True})
+            self.assertEqual(response.json()["stage"], "review" if version == 3 else "doing")
+        returned = self.entry(self.owner, "return", 4, text="请修改")
+        self.assertEqual(returned.json()["stage"], "doing")
+        submitted = self.entry(self.member, "submit", 5, text="已修改")
+        self.assertEqual(submitted.json()["stage"], "review")
+
     def test_file_size_and_submission_after_subtasks(self):
         oversized = ("big", bytes(8 * 1024 * 1024 + 1))
-        self.assertEqual(self.api.post(self.uploads, headers=self.owner, files={"file": oversized}).status_code, 413)
+        with patch("app.modules.task_files.MAX_FILE", 8 * 1024 * 1024):
+            self.assertEqual(self.api.post(self.uploads, headers=self.owner, files={"file": oversized}).status_code, 413)
         subtask = dict(id=str(uuid4()), title="校对", assignee_id=1)
         self.api.post("/api/tasks", headers=self.owner, json={
             **self.task, "executor_ids": [1], "subtasks": [subtask],
@@ -152,8 +262,12 @@ class TaskFileTests(unittest.TestCase):
         self.assertEqual(self.entry(self.owner, "submit", text="验收").status_code, 403)
         self.assertEqual(self.entry(self.member, "submit", text="验收").status_code, 409)
         self.entry(self.owner, "start").raise_for_status()
-        self.api.patch(self.path + "/subtasks/" + subtask["id"], headers=self.owner,
-                       json={"version": 2, "done": True}).raise_for_status()
+        completed = self.api.patch(self.path + "/subtasks/" + subtask["id"], headers=self.owner,
+                                   json={"version": 2, "done": True})
+        self.assertEqual(completed.json()["stage"], "review")
+        cards = self.api.get("/api/tasks/board?scope=review", headers=self.owner).json()["cards"]
+        self.assertEqual([card["id"] for card in cards], [self.task["id"]])
+        self.assertEqual(self.entry(self.owner, "submit", 3, text="补交").status_code, 403)
         result = self.upload(self.member, "结果.txt", b"done")
         response = self.entry(self.member, "submit", 3, attachment_ids=[result["id"]])
         self.assertEqual(response.status_code, 200, response.text)

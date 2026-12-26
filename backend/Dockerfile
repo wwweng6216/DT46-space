@@ -13,6 +13,7 @@ WORKDIR /app
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --no-create-home --user-group dt46 \
     && install -d -m 0700 -o dt46 -g dt46 /app/data
 COPY --from=dependencies /app/.venv ./.venv

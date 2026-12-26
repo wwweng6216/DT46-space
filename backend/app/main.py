@@ -90,6 +90,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         scheduler = None
+        app.state.settings = settings
         app.state.writer = Lock()
         # 两核实例上限制同时扫描 SQLite 研发记录的线程，排队时不占连接。
         app.state.research_readers = Semaphore(3)
@@ -101,6 +102,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 needs_links = not inspect(connection).has_table(ActivityDetail.__tablename__)
                 needs_scopes = not inspect(connection).has_table(TaskScope.__tablename__)
                 Base.metadata.create_all(connection)
+                if "disk_id" not in {col["name"] for col in inspect(connection).get_columns("task_entries")}:
+                    connection.exec_driver_sql("ALTER TABLE task_entries ADD COLUMN disk_id CHAR(32)")
+                if "revision" not in {col["name"] for col in inspect(connection).get_columns("task_entries")}:
+                    connection.exec_driver_sql("ALTER TABLE task_entries ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+                    # 旧版合并跨组需求时，按原事件的时间和作者生成了只读协作记录。
+                    connection.exec_driver_sql("""
+                        UPDATE task_entries SET revision = 0 WHERE kind = 'comment' AND
+                        (task_sequence, author_id, created_at) IN (
+                            SELECT m.task_sequence, r.requester_id, r.created_at
+                            FROM migrated_request_tasks m JOIN cooperation_requests r ON r.id = m.request_id
+                            UNION ALL
+                            SELECT m.task_sequence, e.actor_id, e.created_at
+                            FROM migrated_request_tasks m JOIN request_events e ON e.request_id = m.request_id
+                        )
+                    """)
+                if "entry_id" not in {col["name"] for col in inspect(connection).get_columns("task_event_notices")}:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE task_event_notices ADD COLUMN entry_id CHAR(32) REFERENCES task_entries(id) ON DELETE CASCADE"
+                    )
                 expense_columns = {column["name"] for column in inspect(connection).get_columns("expenses")}
                 if "version" not in expense_columns:
                     connection.exec_driver_sql("ALTER TABLE expenses ADD COLUMN version INTEGER NOT NULL DEFAULT 1")

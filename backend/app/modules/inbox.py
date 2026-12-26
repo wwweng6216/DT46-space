@@ -113,6 +113,16 @@ def next_activity_id():
     return func.max(func.coalesce(latest, 0), func.coalesce(removed, 0)) + 1
 
 
+def remove_comment_activity(db, entry_id):
+    ids = list(db.scalars(select(ActivityDetail.activity_id).where(ActivityDetail.entry_id == entry_id)))
+    if not ids:
+        return
+    db.execute(delete(Notification).where(Notification.activity_id.in_(ids)))
+    db.execute(insert(ActivityTrash).values([{"activity_id": key, "purged": True} for key in ids])
+               .on_conflict_do_update(index_elements=["activity_id"], set_={"purged": True}))
+    db.execute(delete(Activity).where(Activity.id.in_(ids)))
+
+
 def record_task_changes(db, actor, before, after, *, action=None, entry_id=None,
                         mention_ids=None, previous=None, current=None, changed=None):
     """Record the change and its recipient in the task's own transaction."""
@@ -142,7 +152,7 @@ def record_task_changes(db, actor, before, after, *, action=None, entry_id=None,
                 urgent.add(sub.assignee_id)
         if before is None or before.assignee_id != after.assignee_id:
             urgent.discard(after.assignee_id)  # save_assignment 已排队
-    if action == "提交了验收":
+    if action in ("提交了验收", "完成了最后一个子任务，任务自动进入待验收", "补交了成果"):
         reviewers = db.scalars(select(User).join(DirectoryMember).where(
             User.tenant_key == actor.tenant_key, User.active, User.role.in_(("captain", "leader"))))
         urgent.update(person.id for person in reviewers if can_review(db, person, task))
@@ -159,7 +169,7 @@ def record_task_changes(db, actor, before, after, *, action=None, entry_id=None,
     urgent -= {actor.id, None}
     if urgent:
         heading = action or ("任务安排有变更" if previous else "你有新任务")
-        queue_event(db, task.sequence, urgent, heading)
+        queue_event(db, task.sequence, urgent, heading, entry_id)
 
     def record(task, action, *, completed=False, changes=None, audience=None):
         from app.modules.requests import RequestPart

@@ -21,13 +21,14 @@ class TaskEventNotice(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     task_sequence: Mapped[int] = mapped_column(ForeignKey("tasks.sequence", ondelete="CASCADE"))
     recipient_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    entry_id: Mapped[UUID | None] = mapped_column(ForeignKey("task_entries.id", ondelete="CASCADE"))
     heading: Mapped[str]
     created_at: Mapped[float] = mapped_column(default=time)
     next_attempt: Mapped[float | None] = mapped_column(default=time, index=True)
 
 
-def queue_event(db, sequence, recipient_ids, heading):
-    db.add_all(TaskEventNotice(task_sequence=sequence, recipient_id=uid, heading=heading)
+def queue_event(db, sequence, recipient_ids, heading, entry_id=None):
+    db.add_all(TaskEventNotice(task_sequence=sequence, recipient_id=uid, heading=heading, entry_id=entry_id)
                for uid in set(recipient_ids))
 
 

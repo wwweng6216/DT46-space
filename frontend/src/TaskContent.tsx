@@ -1,7 +1,7 @@
 import { createElement, memo, useEffect, useState, type ReactNode } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { Download, X } from 'lucide-react'
+import { Download, Play, X } from 'lucide-react'
 import DOMPurify from 'dompurify'
 import { api, useAuth } from './auth'
 import { isRichContent, type TaskAttachment } from './workspace'
@@ -29,7 +29,7 @@ export function isPicture(filename: string) {
 
 async function fetchFile(id: string, token: string | null, signal?: AbortSignal) {
   const response = await api.get<Blob>('/tasks/uploads/' + encodeURIComponent(id), {
-    headers: { Authorization: 'Bearer ' + token }, responseType: 'blob', signal, timeout: 90000,
+    headers: { Authorization: 'Bearer ' + token }, responseType: 'blob', signal, timeout: 0,
   })
   return response.data
 }
@@ -72,16 +72,62 @@ export function TaskImage({ id, alt }: { id: string; alt: string }) {
   </Dialog.Root>
 }
 
+async function mediaUrl(id: string, token: string | null) {
+  const path = '/tasks/uploads/' + encodeURIComponent(id)
+  await api.get(path + '/access', { headers: { Authorization: 'Bearer ' + token } })
+  return api.getUri({ url: path + '/media' })
+}
+
+function TaskVideo({ file }: { file: TaskAttachment }) {
+  const token = useAuth(state => state.token)
+  const [open, setOpen] = useState(false)
+  const [mode, setMode] = useState<'original' | 'convert' | 'failed'>('original')
+  const video = useQuery({
+    queryKey: ['task-video', file.id, mode],
+    queryFn: async ({ signal }) => {
+      const path = '/tasks/uploads/' + encodeURIComponent(file.id)
+      const response = await api.get(path + '/access', {
+        headers: { Authorization: 'Bearer ' + token }, signal,
+        params: { play: true, convert: mode === 'convert' },
+      })
+      if (response.status === 202) return null
+      return api.getUri({ url: path + '/media', params: { play: true, mode } })
+    },
+    refetchInterval: query => query.state.data === null && !query.state.error ? 2500 : false,
+    enabled: open && mode !== 'failed', gcTime: 0, staleTime: Infinity, retry: false,
+  })
+  return <Dialog.Root open={open} onOpenChange={value => { setOpen(value); setMode('original') }}>
+    <Dialog.Trigger type="button" className="flex items-center gap-1 text-brand" aria-label={'播放 ' + file.filename}>
+      <Play size={16} />播放
+    </Dialog.Trigger>
+    <Dialog.Portal>
+      <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/80" />
+      <Dialog.Content aria-describedby={undefined} className="task-lightbox text-white">
+        <div className="flex items-center justify-between gap-3 py-2">
+          <Dialog.Title className="truncate">{file.filename}</Dialog.Title>
+          <Dialog.Close aria-label="关闭视频" className="p-2"><X size={20} /></Dialog.Close>
+        </div>
+        {video.isSuccess && video.data === null && <p role="status">正在转换为浏览器兼容格式，完成后自动播放。可关闭窗口，稍后再看。</p>}
+        {video.isPending && mode !== 'failed' && <p role="status">视频加载中…</p>}
+        {(video.isError || mode === 'failed') && <p role="alert">视频无法播放，请关闭后重试或下载查看。</p>}
+        {video.data && <video className="max-h-[80dvh] w-full bg-black" controls playsInline autoPlay
+          src={video.data} onError={event => {
+            const code = event.currentTarget.error?.code
+            setMode(mode === 'original' && (code === 3 || code === 4) ? 'convert' : 'failed')
+          }} />}
+      </Dialog.Content>
+    </Dialog.Portal>
+  </Dialog.Root>
+}
+
 export function FileListView({ files, remove }: { files: TaskAttachment[]; remove?: (id: string) => void }) {
   const token = useAuth(state => state.token)
   const download = useMutation({
     async mutationFn(file: TaskAttachment) {
-      const blob = await fetchFile(file.id, token)
       const anchor = document.createElement('a')
-      anchor.href = URL.createObjectURL(blob)
+      anchor.href = await mediaUrl(file.id, token)
       anchor.download = file.filename
       anchor.click()
-      setTimeout(() => URL.revokeObjectURL(anchor.href), 30000)
     },
   })
   return <>
@@ -91,6 +137,7 @@ export function FileListView({ files, remove }: { files: TaskAttachment[]; remov
         onClick={() => download.mutate(file)}>
         <Download size={15} className="shrink-0" /><span className="truncate">{file.filename}</span>
       </button>
+      {/\.(mp4|m4v|webm|mov|ogv)$/i.test(file.filename) && <TaskVideo file={file} />}
       {remove && <button type="button" className="p-1" aria-label={'移除附件 ' + file.filename}
         onClick={() => remove(file.id)}><X size={16} /></button>}
     </div>)}

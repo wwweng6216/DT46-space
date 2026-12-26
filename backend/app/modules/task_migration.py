@@ -152,7 +152,7 @@ def migrate_history(db, item, parts, children, sequence, responsible):
         db.add(TaskFile(task_sequence=sequence, uploader_id=item.requester_id, created_at=item.created_at,
                         filename=item.filename, content=item.content))
     db.add(TaskEntry(id=uuid4(), task_sequence=sequence, author_id=item.requester_id, assignee_id=responsible,
-                     kind="comment", text="发起了跨组需求", created_at=item.created_at))
+                     kind="comment", revision=0, text="发起了跨组需求", created_at=item.created_at))
     groups = {part.target_id: part.target_name for part, *_ in parts}
     events = select(RequestEvent).filter_by(request_id=item.id).order_by(RequestEvent.version)
     for event in db.scalars(events):
@@ -160,7 +160,7 @@ def migrate_history(db, item, parts, children, sequence, responsible):
         fields = [ACTIONS.get(event.kind, event.kind), groups.get(event.target_id),
                   assignee.name if assignee else None, event.due, event.reason]
         db.add(TaskEntry(id=uuid4(), task_sequence=sequence, author_id=event.actor_id,
-                         assignee_id=event.assignee_id or responsible, kind="comment",
+                         assignee_id=event.assignee_id or responsible, kind="comment", revision=0,
                          text=" · ".join(str(value) for value in fields if value), created_at=event.created_at))
 
 

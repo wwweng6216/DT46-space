@@ -156,4 +156,4 @@ class ReportTests(unittest.TestCase):
             self.assertEqual({job.kwargs["args"][-1] for job in jobs if job.args[0] == enqueue_digests},
                              {"daily", "weekly", "risks"})
             self.assertEqual(sum(job.args[0] == enqueue_due for job in jobs), 1)
-            self.assertEqual(len(jobs), 5)
+            self.assertEqual(len(jobs), 6)

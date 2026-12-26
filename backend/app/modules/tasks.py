@@ -54,7 +54,9 @@ class TaskEntry(Base):
     text: Mapped[str]
     created_at: Mapped[float] = mapped_column(default=time)
     filename: Mapped[str | None]
-    # 文件与提交记录一起提交、删除和备份。查询时间线时只读取元数据。
+    # 迁移生成的系统记录版本为 0，用户评论从 1 开始。
+    revision: Mapped[int] = mapped_column(server_default="1")
+    disk_id: Mapped[UUID | None]
     content: Mapped[bytes | None] = mapped_column(deferred=True)
 
 
@@ -608,12 +610,17 @@ def task_router(session, current_user, notifications_enabled, record_changes):
                             .values(version=Task.version + 1).returning(Task.sequence))
         if updated is None:
             raise HTTPException(409, conflict)
+        auto_review = body.done and not sub.done
         sub.done = body.done
         if not progress:
-            db.add(TaskProgress(task_sequence=before.sequence, stage="doing"))
-        else:
-            progress.stage = "doing"
+            progress = TaskProgress(task_sequence=before.sequence)
+            db.add(progress)
+        auto_review = auto_review and all_complete(db, before.sequence)
+        progress.stage = "review" if auto_review else "doing"
         action = "完成了子任务" if body.done else "重新打开了子任务"
+        if auto_review:
+            cancel_notices(db, before.sequence)
+            action = "完成了最后一个子任务，任务自动进入待验收"
         record_changes(db, user, before, before, action=action, changed=[sub.title])
         view, = visible_tasks(db, user, before.sequence)
         db.commit()

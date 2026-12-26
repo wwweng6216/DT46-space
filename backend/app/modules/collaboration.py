@@ -1,21 +1,22 @@
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Path, UploadFile
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, Form, HTTPException, Path, Query, UploadFile
+from pydantic import BaseModel, Field
 from sqlalchemy import ForeignKey, case, func, insert, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Mapped, Session, aliased, mapped_column
 
 from app.core.database import Base
 
-from app.modules.inbox import Activity, ActivityDetail, ActivityTrash, record_task_changes
+from app.modules.inbox import Activity, ActivityDetail, ActivityTrash, record_task_changes, remove_comment_activity
 from app.modules.task_files import (
-    FileView, TaskFile, attach_files, download_response, files_for, read_attachment, task_file_router,
+    FileView, TaskFile, attach_files, download_response, files_for, task_file_router,
+    attachment_name, disk_response, same_attachment, save_file,
 )
 from app.modules.tasks import (
-    Executor, MemberId, TaskFilter, review_condition, all_complete, can_review, is_executor,
+    Executor, MemberId, Subtask, TaskFilter, review_condition, all_complete, can_review, is_executor,
     Assignment, Task, TaskArchive, TaskEntry, TaskProgress, TaskView, can_manage, cancel_notices, linked_request,
     managed_sequences, task_snapshot, task_stage, visible_tasks,
 )
@@ -160,8 +161,8 @@ def require_task(db, user, owner_id, task_id, *, history=False):
     return task
 
 
-def entries_for(db, user, owner_id, task_id):
-    task = require_task(db, user, owner_id, task_id, history=True)
+def entries_for(db, user, owner_id, task_id, *, history=True):
+    task = require_task(db, user, owner_id, task_id, history=history)
     query = (
         select(TaskEntry, User.name).join(User, User.id == TaskEntry.author_id)
         .where(TaskEntry.task_sequence == task.sequence, User.tenant_key == user.tenant_key)
@@ -192,6 +193,10 @@ def next_stage(db, kind, current, before, user):
             raise HTTPException(409, "请在跨组需求中统一验收。")
     if kind in ("submit", "approve") and not all_complete(db, before.sequence):
         raise HTTPException(409, "请先完成所有子任务。")
+    if current == "review" and kind == "submit" and db.scalar(
+        select(Subtask.id).filter_by(task_sequence=before.sequence).limit(1)
+    ):
+        return "review"
     transitions = {
         ("todo", "start"): "doing",
         ("todo", "submit"): "review",
@@ -210,15 +215,15 @@ def post_entry(db: Session, user: User, owner_id: int, task_id: UUID, *, kind: A
                version: int, request_id: UUID, text: str, file: UploadFile | None = None,
                attachment_ids: list[UUID] | None = None, mention_ids: list[int] | None = None) -> TaskView:
     text = text.strip()
-    filename, content = read_attachment(file)
-    if kind in ("comment", "submit", "return") and not (text or content or attachment_ids):
+    filename = attachment_name(file)
+    if kind in ("comment", "submit", "return") and not (text or filename or attachment_ids):
         raise HTTPException(422, "请填写说明或添加附件。")
 
     before = require_task(db, user, owner_id, task_id)
     previous = db.get(TaskEntry, request_id)
     if previous:
-        if (previous.author_id, previous.task_sequence, previous.kind, previous.text, previous.filename,
-            previous.content) != (user.id, before.sequence, kind, text, filename, content):
+        if (previous.author_id, previous.task_sequence, previous.kind, previous.text, previous.filename) != (
+                user.id, before.sequence, kind, text, filename) or not same_attachment(db, previous, file):
             raise HTTPException(409, "提交编号重复，请重新提交。")
         if [item.id for item in files_for(db, before.sequence, request_id)] != (attachment_ids or []):
             raise HTTPException(409, "提交编号重复，请重新提交。")
@@ -229,7 +234,8 @@ def post_entry(db: Session, user: User, owner_id: int, task_id: UUID, *, kind: A
     if db.scalar(select(TaskArchive.id).filter_by(task_sequence=before.sequence)):
         raise HTTPException(409, "任务已归档，请先恢复。")
     progress = db.get(TaskProgress, task.sequence)
-    stage = next_stage(db, kind, task_stage(task, progress), before, user)
+    current = task_stage(task, progress)
+    stage = next_stage(db, kind, current, before, user)
     if kind != "comment":
         if not progress:
             progress = TaskProgress(task_sequence=task.sequence)
@@ -239,16 +245,41 @@ def post_entry(db: Session, user: User, owner_id: int, task_id: UUID, *, kind: A
         task.version += 1
         if stage in ("review", "done"):
             cancel_notices(db, task.sequence)
+    disk_id = uuid4() if file else None
+    if file:
+        save_file(db, file, disk_id)
     db.add(TaskEntry(id=request_id, task_sequence=task.sequence, author_id=user.id,
-                     assignee_id=before.assignee_id, kind=kind, text=text, filename=filename, content=content))
+                     assignee_id=before.assignee_id, kind=kind, text=text, filename=filename, disk_id=disk_id))
     if attachment_ids:
         attach_files(db, user, task.sequence, attachment_ids, request_id)
     after = task_snapshot(db, Task.sequence == task.sequence)
-    record_task_changes(db, user, before, after, action=LABELS[kind], entry_id=request_id,
+    action = "补交了成果" if kind == "submit" and current == "review" else LABELS[kind]
+    record_task_changes(db, user, before, after, action=action, entry_id=request_id,
                         mention_ids=mention_ids if kind == "comment" else None)
     result = visible_tasks(db, user, task.sequence)[0]
     db.commit()
     return result
+
+
+class CommentEdit(BaseModel):
+    revision: int = Field(ge=1)
+    text: str = Field(max_length=40000)
+    attachment_ids: list[UUID] = Field(max_length=50)
+    remove_file: bool = False
+
+
+def own_comment(db, user, owner_id, task_id, entry_id, revision):
+    query = entries_for(db, user, owner_id, task_id, history=False).where(TaskEntry.id == entry_id)
+    entry = db.scalar(query)
+    if not entry:
+        raise HTTPException(404, "评论不存在或已删除。")
+    if entry.kind != "comment" or not entry.revision or entry.author_id != user.id:
+        raise HTTPException(403, "只能修改或删除自己的评论。")
+    if db.scalar(select(TaskArchive.id).filter_by(task_sequence=entry.task_sequence)):
+        raise HTTPException(409, "任务已归档，请先恢复。")
+    if entry.revision != revision:
+        raise HTTPException(409, "评论已更新，请取消后重新操作。")
+    return entry
 
 
 def collaboration_router(session, current_user):
@@ -274,18 +305,42 @@ def collaboration_router(session, current_user):
         for item, name, file_id, filename in db.execute(query):
             if item.id not in entries:
                 entries[item.id] = dict(id=item.id, author=name, kind=item.kind, text=item.text,
+                                        revision=item.revision, mine=item.author_id == user.id,
                                         filename=item.filename, attachments=[], time=int(item.created_at * 1000))
             if file_id:
                 entries[item.id]["attachments"].append(FileView(id=file_id, filename=filename))
         return list(entries.values())
 
+    @router.put("/{owner_id}/{task_id}/entries/{entry_id}", status_code=204)
+    def edit_comment(owner_id: OwnerId, task_id: UUID, entry_id: UUID, body: CommentEdit,
+                     user: User = Depends(current_user), db: Session = Depends(session)):
+        entry = own_comment(db, user, owner_id, task_id, entry_id, body.revision)
+        if body.remove_file:
+            entry.filename = entry.content = entry.disk_id = None
+        entry.text = body.text.strip()
+        if not (entry.text or entry.filename or body.attachment_ids):
+            raise HTTPException(422, "请填写评论或添加附件。")
+        attach_files(db, user, entry.task_sequence, body.attachment_ids, entry.id)
+        entry.revision += 1
+        db.commit()
+
+    @router.delete("/{owner_id}/{task_id}/entries/{entry_id}", status_code=204)
+    def delete_comment(owner_id: OwnerId, task_id: UUID, entry_id: UUID, revision: Annotated[int, Query(ge=1)],
+                       user: User = Depends(current_user), db: Session = Depends(session)):
+        entry = own_comment(db, user, owner_id, task_id, entry_id, revision)
+        remove_comment_activity(db, entry.id)
+        db.delete(entry)
+        db.commit()
+
     @router.get("/{owner_id}/{task_id}/entries/{entry_id}/file")
     def download(owner_id: OwnerId, task_id: UUID, entry_id: UUID,
                  user: User = Depends(current_user), db: Session = Depends(session)):
         query = entries_for(db, user, owner_id, task_id).where(TaskEntry.id == entry_id)
-        row = db.execute(query.with_only_columns(TaskEntry.filename, TaskEntry.content)).one_or_none()
+        row = db.execute(query.with_only_columns(TaskEntry.filename, TaskEntry.content, TaskEntry.disk_id)).one_or_none()
         if not row or not row.filename:
             raise HTTPException(404, "附件不存在或已撤回")
+        if row.disk_id:
+            return disk_response(db, row.disk_id, row.filename)
         return download_response(row.filename, row.content)
 
     @router.post("/{owner_id}/{task_id}/entries", response_model=TaskView, response_model_exclude_none=True)
