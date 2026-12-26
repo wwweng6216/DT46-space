@@ -6,7 +6,7 @@ import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
 import { stages, taskStage, taskSummary, workflowActions, type Action, type Task, type TaskAttachment, type Subtask } from './workspace'
 import { TaskContent } from './TaskContent'
-import { TaskRichEditor, useTaskDraft } from './TaskRichEditor'
+import { TaskComposer, useTaskDraft } from './TaskComposer'
 import { TaskPeople } from './TaskPeople'
 
 type Entry = {
@@ -58,7 +58,7 @@ function CommentForm({ action, path, cancel, refresh }: {
   const empty = !taskSummary(draft.text).trim() && !draft.files.length && (!entry.filename || removeFile)
   return <div className="mt-2 grid gap-2">
     {kind === 'delete' ? <p>删除这条评论及其附件？删除后无法恢复。</p> : <>
-      <TaskRichEditor draft={draft} label="编辑评论" placeholder="修改评论或添加附件" autoFocus disabled={change.isPending} />
+      <TaskComposer draft={draft} label="编辑评论" placeholder="修改评论或添加附件" autoFocus disabled={change.isPending} />
       {entry.filename && <label className="break-all">
         <input type="checkbox" checked={removeFile} disabled={busy} onChange={event => setRemoveFile(event.target.checked)} />
         {' '}移除附件 {entry.filename}
@@ -238,7 +238,7 @@ export function TaskDetail({ task: initial, userId, members = [], close, edit, i
         <p className="mt-4 text-sm text-slate-500">已于 {new Date(task.archived_at * 1000).toLocaleDateString('zh-CN')} 归档，恢复后可继续协作。</p>
       ) : <>
         <div className="my-3 grid gap-2">
-          <TaskRichEditor key={requestId} draft={draft} label={quick ? '成果说明' : '协作说明'}
+          <TaskComposer key={requestId} draft={draft} label={quick ? '成果说明' : '协作说明'}
             autoFocus={quick} placeholder={prompt} disabled={locked} />
           {!quick && !intent && user && <fieldset disabled={locked}>
             <TaskPeople user={user} roster={members} label="@ 提醒" selected={mentions} onChange={setMentions} />

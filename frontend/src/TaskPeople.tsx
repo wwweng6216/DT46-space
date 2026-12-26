@@ -16,14 +16,13 @@ type Props = {
 export function TaskPeople({ label, roster, user, selected, onChange, single, disabled }: Props) {
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState('')
-  const tree = flattenGroups(user.group_tree ?? [])
+  const tree = open ? flattenGroups(user.group_tree ?? []) : []
   const query = search.trim().toLocaleLowerCase()
   const names = selected.map(id => roster.find(member => member.id === id)?.name ?? '#' + id)
   const rows = tree.map(group => ({
     ...group,
     members: roster.filter(member => member.department_ids?.includes(group.id)),
   }))
-  const ungrouped = roster.filter(member => !tree.some(group => member.department_ids?.includes(group.id)))
 
   function choices(people: Profile[]) {
     return people.map(member => (
@@ -61,7 +60,8 @@ export function TaskPeople({ label, roster, user, selected, onChange, single, di
   }
 
   const branches = open ? branch(null) : []
-  const other = ungrouped.filter(member => matches(member))
+  const other = open ? roster.filter(member =>
+    !tree.some(group => member.department_ids?.includes(group.id)) && matches(member)) : []
   return <div className="task-people">
     <button type="button" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)}>
       <span>{label}</span>

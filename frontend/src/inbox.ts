@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef } from 'react'
 import { api, useAuth } from './auth'
 import type { Activity, Task } from './workspace'
@@ -8,14 +8,14 @@ type ReadRequest = { id: string } | { through: string }
 
 export type ActivityAction = 'thread' | 'remove' | 'restore' | 'purge'
 
-export function useActivityPages(userId: number, preview: boolean, source: string) {
+export function useActivityPages(userId: number, preview: boolean, source: string, enabled = true) {
   const token = useAuth((state) => state.token)
   const headers = { Authorization: 'Bearer ' + token }
   return useInfiniteQuery({
     queryKey: ['feed', userId, source],
-    enabled: !preview && !!token,
+    enabled: enabled && !preview && !!token,
     initialPageParam: undefined as string | undefined,
-    staleTime: 0,
+    staleTime: 10000,
     refetchInterval: 15000,
     queryFn: async ({ signal, pageParam }) =>
       (await api.get<FeedPage>(source, { headers, signal, params: { before: pageParam } })).data,
@@ -23,23 +23,32 @@ export function useActivityPages(userId: number, preview: boolean, source: strin
   })
 }
 
-export function useInbox(userId: number, preview: boolean, inbox: boolean, trash: boolean) {
+export function useInbox(userId: number, preview: boolean, inbox: boolean, trash: boolean, showFeed: boolean) {
   const token = useAuth((state) => state.token)
   const client = useQueryClient()
   const headers = { Authorization: 'Bearer ' + token }
   const key = ['feed', userId]
   const source = inbox ? '/inbox' : trash ? '/activity/trash' : '/activity'
-  const feed = useActivityPages(userId, preview, source)
+  const feed = useActivityPages(userId, preview, source, showFeed)
+  const summary = useQuery({
+    queryKey: [...key, 'summary'],
+    enabled: !showFeed && !preview && !!token,
+    staleTime: 10000,
+    refetchInterval: 15000,
+    queryFn: async ({ signal }) =>
+      (await api.get<{ latest: string | null; unread: number }>('/activity/summary', { headers, signal })).data,
+  })
   // 收到其他成员的操作时，同步任务列表和首页统计。已读状态变化无需重拉任务。
-  const newest = feed.data?.pages[0].items[0]?.id
+  const newest = showFeed ? feed.data?.pages[0].items[0]?.id : summary.data?.latest
+  const ready = showFeed ? feed.isSuccess : summary.isSuccess
   const lastSeen = useRef<string | undefined>(undefined)
   useEffect(() => {
-    if (!feed.isSuccess || trash) return
+    if (!ready || trash) return
     if (lastSeen.current !== undefined && newest && Number(newest) > Number(lastSeen.current)) {
       void client.invalidateQueries({ queryKey: ['tasks', userId] })
     }
     lastSeen.current = newest ?? '0'
-  }, [client, userId, newest, feed.isSuccess, trash])
+  }, [client, userId, newest, ready, trash])
   const manage = useMutation({
     mutationFn: async ({ ids, action, count }: { ids: string[]; action: ActivityAction; count?: number }) => {
       if (action === 'remove') await api.delete('/activity/' + ids[0], { headers })
@@ -81,7 +90,8 @@ export function useInbox(userId: number, preview: boolean, inbox: boolean, trash
   return {
     feed, mark, details, manage, complete, clear,
     completedCount: feed.data?.pages[0].completed_count ?? 0,
-    events: feed.data?.pages.flatMap((page) => page.items) ?? [],
-    unread: feed.data?.pages[0].unread ?? 0,
+    events: showFeed ? feed.data?.pages.flatMap((page) => page.items) ?? [] : [],
+    unread: summary.dataUpdatedAt > feed.dataUpdatedAt
+      ? summary.data?.unread ?? 0 : feed.data?.pages[0].unread ?? 0,
   }
 }

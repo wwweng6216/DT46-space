@@ -267,6 +267,15 @@ def visible_activity(db, user, *, manage=False, purge=False):
     return scope & or_(own, managed, Activity.id.in_(received), Activity.shared_completion & in_directory)
 
 
+def active_events(db, user):
+    return visible_activity(db, user) & Activity.id.not_in(select(ActivityTrash.activity_id))
+
+
+def unread_count(db, user):
+    return db.scalar(select(func.count()).select_from(Notification).where(
+        Notification.recipient_id == user.id, Notification.read_at.is_(None)))
+
+
 def activity_threads(db, user):
     # 在分页前按当前成员可见的任务聚合。旧版已失去任务引用的记录各自独立。
     thread = func.coalesce(Activity.task_sequence, -ActivityDetail.archived_as, -Activity.id)
@@ -274,7 +283,7 @@ def activity_threads(db, user):
         select(Activity.id, thread.label("thread"),
                ((Activity.actor_id == user.id) | managed_activity(db, user)).is_(True).label("manageable"))
         .outerjoin(ActivityDetail, ActivityDetail.activity_id == Activity.id)
-        .where(visible_activity(db, user), Activity.id.not_in(select(ActivityTrash.activity_id)))
+        .where(active_events(db, user))
         .cte("visible_events")
     )
 
@@ -375,8 +384,7 @@ def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
             )
             for detail, note, filename in db.execute(details):
                 linked[detail.activity_id].update(text=note or detail.changes, filename=filename)
-    unread = db.scalar(select(func.count()).select_from(Notification).where(mine, Notification.read_at.is_(None)))
-    page = {"items": items, "unread": unread, "has_more": len(rows) > limit}
+    page = {"items": items, "unread": unread_count(db, user), "has_more": len(rows) > limit}
     if inbox:
         page["completed_count"] = db.scalar(select(func.count()).select_from(messages).where(messages.c.completed))
     return page
@@ -384,6 +392,12 @@ def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
 
 def inbox_router(session, current_user):
     router = APIRouter(prefix="/api")
+
+    @router.get("/activity/summary")
+    def summary(user: User = Depends(current_user), db: Session = Depends(session)):
+        # 最新可见记录也是最新一组的首条，导航栏轮询无需聚合全部历史。
+        latest = db.scalar(select(Activity.id).where(active_events(db, user)).order_by(Activity.id.desc()).limit(1))
+        return {"latest": str(latest) if latest is not None else None, "unread": unread_count(db, user)}
 
     @router.get("/activity")
     def activity(before: Cursor | None = None, limit: int = Query(25, ge=1, le=100),

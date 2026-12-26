@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Archive, CalendarDays, Flag, GripVertical } from 'lucide-react'
-import { useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useTaskArchive } from './tasks'
 import { api, errorMessage, useAuth } from './auth'
@@ -46,6 +46,26 @@ function cardKey(card: Card) {
   return card.owner_id + '/' + card.id
 }
 
+function LaneCards({ items, children }: { items: Card[]; children: (card: Card) => ReactNode }) {
+  const [limit, setLimit] = useState(12)
+  const more = useRef<HTMLButtonElement>(null)
+  const remaining = items.length - limit
+  useEffect(() => {
+    if (!more.current || !window.IntersectionObserver) return
+    // 跳转到下一列时，上一列的按钮可能还在固定导航下方，不能继续展开它。
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) setLimit(value => value + 20)
+    }, { rootMargin: '-120px 0px 480px' })
+    observer.observe(more.current)
+    return () => observer.disconnect()
+  }, [remaining])
+  return <>
+    {items.slice(0, limit).map(children)}
+    {remaining > 0 && <button className="mt-2 min-h-11 w-full text-sm text-brand" ref={more}
+      onClick={() => setLimit(value => value + 20)}>显示更多（剩余 {remaining}）</button>}
+  </>
+}
+
 function dropAction(card: Card, stage: Stage, userId: number) {
   if (card.stage === 'todo' && stage === 'doing' && card.can_start) return 'start'
   if ((card.stage === 'todo' || card.stage === 'doing') && stage === 'review' &&
@@ -67,7 +87,7 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
   const [overdue, setOverdue] = useState(false)
   const board = useQuery({
     queryKey: ['board', userId, taskScope],
-    staleTime: 0,
+    staleTime: 10000,
     refetchInterval: 15000,
     queryFn: async ({ signal }) => (await api.get<Board>('/tasks/board', {
       headers: { Authorization: 'Bearer ' + token }, signal, params: { scope: taskScope },
@@ -126,7 +146,7 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
   const scope = taskGroupScope(groups, group)
   const cards = board.data?.cards.filter((card) => (!group || scope.has(card.group)) && (!overdue || card.overdue)) ?? []
   const summary = board.data?.summary?.filter(row => !group || scope.has(row.group))
-  const { drag, begin, suppressClick } = useBoardDrag<Card>((card, { stage, position }) => {
+  const { drag, ghost, begin, suppressClick } = useBoardDrag<Card>((card, { stage, position }) => {
     if (stage !== card.stage) {
       const action = dropAction(card, stage, userId)
       if (action) advance(card, action)
@@ -162,9 +182,7 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
           <button onClick={() => archive.mutate({ ...archive.variables, action: 'restore', version: archive.variables.version + 1 })}>撤销</button>
         </div>
       )}
-      {drag && <div className="board-ghost" aria-hidden style={{
-        left: Math.max(8, Math.min(drag.x + 12, innerWidth - 228)), top: Math.max(8, Math.min(drag.y + 12, innerHeight - 72)),
-      }}>{drag.card.title}</div>}
+      <div ref={ghost} className="board-ghost" aria-hidden hidden={!drag}>{drag?.card.title}</div>
       {menu && <Modal title="移动任务" close={() => setMenu(undefined)}>
         <strong className="block break-all">{menu.title}</strong>
         <div className="mt-4 grid gap-3">
@@ -185,7 +203,8 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
       {move.isError && <p role="alert">{errorMessage(move.error)}</p>}
       {move.data === '任务已变更，请重新确认。' && <p role="status">{move.data}</p>}
       {board.isLoading && <p role="status">正在加载看板…</p>}
-      {board.isError && <p role="alert">{errorMessage(board.error)}</p>}
+      {board.isError && <p role="alert">{errorMessage(board.error)}
+        <Button variant="ghost" onClick={() => board.refetch()}>重试</Button></p>}
       {board.data && (
         <>
           <div className="lane-jump" role="group" aria-label="跳转到任务状态">
@@ -208,7 +227,7 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
                   data-drop={action && (hovering ? 'over' : 'ready')}>
                   <h3><i />{stages[stage]} <span>{items.length}</span></h3>
                   {action && <p className="drop-cue">松开{cues[action]}</p>}
-                  {items.map(card => {
+                  <LaneCards key={JSON.stringify([taskScope, group, overdue])} items={items}>{card => {
                     const key = cardKey(card)
                     const busy = move.isPending && cardKey(move.variables.card) === key
                     const start = dropAction(card, 'doing', userId) === 'start'
@@ -258,7 +277,7 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
                         </div>}
                       </article>
                     )
-                  })}
+                  }}</LaneCards>
                   {!action && !items.length && <p>暂无任务</p>}
                 </section>
               )

@@ -7,6 +7,10 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
+        // 常用运行库独立缓存，更新业务页面时可复用。
+        manualChunks: {
+          runtime: ['react', 'react-dom/client', 'react-router-dom', '@tanstack/react-query', 'axios'],
+        },
         // Tesseract 按语言名请求固定的文件名，版本哈希放在目录里。
         assetFileNames: asset => asset.names.includes('chi_sim.traineddata.gz')
           ? 'assets/ocr-[hash]/[name][extname]' : 'assets/[name]-[hash][extname]',

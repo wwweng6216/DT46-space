@@ -35,8 +35,9 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { errorMessage, type Profile } from './auth'
+import { TaskBoard } from './TaskBoard'
 import type { BoardIntent } from './TaskDetail'
-import { useMembers, useTasks, useTaskPages, type GroupTotal } from './tasks'
+import { useMembers, useTasks, useTaskPages, useTaskSearchTerm, type GroupTotal } from './tasks'
 import { PinButton, TodayPanel } from './Today'
 import { statuses, useExpenses } from './expenses'
 import { useActivityPages, useInbox, type ActivityAction } from './inbox'
@@ -67,8 +68,8 @@ import {
 
 const Members = lazy(() => import('./Members'))
 const TaskArchive = lazy(() => import('./TaskArchive').then(module => ({ default: module.TaskArchive })))
-const TaskBoard = lazy(() => import('./TaskBoard').then(module => ({ default: module.TaskBoard })))
-const TaskEditor = lazy(() => import('./TaskEditor').then(module => ({ default: module.TaskEditor })))
+const loadEditor = () => import('./TaskEditor')
+const TaskEditor = lazy(() => loadEditor().then(module => ({ default: module.TaskEditor })))
 const TaskDetail = lazy(() => import('./TaskDetail').then(module => ({ default: module.TaskDetail })))
 const Research = lazy(() => import('./Research'))
 const Reports = lazy(() => import('./Reports'))
@@ -176,7 +177,6 @@ export function Workspace({ user, preview, logout }: Props) {
     setSubmission({ task, intent })
   }
   const [missingTask, setMissingTask] = useState(false)
-  const [query, setQuery] = useState('')
   const [localData, setData] = useState(() => (preview ? loadPreview() : empty))
   const [dailyLimit, setDailyLimit] = useState(8)
   const legacyBoard = pathname === '/tasks' && params.get('view') === 'board'
@@ -188,19 +188,23 @@ export function Workspace({ user, preview, logout }: Props) {
   const researchView = params.get('view')
   const { today, pin, change, invalid, detail } = useTasks(user.id, home && !preview, dailyLimit)
   const captain = !preview && user.role === 'captain'
-  const { members, sync } = useMembers(user)
+  const onRoster = pathname === '/members' && !preview
+  const editing = dialog === 'create' || (typeof dialog === 'object' && dialog !== null && 'done' in dialog)
+  const { members, sync } = useMembers(user, onRoster || research || editing || !!submission || detail.isPending)
   const legacyRequest = pathname === '/tasks' ? params.get('request') : null
   const projectCreation = pathname === '/tasks' && params.get('create') === '1'
   const requestedScope = board ? params.get('scope') ?? (legacyBoard ? 'related' : 'team')
     : params.get('status') === 'review' ? 'review' : params.get('scope')
   const [taskScope] = taskScopes.find(([key]) => key === requestedScope) ?? taskScopes[0]
-  const openTask = (ownerId: number, id: string) => detail.mutate({ ownerId, id }, { onSuccess: setDialog })
+  function openTask(ownerId: number, id: string) {
+    void loadEditor().catch(() => {})
+    detail.mutate({ ownerId, id }, { onSuccess: setDialog })
+  }
   const expensePage = !preview && pathname === '/expenses'
   const expenses = useExpenses(user, expensePage || dialog === 'search')
   const roster = members.data ?? []
   const inbox = pathname === '/inbox'
   const trash = pathname === '/activity' && params.get('view') === 'trash'
-  const onRoster = pathname === '/members' && !preview
   const tree = user.group_tree ?? []
   const directory = flattenGroups(tree)
   const requestedGroup = board || pathname === '/tasks' ? params.get('group') || '' : ''
@@ -210,12 +214,12 @@ export function Workspace({ user, preview, logout }: Props) {
   const filter = filters.find(item => item.value === params.get('status')) ?? taskFilters[0]
   const listing = pathname === '/tasks' && !board
   const list = useTaskPages(user.id, listing && !preview, filter.value || 'todo', [...selectedGroups], '', taskScope)
-  const search = useTaskPages(user.id, dialog === 'search' && !preview, 'all', [], query.trim(), 'team')
+  const showFeed = home || inbox || pathname === '/activity' || dialog === 'search'
   const { feed, events: remoteEvents, unread, mark, details, manage, complete, clear, completedCount } =
-    useInbox(user.id, preview, inbox, trash)
+    useInbox(user.id, preview, inbox, trash, showFeed)
   const data = preview ? localData : {
-    tasks: list.data?.pages.flatMap(page => page.items) ?? [], events: remoteEvents,
-    expenses: expenses.isError ? [] : (expenses.data ?? []).map(item => ({
+    tasks: listing ? list.data?.pages.flatMap(page => page.items) ?? [] : [], events: remoteEvents,
+    expenses: dialog !== 'search' || expenses.isError ? [] : (expenses.data ?? []).map(item => ({
       id: item.id, title: item.title, amount: item.cents / 100, status: statuses[item.status],
     })),
   }
@@ -243,7 +247,7 @@ export function Workspace({ user, preview, logout }: Props) {
     rows: onRoster ? directory : taskRows, groups, roster: onRoster, preview, userId: user.id,
     selected: onRoster ? selected : group, projectId,
   }
-  const counts = overview(data)
+  const counts = overview(localData)
   const unreadCount = preview ? counts.unread : unread
   const scope = taskGroupScope(taskRows, group)
   const tasks = preview ? filterTasks(data.tasks, filter.value, scope) : data.tasks
@@ -362,7 +366,6 @@ export function Workspace({ user, preview, logout }: Props) {
     change.reset()
     details.reset()
     setDialog(null)
-    setQuery('')
   }
   function save(task: Task, remove = false) {
     function onSuccess() {
@@ -486,31 +489,12 @@ export function Workspace({ user, preview, logout }: Props) {
       ))}
     </div>
   )
-  const term = query.trim().toLowerCase()
-  const matches = preview ? data.tasks : search.data?.pages.flatMap(page => page.items) ?? []
-  const results = [
-    ...matches.map((task) => ({ label: '任务', title: task.title, action: () => setDialog(task) })),
-    ...(trash ? [] : events).map((event) => ({
-      label: '动态',
-      title: event.name + ' · ' + event.title,
-      action: () => openEvent(event),
-    })),
-    ...data.expenses.map((item) => ({
-      label: '报销',
-      title: item.title,
-      action: () => {
-        close()
-        navigate(item.id ? '/expenses?expense=' + item.id : '/expenses')
-      },
-    })),
-  ].filter((item) => item.title.toLowerCase().includes(term))
-
   const closeNavigation = mobile ? () => setDialog(null) : undefined
   const navigation = (
     <>
       <div className="sidebar-heading">
         <Link to="/" className="brand" aria-label="DT46 Space" onClick={closeNavigation}>
-          <img className="team-logo" width="40" height="40" src="/DT46-vision.svg" alt="" />
+          <img className="team-logo" width="40" height="40" src="/DT46-vision.webp" alt="" />
           <span>DT46 Space</span>
         </Link>
         {mobile && <Drawer.Close className="icon-action" aria-label="收起侧边栏"><X size={20} /></Drawer.Close>}
@@ -667,10 +651,8 @@ export function Workspace({ user, preview, logout }: Props) {
               </Suspense>
             )}
             {board && !archive && (
-              <Suspense fallback={<Empty text="正在加载看板…" />}>
-                <TaskBoard scopePicker={scopePicker} userId={user.id} taskScope={taskScope} groups={taskRows} group={group}
-                  select={(value) => setFilter('group', value)} open={openTask} submit={submit} />
-              </Suspense>
+              <TaskBoard scopePicker={scopePicker} userId={user.id} taskScope={taskScope} groups={taskRows} group={group}
+                select={(value) => setFilter('group', value)} open={openTask} submit={submit} />
             )}
             {home && !preview && (
               <div className="min-w-0">
@@ -997,37 +979,17 @@ export function Workspace({ user, preview, logout }: Props) {
           </Button>
         </Modal>
       )}
-      {submission && <Suspense fallback={<p role="status">正在打开任务…</p>}>
+      {detail.isPending && <TaskLoading close={detail.reset} />}
+      {submission && <Suspense fallback={<TaskLoading close={() => setSubmission(undefined)} />}>
         <TaskDetail members={roster} task={submission.task} intent={submission.intent} userId={user.id} close={() => setSubmission(undefined)} />
       </Suspense>}
       {dialog === 'scope' && <Modal title="切换视图" close={close}>
         <ScopeMenu {...scopeProps} close={close} />
       </Modal>}
-      {dialog === 'search' && (
-        <Modal title="搜索工作台" close={close}>
-          <input
-            autoFocus
-            type="search"
-            placeholder="搜索任务、动态、报销"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          <div className="mt-3 max-h-[48vh] overflow-auto">
-            {results.map((item, index) => (
-              <button className="result" key={index} onClick={item.action}>
-                <small>{item.label}</small>
-                {item.title}
-              </button>
-            ))}
-            {search.isError && <p role="alert">{errorMessage(search.error)}</p>}
-            {search.hasNextPage && <Button variant="ghost" disabled={search.isFetching}
-              onClick={() => search.fetchNextPage()}>加载更多任务</Button>}
-            {!results.length && <Empty text={search.isLoading ? '搜索中…' : '没有匹配的内容'} />}
-          </div>
-        </Modal>
-      )}
-      {(dialog === 'create' || (dialog && typeof dialog === 'object' && 'done' in dialog)) && (
-        <Suspense fallback={<p role="status">正在打开任务…</p>}>
+      {dialog === 'search' && <WorkspaceSearch userId={user.id} preview={preview} data={data}
+        events={trash ? [] : events} close={close} openTask={setDialog} openEvent={openEvent} />}
+      {editing && (
+        <Suspense fallback={<TaskLoading close={close} />}>
           <TaskEditor
             user={user}
             task={dialog === 'create' ? undefined : dialog}
@@ -1068,6 +1030,70 @@ export function Workspace({ user, preview, logout }: Props) {
         </Modal>
       )}
     </div>
+  )
+}
+
+function TaskLoading({ close }: { close: () => void }) {
+  return <Modal title="正在打开任务" close={close}>
+    <div className="grid gap-3 py-3 motion-safe:animate-pulse" role="status" aria-label="正在加载任务">
+      <div className="h-5 w-2/3 rounded bg-slate-400/20" />
+      <div className="h-3 rounded bg-slate-400/20" />
+      <div className="h-3 w-4/5 rounded bg-slate-400/20" />
+    </div>
+  </Modal>
+}
+
+function WorkspaceSearch({ userId, preview, data, events, close, openTask, openEvent }: {
+  userId: number; preview: boolean; data: Data; events: Event[]; close: () => void
+  openTask: (task: Task) => void; openEvent: (event: Event) => void
+}) {
+  const navigate = useNavigate()
+  const [query, setQuery] = useState('')
+  const term = query.trim().toLowerCase()
+  const settled = useTaskSearchTerm(query)
+  const search = useTaskPages(userId, !preview && settled !== undefined, 'all', [], settled, 'team')
+  const pending = !preview && (settled === undefined || search.isLoading)
+  const matches = preview ? data.tasks : pending ? [] : search.data?.pages.flatMap(page => page.items) ?? []
+  const results = [
+    ...matches.map((task) => ({ label: '任务', title: task.title, action: () => openTask(task) })),
+    ...events.map((event) => ({
+      label: '动态',
+      title: event.name + ' · ' + event.title,
+      action: () => openEvent(event),
+    })),
+    ...data.expenses.map((item) => ({
+      label: '报销',
+      title: item.title,
+      action: () => {
+        close()
+        navigate(item.id ? '/expenses?expense=' + item.id : '/expenses')
+      },
+    })),
+  ].filter((item) => item.title.toLowerCase().includes(term))
+
+  return (
+    <Modal title="搜索工作台" close={close}>
+      <input
+        autoFocus
+        type="search" maxLength={200}
+        placeholder="搜索任务、动态、报销"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+      />
+      <div className="mt-3 max-h-[48vh] overflow-auto">
+        {results.map((item, index) => (
+          <button className="result" key={index} onClick={item.action}>
+            <small>{item.label}</small>
+            {item.title}
+          </button>
+        ))}
+        {!pending && search.isError && <p role="alert">{errorMessage(search.error)}</p>}
+        {!pending && search.hasNextPage && <Button variant="ghost" disabled={search.isFetching}
+          onClick={() => search.fetchNextPage()}>加载更多任务</Button>}
+        {pending && <p className="py-4 text-center text-sm" role="status">搜索中…</p>}
+        {!pending && !search.isError && !results.length && <Empty text="没有匹配的内容" />}
+      </div>
+    </Modal>
   )
 }
 

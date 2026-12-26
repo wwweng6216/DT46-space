@@ -9,7 +9,7 @@ export function useResearch(userId: number, refresh = true) {
   const token = useAuth(state => state.token)
   return useQuery({
     queryKey: ['research', userId],
-    gcTime: 0,
+    gcTime: 60000,
     staleTime: 15000,
     refetchInterval: refresh ? 60000 : false,
     queryFn: async ({ signal }) => (await api.get<Overview>('/research', {

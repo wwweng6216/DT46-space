@@ -3,7 +3,7 @@ import { stages, type Stage } from './workspace'
 
 type Position = { anchor: string; side: 'before' | 'after' }
 type Target = { stage: Stage; position?: Position }
-type Drag<T> = { card: T; x: number; y: number; target?: Target }
+type Drag<T> = { card: T; target?: Target }
 
 function targetAt(x: number, y: number, source: string): Target | undefined {
   const lane = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-lane]')
@@ -22,6 +22,7 @@ function targetAt(x: number, y: number, source: string): Target | undefined {
 
 export function useBoardDrag<T>(drop: (card: T, target: Target) => void) {
   const [drag, setDrag] = useState<Drag<T>>()
+  const ghost = useRef<HTMLDivElement>(null)
   const cancel = useRef<() => void>(undefined)
   const suppressClick = useRef(false)
   useEffect(() => () => cancel.current?.(), [])
@@ -41,7 +42,20 @@ export function useBoardDrag<T>(drop: (card: T, target: Target) => void) {
     let active = false
 
     function update() {
-      setDrag({ card, x, y, target: targetAt(x, y, source) })
+      frame = 0
+      const target = targetAt(x, y, source)
+      // 指针移动只改变浮层位置，跨列或插入位置变化时才更新卡片。
+      if (ghost.current) {
+        const left = Math.max(8, Math.min(x + 12, innerWidth - 228))
+        const top = Math.max(8, Math.min(y + 12, innerHeight - 72))
+        ghost.current.style.transform = `translate3d(${left}px, ${top}px, 0)`
+      }
+      setDrag(previous => {
+        const last = previous?.target
+        if (previous && last?.stage === target?.stage && last?.position?.anchor === target?.position?.anchor &&
+            last?.position?.side === target?.position?.side) return previous
+        return { card, target }
+      })
       const scroll = y < 65 ? -12 : y > innerHeight - 65 ? 12 : 0
       if (scroll) {
         window.scrollBy(0, scroll)
@@ -55,8 +69,7 @@ export function useBoardDrag<T>(drop: (card: T, target: Target) => void) {
       if (!active && Math.hypot(x - clientX, y - clientY) < 6) return
       active = true
       suppressClick.current = true
-      cancelAnimationFrame(frame)
-      update()
+      if (!frame) frame = requestAnimationFrame(update)
     }
     function finish() {
       cancelAnimationFrame(frame)
@@ -85,5 +98,5 @@ export function useBoardDrag<T>(drop: (card: T, target: Target) => void) {
     window.addEventListener('keydown', escape)
   }
 
-  return { drag, begin, suppressClick }
+  return { drag, ghost, begin, suppressClick }
 }

@@ -252,7 +252,7 @@ kbd { margin-left: auto; background: var(--subtle); padding: 2px 6px; border-rad
 }
 .scenery::after {
   /* Multiply by the complementary tint before inversion for blue linework on light backgrounds. */
-  background: #ffc675 url('/DT46-vision.svg') no-repeat;
+  background: #ffc675 url('/DT46-vision.webp') no-repeat;
   background-blend-mode: multiply;
   filter: invert(1) contrast(1.35);
   mix-blend-mode: multiply;
@@ -583,6 +583,7 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 6px; }
 .board-card[data-insert=after] { box-shadow: 0 4px var(--focus); }
 .board-ghost {
   position: fixed;
+  inset: 0 auto auto 0;
   z-index: 60;
   pointer-events: none;
   width: 220px;
@@ -965,6 +966,15 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 6px; }
 .daily-follow a { display: flex; align-items: center; gap: 5px; }
 .daily-follow a:hover, .daily-follow b { color: var(--focus); }
 @media (max-width: 760px) {
+  :is(a, button):not(.board-grip) { touch-action: manipulation; }
+  .mobile-nav :is(a, button):active, .task-main:active, .daily-title:active, .board-open:active {
+    background: var(--selected);
+    transition: none;
+  }
+  .modal, .mobile-drawer { overscroll-behavior: contain; }
+  .board-card, .task-history article { content-visibility: auto; }
+  .board-card { contain-intrinsic-block-size: auto 150px; }
+  .task-history article { contain-intrinsic-block-size: auto 86px; }
   .daily-row, .task-list .task { gap: 6px; }
   .board-actions button { min-height: 44px; }
   .daily-pin { margin-left: -8px; flex-basis: 40px; height: 44px; }

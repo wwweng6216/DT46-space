@@ -1,18 +1,19 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import axios from 'axios'
+import { useEffect, useState } from 'react'
 import { api, useAuth, type Profile } from './auth'
 import { day, type Task } from './workspace'
 
 type TaskChange = { task: Task; remove: boolean }
 
-export function useMembers(user: Profile) {
+export function useMembers(user: Profile, enabled: boolean) {
   const { token, preview } = useAuth()
   const client = useQueryClient()
   const queryKey = ['members', user.id, user.role, user.access_version]
   const headers = { Authorization: 'Bearer ' + token }
   const members = useQuery({
     queryKey,
-    enabled: !preview && !!token,
+    enabled: enabled && !preview && !!token,
     gcTime: 0,
     refetchInterval: 60000,
     queryFn: async ({ signal }) => (await api.get<Profile[]>('/members', { headers, signal })).data,
@@ -41,12 +42,23 @@ export type Today = {
   date: string
 }
 type Page = { items: Task[]; next: number | null; groups: string[] }
+
+export function useTaskSearchTerm(query: string) {
+  const term = query.trim()
+  const [settled, setSettled] = useState<string>()
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSettled(term), 220)
+    return () => window.clearTimeout(timer)
+  }, [term])
+  return settled === term ? term : undefined
+}
+
 export function useTaskPages(userId: number, enabled: boolean, status: string, groups: string[], q = '', scope = 'related') {
   const token = useAuth(state => state.token)
   return useInfiniteQuery({
     queryKey: ['tasks', userId, 'page', scope, status, groups, q, day()],
     enabled: enabled && !!token,
-    staleTime: 0,
+    staleTime: 10000,
     refetchInterval: 60000,
     initialPageParam: undefined as number | undefined,
     queryFn: async ({ signal, pageParam }) => {
@@ -70,7 +82,7 @@ export function useTasks(userId: number, home: boolean, limit: number) {
     queryKey: [...queryKey, 'today', day(), limit],
     enabled: home && !!token,
     refetchInterval: 60000,
-    staleTime: 0,
+    staleTime: 10000,
     queryFn: async ({ signal }) => (await api.get<Today>('/tasks/today', { headers, signal, params: { limit } })).data,
   })
   const pin = useMutation({

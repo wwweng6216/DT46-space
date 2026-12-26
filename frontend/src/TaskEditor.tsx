@@ -7,7 +7,7 @@ import { Modal } from './components/ui/dialog'
 import { day, priorities, taskStage, type Subtask, type Task } from './workspace'
 import { TaskDetail } from './TaskDetail'
 import { TaskPeople } from './TaskPeople'
-import { TaskRichEditor, useTaskDraft } from './TaskRichEditor'
+import { TaskComposer, useTaskDraft } from './TaskComposer'
 
 type EditorProps = {
   task?: Task
@@ -102,7 +102,7 @@ function TaskForm({ task, projectName, projectOnly, user, members = [], groups, 
           </div>
           <section>
             <h3 className="mb-2 text-sm font-medium">任务描述</h3>
-            <TaskRichEditor label="任务描述" placeholder="填写任务要求，可直接粘贴截图" draft={draft} disabled={busy || confirmDelete} />
+            <TaskComposer label="任务描述" placeholder="填写任务要求，可直接粘贴截图" draft={draft} disabled={busy || confirmDelete} />
             {draft.text.length > 100000 && <p role="alert">描述过长，请缩短内容。</p>}
           </section>
           <section>

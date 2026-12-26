@@ -444,6 +444,10 @@ class ServerTests(unittest.TestCase):
             latest, = page["items"]
             self.assertTrue(page["has_more"])
             self.assertEqual(latest["count"], 3)
+            def summary():
+                return client.get("/api/activity/summary", headers=user).raise_for_status().json()
+
+            self.assertEqual(summary(), {"latest": latest["id"], "unread": page["unread"]})
             self.assertEqual(latest["title"], "新标题")
             older = client.get("/api/activity?before=" + latest["id"], headers=user).json()
             self.assertEqual(len(older["items"]), 1)
@@ -459,6 +463,7 @@ class ServerTests(unittest.TestCase):
             client.delete(hidden, headers=user).raise_for_status()
             self.assertEqual(client.get(hidden + "/history", headers=user).status_code, 404)
             self.assertEqual(len(client.get(timeline, headers=user).json()["items"]), 2)
+            self.assertEqual(summary()["latest"], latest["id"])
             client.put(hidden + "/restore", headers=user).raise_for_status()
             client.delete(path + "?version=2", headers=user).raise_for_status()
             client.post("/api/tasks", headers=user, json=self.task).raise_for_status()
@@ -649,6 +654,10 @@ class ServerTests(unittest.TestCase):
             first, = inbox.json()["items"]
             self.assertEqual(first["action"], "分配了任务")
             self.assertTrue(first["unread"])
+            self.assertEqual(client.get("/api/activity/summary", headers=member).json(),
+                             {"latest": first["id"], "unread": 1})
+            self.assertEqual(client.get("/api/activity/summary", headers=other).json(),
+                             {"latest": None, "unread": 0})
             self.assertEqual(client.get("/api/inbox", headers=captain).json()["unread"], 0)
             self.assertEqual(client.get("/api/activity", headers=other).json()["items"], [])
             link = f"/api/activity/{first['id']}/task"
@@ -659,6 +668,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(client.get("/api/inbox", headers=member).json()["unread"], 1)
             for _ in range(2):
                 self.assertEqual(client.put(read, headers=member).status_code, 204)
+            self.assertEqual(client.get("/api/activity/summary", headers=member).json()["unread"], 0)
             path = "/api/tasks/" + task["id"]
             status = {"sender_id": owner, "done": True, "version": 1}
             self.assertEqual(client.patch(path + "/status", headers=member, json=status).status_code, 409)

@@ -6,7 +6,7 @@ import { Bold, ImagePlus, Italic, Link, List, ListOrdered, Paperclip, Video, X }
 import { api, errorMessage, useAuth } from './auth'
 import { cleanContent, FileListView, isPicture, TaskImage } from './TaskContent'
 import { isRichContent, type TaskAttachment } from './workspace'
-import './task-editor.css'
+import type { EditorProps } from './TaskComposer'
 
 function InlineImage({ node, deleteNode }: NodeViewProps) {
   const src: unknown = node.attrs.src
@@ -28,21 +28,7 @@ const extensions = [
   }),
 ]
 
-export function useTaskDraft(text = '', files: TaskAttachment[] = []) {
-  const [draft, setDraft] = useState({ text, files })
-  const [uploading, setUploading] = useState(false)
-  return { ...draft, setDraft, uploading, setUploading }
-}
-
-type Props = {
-  draft: ReturnType<typeof useTaskDraft>
-  label: string
-  placeholder: string
-  disabled?: boolean
-  autoFocus?: boolean
-}
-
-export function TaskRichEditor({ draft, label, placeholder, disabled = false, autoFocus }: Props) {
+export default function TaskRichEditor({ draft, label, placeholder, disabled = false, autoFocus }: EditorProps) {
   const token = useAuth(state => state.token)
   const imageInput = useRef<HTMLInputElement>(null)
   const videoInput = useRef<HTMLInputElement>(null)
@@ -51,8 +37,14 @@ export function TaskRichEditor({ draft, label, placeholder, disabled = false, au
   const [progress, setProgress] = useState('')
   const [drag, setDrag] = useState(false)
   const [link, setLink] = useState<string>()
-  const allFiles = useRef(new Map(draft.files.map(file => [file.id, file])))
-  const inline = useRef(new Set(draft.files.filter(file => draft.text.includes('src="task-upload/' + file.id + '"')).map(file => file.id)))
+  const attachments = useRef<{ allFiles: Map<string, TaskAttachment>; inline: Set<string> }>(null)
+  if (!attachments.current) {
+    attachments.current = {
+      allFiles: new Map(draft.files.map(file => [file.id, file])),
+      inline: new Set(draft.files.filter(file => draft.text.includes('src="task-upload/' + file.id + '"')).map(file => file.id)),
+    }
+  }
+  const { allFiles, inline } = attachments.current
   const uploading = useRef(false)
   const [initial] = useState(() => isRichContent(draft.text)
     ? cleanContent(draft.text, draft.files).innerHTML
@@ -73,8 +65,8 @@ export function TaskRichEditor({ draft, label, placeholder, disabled = false, au
     },
     onUpdate({ editor }) {
       const text = editor.isEmpty ? '' : editor.getHTML()
-      const files = [...allFiles.current.values()].filter(file =>
-        !inline.current.has(file.id) || text.includes('src="task-upload/' + file.id + '"'))
+      const files = [...allFiles.values()].filter(file =>
+        !inline.has(file.id) || text.includes('src="task-upload/' + file.id + '"'))
       draft.setDraft({ text, files })
     },
     shouldRerenderOnTransaction: true,
@@ -113,9 +105,9 @@ export function TaskRichEditor({ draft, label, placeholder, disabled = false, au
           },
         })
         if (editor.isDestroyed) break
-        allFiles.current.set(data.id, data)
+        allFiles.set(data.id, data)
         if (pictures) {
-          inline.current.add(data.id)
+          inline.add(data.id)
           editor.commands.setImage({ src: 'task-upload/' + data.id, alt: data.filename })
         } else {
           draft.setDraft(prev => ({ ...prev, files: [...prev.files, data] }))
@@ -200,8 +192,8 @@ export function TaskRichEditor({ draft, label, placeholder, disabled = false, au
     <button type="button" disabled={locked} className="add-task-file" onClick={() => fileInput.current?.click()}>
       <Paperclip size={15} />{draft.uploading ? progress : drag ? '松开添加附件' : '添加附件或拖到这里 · 每个文件 ≤ 200 MB'}
     </button>
-    <FileListView files={draft.files.filter(file => !inline.current.has(file.id))} remove={locked ? undefined : id => {
-      allFiles.current.delete(id)
+    <FileListView files={draft.files.filter(file => !inline.has(file.id))} remove={locked ? undefined : id => {
+      allFiles.delete(id)
       draft.setDraft(prev => ({ ...prev, files: prev.files.filter(file => file.id !== id) }))
     }} />
     {error && <p role="alert" className="p-2 text-sm break-all text-red-600">{error}

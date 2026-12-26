@@ -5,7 +5,7 @@ import { errorMessage } from './auth'
 import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
 import { taskGroupScope, type GroupRow } from './groups'
-import { useTaskArchive, useTaskPages } from './tasks'
+import { useTaskArchive, useTaskPages, useTaskSearchTerm } from './tasks'
 import { taskKey, type Task } from './workspace'
 
 type Props = {
@@ -23,8 +23,10 @@ export function TaskArchive({ userId, groups, open }: Props) {
   const [deleting, setDeleting] = useState<Task>()
   const archive = useTaskArchive(userId)
   const selected = group ? [...new Set([group, ...taskGroupScope(groups, group)])] : []
-  const list = useTaskPages(userId, true, 'archived', selected, query.trim(), 'team')
-  const items = list.data?.pages.flatMap(page => page.items) ?? []
+  const settled = useTaskSearchTerm(query)
+  const term = query.trim() ? settled : ''
+  const list = useTaskPages(userId, term !== undefined, 'archived', selected, term, 'team')
+  const items = term === undefined ? [] : list.data?.pages.flatMap(page => page.items) ?? []
   const extraGroups = list.data?.pages[0].groups.filter(name => !groups.some(row => row.name === name)) ?? []
 
   function change(task: Task, action: 'restore' | 'delete') {
@@ -57,9 +59,9 @@ export function TaskArchive({ userId, groups, open }: Props) {
         {archive.variables.action === 'delete' ? '已永久删除' : '已恢复到「已完成」'} · {archive.variables.title}
       </p>}
       {archive.isError && <p role="alert">{errorMessage(archive.error)}</p>}
-      {list.isError && <p role="alert">{errorMessage(list.error)}</p>}
-      {list.isLoading && <p role="status">正在加载归档…</p>}
-      {list.isSuccess && !items.length && <p className="py-10 text-center text-sm text-slate-500">
+      {term !== undefined && list.isError && <p role="alert">{errorMessage(list.error)}</p>}
+      {(term === undefined || list.isLoading) && <p role="status">正在加载归档…</p>}
+      {term !== undefined && list.isSuccess && !items.length && <p className="py-10 text-center text-sm text-slate-500">
         {query || group ? '没有符合条件的归档任务' : '暂无已归档任务'}
       </p>}
       {items.map(task => (
@@ -79,7 +81,7 @@ export function TaskArchive({ userId, groups, open }: Props) {
           </div>}
         </div>
       ))}
-      {list.hasNextPage && <Button variant="ghost" disabled={list.isFetchingNextPage}
+      {term !== undefined && list.hasNextPage && <Button variant="ghost" disabled={list.isFetchingNextPage}
         onClick={() => list.fetchNextPage()}>加载更多</Button>}
     </div>
     {deleting && <Modal title="永久删除归档任务？" close={() => setDeleting(undefined)}>

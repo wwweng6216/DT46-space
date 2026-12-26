@@ -1,6 +1,6 @@
 import { createRoot } from 'react-dom/client'
 import axios from 'axios'
-import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, queryOptions, useQuery } from '@tanstack/react-query'
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useEffect, useState, type ReactNode } from 'react'
 import { ArrowRight, LoaderCircle } from 'lucide-react'
@@ -19,7 +19,7 @@ function LoginFrame({ children }: { children: ReactNode }) {
       <div className="ridgeline" aria-hidden="true" />
       <ThemePicker />
       <section className="login-card panel text-center">
-        <img className="team-logo mx-auto" width="96" height="96" src="/DT46-vision.svg" alt="District46 队徽" />
+        <img className="team-logo mx-auto" width="96" height="96" src="/DT46-vision.webp" alt="District46 队徽" />
         <h1>DT46 Space</h1>
         <p className="login-subtitle">District46 战队协作空间</p>
         {children}
@@ -97,13 +97,8 @@ function Callback() {
   )
 }
 
-function Home() {
-  const { preview, token, setSession } = useAuth()
-  const { pathname, search } = useLocation()
-  const params = new URLSearchParams(search)
-  const login = loginPath(cardTarget(pathname, params))
-  const navigate = useNavigate()
-  const profile = useQuery({
+function profileOptions(token: string | null) {
+  return queryOptions({
     queryKey: ['profile', token],
     async queryFn({ queryKey }) {
       const user = await getProfile(token!)
@@ -117,6 +112,15 @@ function Home() {
     enabled: !!token,
     refetchInterval: 60000,
   })
+}
+
+function Home() {
+  const { preview, token, setSession } = useAuth()
+  const { pathname, search } = useLocation()
+  const params = new URLSearchParams(search)
+  const login = loginPath(cardTarget(pathname, params))
+  const navigate = useNavigate()
+  const profile = useQuery(profileOptions(token))
   function logout() {
     setSession(null)
     client.clear()
@@ -147,15 +151,20 @@ function Home() {
     )
   if (!profile.data)
     return (
-      <LoginFrame>
-        <LoaderCircle className="mx-auto animate-spin" aria-label="读取个人信息" />
-      </LoginFrame>
+      <main className="grid min-h-dvh place-items-center" role="status" aria-label="读取个人信息">
+        <LoaderCircle className="animate-spin text-brand" />
+      </main>
     )
   return <Workspace key={accessKey(profile.data)} preview={false} user={profile.data} logout={logout} />
 }
 
 function accessKey(user: Awaited<ReturnType<typeof getProfile>>) {
   return JSON.stringify([user.id, user.role, user.access_version, user.scope, user.department_ids])
+}
+
+const session = useAuth.getState().token
+if (session && !location.pathname.startsWith('/login')) {
+  void client.prefetchQuery(profileOptions(session))
 }
 
 createRoot(document.getElementById('root')!).render(

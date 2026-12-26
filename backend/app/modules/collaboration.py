@@ -68,20 +68,21 @@ class BoardMove(BaseModel):
     side: Literal["before", "after"]
 
 
-def ordered_tasks(db, user, *columns, scope):
+def ordered_tasks(db, user, *columns, scope, lane=None):
     from app.modules.daily import involved_tasks
 
     stage = case((Task.done, "done"), else_=func.coalesce(TaskProgress.stage, "todo"))
-    return (involved_tasks(db, user, *columns, scope=scope)
-            .outerjoin(BoardPosition, (BoardPosition.task_sequence == Task.sequence)
-                       & (BoardPosition.user_id == user.id) & (BoardPosition.stage == stage))
+    query = involved_tasks(db, user, *columns, stage.label("stage"), scope=scope)
+    if lane is not None:
+        query = query.where(stage == lane)
+    return (query.outerjoin(BoardPosition, (BoardPosition.task_sequence == Task.sequence)
+                            & (BoardPosition.user_id == user.id) & (BoardPosition.stage == stage))
             .order_by(BoardPosition.position.nulls_last(), Task.due, Task.sequence))
 
 
 def reorder_board(db, user, move):
-    query = ordered_tasks(db, user, Task, TaskProgress, scope="team")
-    lane = {(task.owner_id, task.id): task.sequence for task, progress in db.execute(query)
-            if task_stage(task, progress) == move.stage}
+    query = ordered_tasks(db, user, Task.owner_id, Task.id, Task.sequence, scope="team", lane=move.stage)
+    lane = {(row.owner_id, row.id): row.sequence for row in db.execute(query)}
     source = lane.get((move.owner_id, move.id))
     anchor = lane.get((move.anchor_owner_id, move.anchor_id))
     if not source or not anchor or source == anchor:
@@ -105,32 +106,34 @@ def board_data(db, user, scope):
     counts = (select(Subtask.task_sequence, func.count().label("total"),
                      func.count().filter(Subtask.done).label("completed"))
               .group_by(Subtask.task_sequence).subquery())
-    query = (ordered_tasks(db, user, Task, TaskProgress, target.id, target.name, User.name,
-                            Task.sequence.in_(managed_sequences(db, user)), counts.c.total, counts.c.completed,
-                            review_condition(db, user),
-                            Task.sequence.in_(select(Executor.task_sequence).filter_by(user_id=user.id)), scope=scope)
+    query = (ordered_tasks(db, user, Task.id, Task.owner_id, Task.title, Task.group, Task.priority, Task.due,
+                            Task.done, Task.version, target.id.label("assignee_id"),
+                            func.coalesce(func.nullif(target.name, ""), User.name).label("responsible"),
+                            Task.sequence.in_(managed_sequences(db, user)).label("managed"),
+                            counts.c.total, counts.c.completed, review_condition(db, user).label("reviewer"),
+                            Task.sequence.in_(select(Executor.task_sequence).filter_by(user_id=user.id)).label("executor"),
+                            scope=scope)
              .outerjoin(target, target.id == Assignment.assignee_id)
              .outerjoin(counts, counts.c.task_sequence == Task.sequence))
     today = datetime.now(timezone(timedelta(hours=8))).date()
     summary = {}
     cards = []
-    for task, progress, target_id, target_name, owner_name, managed, total, completed, reviewer, executor in db.execute(query):
-        stage = task_stage(task, progress)
+    for task in db.execute(query):
         overdue = not task.done and task.due < today
-        if managed:
+        if task.managed:
             group = summary.setdefault(task.group, dict(group=task.group, total=0, done=0, review=0, overdue=0))
             group["total"] += 1
             group["done"] += task.done
-            group["review"] += stage == "review"
+            group["review"] += task.stage == "review"
             group["overdue"] += overdue
         cards.append(dict(
-            id=task.id, owner_id=task.owner_id, assignee_id=target_id, managed=managed,
-            participant=user.id in (task.owner_id, target_id) or executor, shared=True,
-            version=task.version, can_review=reviewer, can_manage=reviewer or target_id == user.id,
-            can_start=executor or target_id == user.id,
+            id=task.id, owner_id=task.owner_id, assignee_id=task.assignee_id, managed=task.managed,
+            participant=user.id in (task.owner_id, task.assignee_id) or task.executor, shared=True,
+            version=task.version, can_review=task.reviewer, can_manage=task.reviewer or task.assignee_id == user.id,
+            can_start=task.executor or task.assignee_id == user.id,
             title=task.title, group=task.group, priority=task.priority, due=task.due,
-            stage=stage, overdue=overdue, responsible=target_name or owner_name,
-            assigned=True, total=total or 0, completed=completed or 0,
+            stage=task.stage, overdue=overdue, responsible=task.responsible,
+            assigned=True, total=task.total or 0, completed=task.completed or 0,
         ))
     result = {"cards": cards}
     if user.role in ("captain", "leader"):
@@ -288,7 +291,8 @@ def collaboration_router(session, current_user):
     router.include_router(task_file_router(session, current_user, entries_for))
 
     @router.get("/board")
-    def board(scope: TaskFilter = "related", user: User = Depends(current_user), db: Session = Depends(session)):
+    def board(scope: TaskFilter = "related", user: User = Depends(current_user),
+              db: Session = Depends(session)) -> dict[str, list[dict]]:
         return board_data(db, user, scope)
 
     @router.put("/board/order", status_code=204)
