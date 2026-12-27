@@ -4,12 +4,12 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import ForeignKey, ForeignKeyConstraint, delete, func, literal, or_, select, update
+from sqlalchemy import ForeignKey, ForeignKeyConstraint, Index, delete, desc, func, literal, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.core.database import Base
-from app.modules.tasks import Assignment, Executor, Task, TaskEntry, TaskView, can_review, managed_sequences, visible_tasks
+from app.modules.tasks import Executor, Task, TaskEntry, TaskView, can_review, managed_sequences, visible_tasks
 from app.modules.users.access import audit
 from app.modules.users.models import DirectoryMember, User
 
@@ -55,6 +55,17 @@ class Notification(Base):
     recipient_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     activity_id: Mapped[int] = mapped_column(ForeignKey("activity_logs.id"), primary_key=True)
     read_at: Mapped[float | None]
+
+
+feed_indexes = (
+    Index("ix_activity_actor", Activity.tenant_key, Activity.actor_id),
+    Index("ix_activity_shared", Activity.tenant_key, Activity.shared_completion,
+          sqlite_where=Activity.shared_completion.is_(True)),
+    Index("ix_notifications_activity_id", Notification.activity_id),
+    Index("ix_notifications_unread", Notification.recipient_id, sqlite_where=Notification.read_at.is_(None)),
+    Index("ix_activity_details_archived_as", ActivityDetail.archived_as,
+          sqlite_where=ActivityDetail.archived_as.is_not(None)),
+)
 
 
 class GroupNotice(Base):
@@ -247,6 +258,8 @@ def record_task_changes(db, actor, before, after, *, action=None, entry_id=None,
 
 def managed_activity(db, user):
     # 私人阶段的动态没有分配通知，转成团队任务后也不向管理者公开。
+    if user.role not in ("captain", "leader"):
+        return literal(False)
     assigned_event = Activity.id.in_(select(Notification.activity_id))
     if user.role == "captain":
         return assigned_event
@@ -262,9 +275,11 @@ def visible_activity(db, user, *, manage=False, purge=False):
     managed = managed_activity(db, user)
     if manage:
         return scope & (own | managed)
-    received = select(Notification.activity_id).where(Notification.recipient_id == user.id)
+    received = select(Notification.activity_id).where(
+        Notification.recipient_id == user.id, Notification.activity_id == Activity.id,
+    ).correlate(Activity).exists()
     in_directory = select(DirectoryMember.user_id).where(DirectoryMember.user_id == user.id).exists()
-    return scope & or_(own, managed, Activity.id.in_(received), Activity.shared_completion & in_directory)
+    return scope & or_(own, managed, received, Activity.shared_completion & in_directory)
 
 
 def active_events(db, user):
@@ -276,16 +291,76 @@ def unread_count(db, user):
         Notification.recipient_id == user.id, Notification.read_at.is_(None)))
 
 
-def activity_threads(db, user):
-    # 在分页前按当前成员可见的任务聚合。旧版已失去任务引用的记录各自独立。
-    thread = func.coalesce(Activity.task_sequence, -ActivityDetail.archived_as, -Activity.id)
+# 任务删除后用负的归档编号分组。旧版已失去任务引用的记录各自独立。
+thread_key = func.coalesce(Activity.task_sequence, -ActivityDetail.archived_as, -Activity.id)
+
+
+def visible_threads(db, user):
     return (
-        select(Activity.id, thread.label("thread"),
-               ((Activity.actor_id == user.id) | managed_activity(db, user)).is_(True).label("manageable"))
+        select(Activity.id, thread_key.label("thread"))
         .outerjoin(ActivityDetail, ActivityDetail.activity_id == Activity.id)
         .where(active_events(db, user))
-        .cte("visible_events")
     )
+
+
+def recent_threads(db, user):
+    events = visible_threads(db, user)
+    if user.role != "member":
+        return events.order_by(Activity.id.desc())
+    # 普通成员可能只有很少几条动态。让 SQLite 按编号归并三个有序索引，
+    # 同时保留每个分支的可见性检查，避免为了找到第一条记录遍历全队历史。
+    received = (events.join(Notification, Notification.activity_id == Activity.id)
+                .where(Notification.recipient_id == user.id)
+                .with_only_columns(Notification.activity_id.label("id"), thread_key.label("thread")))
+    return events.where(Activity.actor_id == user.id).union(
+        received, events.where(Activity.shared_completion.is_(True)),
+    ).order_by(desc("id"))
+
+
+def page_threads(db, user, before, limit):
+    # 按最新可见动态决定组的顺序。游标前出现过的组不能在下一页重复。
+    seen = set()
+    page = []
+    # 深页或单个任务有大量记录时回退到 SQL 聚合，限制 Python 扫描量。
+    with db.connection().execute(recent_threads(db, user)) as rows:
+        for index, (event_id, thread) in enumerate(rows):
+            if index == 512:
+                return None
+            if thread in seen:
+                continue
+            seen.add(thread)
+            if before is None or event_id < before:
+                page.append(thread)
+                if len(page) > limit:
+                    return page
+    return page
+
+
+def thread_members(keys):
+    # 直接按任务索引查整组历史，不能把翻页游标用于组内计数或删除权限。
+    tasks = [key for key in keys if key >= 0]
+    archives = [-key for key in keys if key < 0]
+    candidates = select(Activity.id).where(Activity.task_sequence.in_(tasks))
+    if archives:
+        candidates = candidates.union_all(
+            select(ActivityDetail.activity_id).where(ActivityDetail.archived_as.in_(archives)),
+            select(Activity.id).where(Activity.id.in_(archives)),
+        )
+        return Activity.id.in_(candidates) & thread_key.in_(keys)
+    return Activity.id.in_(candidates)
+
+
+def activity_threads(db, user, keys):
+    manageable = (Activity.actor_id == user.id) | managed_activity(db, user)
+    query = visible_threads(db, user)
+    if keys is not None:
+        query = query.where(thread_members(keys))
+    return query.add_columns(manageable.is_(True).label("manageable")).cte("visible_events")
+
+
+def history_thread(db, user, activity_id):
+    thread = db.execute(visible_threads(db, user).where(Activity.id == activity_id)).one_or_none()
+    return activity_threads(db, user, [thread.thread] if thread else [])
 
 
 def inbox_messages(user):
@@ -297,7 +372,6 @@ def inbox_messages(user):
         .join(Activity, Activity.id == Notification.activity_id)
         .outerjoin(InboxState)
         .outerjoin(Task, Task.sequence == Activity.task_sequence)
-        .outerjoin(Assignment, Assignment.task_sequence == Activity.task_sequence)
         .where(Notification.recipient_id == user.id, Activity.tenant_key == user.tenant_key,
                InboxState.cleared.is_not(True))
         .subquery()
@@ -305,12 +379,13 @@ def inbox_messages(user):
 
 
 def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
+    # 选页、读取整组和统计未读使用同一个快照。
+    db.connection().exec_driver_sql("BEGIN")
     mine = Notification.recipient_id == user.id
     query = (
-        select(Activity, User.name, User.avatar_url, Notification, Assignment.assignee_id)
+        select(Activity, User.name, User.avatar_url, Notification)
         .join(User, User.id == Activity.actor_id)
         .outerjoin(Notification, (Notification.activity_id == Activity.id) & mine)
-        .outerjoin(Assignment, Assignment.task_sequence == Activity.task_sequence)
     )
     can_remove = literal(None)
     count = literal(1)
@@ -330,11 +405,10 @@ def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
             visible_activity(db, user, manage=True), ActivityTrash.purged.is_(False),
         )
     elif history_id is not None:
-        visible = activity_threads(db, user)
-        thread = select(visible.c.thread).where(visible.c.id == history_id).scalar_subquery()
-        query = query.where(Activity.id.in_(select(visible.c.id).where(visible.c.thread == thread)))
+        visible = history_thread(db, user, history_id)
+        query = query.where(Activity.id.in_(select(visible.c.id)))
     else:
-        visible = activity_threads(db, user)
+        visible = activity_threads(db, user, page_threads(db, user, before, limit))
         groups = select(
             func.max(visible.c.id).label("latest"), func.count().label("total"),
             func.min(visible.c.id).label("first"), func.min(visible.c.manageable).label("manageable"),
@@ -345,14 +419,15 @@ def feed(db, user, before, limit, *, inbox=False, trash=False, history_id=None):
         first_id = groups.c.first
     query = query.add_columns(count, first_id, completed, task_done, expense_id, request_id,
                               managed_activity(db, user), can_remove)
+    cursor = messages.c.id if inbox else Activity.id
     if before is not None:
-        query = query.where(Activity.id < before)
-    rows = db.execute(query.order_by(Activity.id.desc()).limit(limit + 1)).all()
+        query = query.where(cursor < before)
+    rows = db.execute(query.order_by(cursor.desc()).limit(limit + 1)).all()
     if history_id is not None and not rows and before is None:
         raise HTTPException(404, "该动态已移除或当前账号无权查看。")
     items = []
     for row in rows[:limit]:
-        event, name, avatar_url, notice, assignee_id, total, first, is_completed, is_done, expense, request, managed, manageable = row
+        event, name, avatar_url, notice, total, first, is_completed, is_done, expense, request, managed, manageable = row
         participant = event.actor_id == user.id or notice is not None
         if manageable is None:
             manageable = event.actor_id == user.id or managed
@@ -396,7 +471,7 @@ def inbox_router(session, current_user):
     @router.get("/activity/summary")
     def summary(user: User = Depends(current_user), db: Session = Depends(session)):
         # 最新可见记录也是最新一组的首条，导航栏轮询无需聚合全部历史。
-        latest = db.scalar(select(Activity.id).where(active_events(db, user)).order_by(Activity.id.desc()).limit(1))
+        latest = db.scalar(recent_threads(db, user).limit(1))
         return {"latest": str(latest) if latest is not None else None, "unread": unread_count(db, user)}
 
     @router.get("/activity")
@@ -417,10 +492,9 @@ def inbox_router(session, current_user):
     @router.delete("/activity/{activity_id}/thread", status_code=204)
     def remove_thread(activity_id: ActivityId, count: int = Query(ge=1),
                       user: User = Depends(current_user), db: Session = Depends(session)):
-        visible = activity_threads(db, user)
-        thread = select(visible.c.thread).where(visible.c.id == activity_id).scalar_subquery()
+        visible = history_thread(db, user, activity_id)
         rows = db.execute(select(visible.c.id, visible.c.manageable)
-                          .where(visible.c.thread == thread).order_by(visible.c.id.desc())).all()
+                          .order_by(visible.c.id.desc())).all()
         if len(rows) != count or rows[0].id != activity_id:
             raise HTTPException(409, "动态已变更，请刷新后重新确认。")
         if not all(row.manageable for row in rows):

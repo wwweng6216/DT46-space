@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { amountInCents, duplicateInvoices, expenseTotals, invoiceEdit, matchesClaim, receiptPrices, type Claim } from './expenses'
+import { amountInCents, applyClaimResult, duplicateInvoices, expenseTotals, invoiceEdit, matchesClaim, receiptPrices, type Claim } from './expenses'
 
 const claim: Claim = {
   id: 'first', version: 1, applicant_id: 1, applicant: '小林', title: '采购开发板', group: '算法组',
@@ -18,6 +18,20 @@ test('组合查找申请人、用途、销售方、项目及带前导零的票�
   expect(matchesClaim(claim, '小林 电机')).toBe(false)
   expect(matchesClaim({ ...claim, invoice_fields: null }, '采购')).toBe(true)
   expect(matchesClaim({ ...claim, invoice_fields: null }, '0012')).toBe(false)
+})
+
+test('报销保存后按服务器版本更新列表，迟到的响应不能覆盖新版或恢复已删除的单据', () => {
+  const revised = { ...claim, version: 2, cents: 12345 }
+  const other = { ...claim, id: 'other' }
+  const created = applyClaimResult([other], claim, 'create')
+  expect(created).toEqual([claim, other])
+  expect(applyClaimResult(created, claim, 'create')).toEqual(created)
+  const updated = applyClaimResult(created, revised, 'update')
+  expect(updated).toEqual([revised, other])
+  expect(applyClaimResult(updated, claim, 'update')).toEqual(updated)
+  const removed = applyClaimResult(updated, revised, 'delete')
+  expect(removed).toEqual([other])
+  expect(applyClaimResult(removed, revised, 'update')).toEqual(removed)
 })
 
 test('跨状态检查同号发票，排除已驳回、空票号，保留前导零', () => {

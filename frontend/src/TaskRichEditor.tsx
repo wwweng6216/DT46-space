@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { EditorContent, NodeViewWrapper, ReactNodeViewRenderer, useEditor, type NodeViewProps } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
 import Image from '@tiptap/extension-image'
@@ -30,6 +31,7 @@ const extensions = [
 
 export default function TaskRichEditor({ draft, label, placeholder, disabled = false, autoFocus }: EditorProps) {
   const token = useAuth(state => state.token)
+  const client = useQueryClient()
   const imageInput = useRef<HTMLInputElement>(null)
   const videoInput = useRef<HTMLInputElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -83,6 +85,7 @@ export default function TaskRichEditor({ draft, label, placeholder, disabled = f
     draft.setUploading(true)
     setError('')
     const failures: string[] = []
+    let uploaded = false
     for (const [index, file] of items.entries()) {
       if (!file.size || file.size > 200 * 1024 * 1024) {
         failures.push(file.name + ' 需为非空且不超过 200 MB 的文件。')
@@ -104,6 +107,7 @@ export default function TaskRichEditor({ draft, label, placeholder, disabled = f
             setProgress(position + (percent === 100 ? '正在保存…' : '上传中 ' + percent + '%'))
           },
         })
+        uploaded = true
         if (editor.isDestroyed) break
         allFiles.set(data.id, data)
         if (pictures) {
@@ -115,6 +119,11 @@ export default function TaskRichEditor({ draft, label, placeholder, disabled = f
       } catch (cause) {
         failures.push(file.name + ' ' + errorMessage(cause))
       }
+    }
+    if (uploaded) {
+      void client.invalidateQueries({
+        predicate: query => query.queryKey[0] === 'tasks' && query.queryKey[2] === 'files',
+      })
     }
     setError(failures.join(' '))
     uploading.current = false

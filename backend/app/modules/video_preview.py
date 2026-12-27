@@ -43,10 +43,15 @@ def encode_preview(source: Path):
         partial.replace(target)
         failed.unlink(missing_ok=True)
     except (OSError, subprocess.SubprocessError):
-        logging.exception("Cannot prepare video preview %s", source.name)
-        failed.touch()
+        if source.exists():
+            logging.exception("Cannot prepare video preview %s", source.name)
+            failed.touch()
     finally:
         partial.unlink(missing_ok=True)
+        # The original may have been purged while ffmpeg still had it open.
+        if not source.exists():
+            target.unlink(missing_ok=True)
+            failed.unlink(missing_ok=True)
 
 
 def prepare_preview(source: Path, background: BackgroundTasks, force: bool) -> bool:

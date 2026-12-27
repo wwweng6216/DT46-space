@@ -86,7 +86,7 @@ export function TaskArchive({ userId, groups, open }: Props) {
     </div>
     {deleting && <Modal title="永久删除归档任务？" close={() => setDeleting(undefined)}>
       <strong className="block break-all">{deleting.title}</strong>
-      <p className="my-4 text-sm">全队将失去这项任务的成果、评论和附件。删除后无法恢复。</p>
+      <p className="my-4 text-sm">任务成果、评论和全部附件（含回收站中的文件）将永久删除，全队都无法恢复。</p>
       <div className="flex justify-end gap-2">
         <Button variant="outline" onClick={() => setDeleting(undefined)}>取消</Button>
         <Button className="bg-red-600 text-white hover:bg-red-700" onClick={() => change(deleting, 'delete')}>确认永久删除</Button>

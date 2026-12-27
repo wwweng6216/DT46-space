@@ -27,34 +27,48 @@ export function isPicture(filename: string) {
   return /\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(filename)
 }
 
-async function fetchFile(id: string, token: string | null, signal?: AbortSignal) {
-  const response = await api.get<Blob>('/tasks/uploads/' + encodeURIComponent(id), {
+async function fetchFile(path: string, token: string | null, signal?: AbortSignal) {
+  const response = await api.get<Blob>(path, {
     headers: { Authorization: 'Bearer ' + token }, responseType: 'blob', signal, timeout: 0,
   })
   return response.data
 }
 
-export function TaskImage({ id, alt }: { id: string; alt: string }) {
+export async function downloadLegacyFile(path: string, name: string, token: string | null) {
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(await fetchFile(path, token))
+  link.download = name
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000)
+}
+
+export function useFileUrl(path: string) {
   const token = useAuth(state => state.token)
   const [url, setUrl] = useState('')
-  const image = useQuery({
-    queryKey: ['task-image', id],
-    queryFn: ({ signal }) => fetchFile(id, token, signal),
+  const file = useQuery({
+    queryKey: ['task-file', path],
+    queryFn: ({ signal }) => fetchFile(path, token, signal),
     gcTime: 0,
     staleTime: Infinity,
     retry: false,
   })
   useEffect(() => {
-    if (!image.data) return
-    const src = URL.createObjectURL(image.data)
+    if (!file.data) return
+    const src = URL.createObjectURL(file.data)
     setUrl(src)
     return () => URL.revokeObjectURL(src)
-  }, [image.data])
-  if (image.isError) return <span>图片加载失败</span>
+  }, [file.data])
+  return { url, failed: file.isError }
+}
+
+export function TaskImage({ id, alt, path }: { id: string; alt: string; path?: string }) {
+  const { url, failed } = useFileUrl(path ?? '/tasks/uploads/' + encodeURIComponent(id))
+  const [brokenUrl, setBrokenUrl] = useState<string>()
+  if (failed || brokenUrl === url) return <span>图片加载失败</span>
   if (!url) return <span>图片加载中…</span>
   return <Dialog.Root>
     <Dialog.Trigger type="button" className="task-thumbnail" aria-label={'放大图片 ' + alt}>
-      <img src={url} alt={alt} />
+      <img src={url} alt={alt} onError={() => setBrokenUrl(url)} />
     </Dialog.Trigger>
     <Dialog.Portal>
       <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/80" />
@@ -72,15 +86,17 @@ export function TaskImage({ id, alt }: { id: string; alt: string }) {
   </Dialog.Root>
 }
 
-async function mediaUrl(id: string, token: string | null) {
-  const path = '/tasks/uploads/' + encodeURIComponent(id)
+export async function downloadTaskFile(file: TaskAttachment, token: string | null) {
+  const path = '/tasks/uploads/' + encodeURIComponent(file.id)
   await api.get(path + '/access', { headers: { Authorization: 'Bearer ' + token } })
-  return api.getUri({ url: path + '/media' })
+  const anchor = document.createElement('a')
+  anchor.href = api.getUri({ url: path + '/media' })
+  anchor.download = file.filename
+  anchor.click()
 }
 
-function TaskVideo({ file }: { file: TaskAttachment }) {
+export function VideoPlayer({ file }: { file: TaskAttachment }) {
   const token = useAuth(state => state.token)
-  const [open, setOpen] = useState(false)
   const [mode, setMode] = useState<'original' | 'convert' | 'failed'>('original')
   const video = useQuery({
     queryKey: ['task-video', file.id, mode],
@@ -94,9 +110,20 @@ function TaskVideo({ file }: { file: TaskAttachment }) {
       return api.getUri({ url: path + '/media', params: { play: true, mode } })
     },
     refetchInterval: query => query.state.data === null && !query.state.error ? 2500 : false,
-    enabled: open && mode !== 'failed', gcTime: 0, staleTime: Infinity, retry: false,
+    enabled: mode !== 'failed', gcTime: 0, staleTime: Infinity, retry: false,
   })
-  return <Dialog.Root open={open} onOpenChange={value => { setOpen(value); setMode('original') }}>
+  if (video.isError || mode === 'failed') return <p role="alert">视频无法播放，请关闭后重试或下载查看。</p>
+  if (video.isPending) return <p role="status">视频加载中…</p>
+  if (!video.data) return <p role="status">正在转换为浏览器兼容格式，完成后自动播放。可关闭窗口，稍后再看。</p>
+  return <video className="max-h-[80dvh] w-full bg-black" controls playsInline autoPlay
+    src={video.data} onError={event => {
+      const code = event.currentTarget.error?.code
+      setMode(mode === 'original' && (code === 3 || code === 4) ? 'convert' : 'failed')
+    }} />
+}
+
+function TaskVideo({ file }: { file: TaskAttachment }) {
+  return <Dialog.Root>
     <Dialog.Trigger type="button" className="flex items-center gap-1 text-brand" aria-label={'播放 ' + file.filename}>
       <Play size={16} />播放
     </Dialog.Trigger>
@@ -107,14 +134,7 @@ function TaskVideo({ file }: { file: TaskAttachment }) {
           <Dialog.Title className="truncate">{file.filename}</Dialog.Title>
           <Dialog.Close aria-label="关闭视频" className="p-2"><X size={20} /></Dialog.Close>
         </div>
-        {video.isSuccess && video.data === null && <p role="status">正在转换为浏览器兼容格式，完成后自动播放。可关闭窗口，稍后再看。</p>}
-        {video.isPending && mode !== 'failed' && <p role="status">视频加载中…</p>}
-        {(video.isError || mode === 'failed') && <p role="alert">视频无法播放，请关闭后重试或下载查看。</p>}
-        {video.data && <video className="max-h-[80dvh] w-full bg-black" controls playsInline autoPlay
-          src={video.data} onError={event => {
-            const code = event.currentTarget.error?.code
-            setMode(mode === 'original' && (code === 3 || code === 4) ? 'convert' : 'failed')
-          }} />}
+        <VideoPlayer file={file} />
       </Dialog.Content>
     </Dialog.Portal>
   </Dialog.Root>
@@ -123,12 +143,7 @@ function TaskVideo({ file }: { file: TaskAttachment }) {
 export function FileListView({ files, remove }: { files: TaskAttachment[]; remove?: (id: string) => void }) {
   const token = useAuth(state => state.token)
   const download = useMutation({
-    async mutationFn(file: TaskAttachment) {
-      const anchor = document.createElement('a')
-      anchor.href = await mediaUrl(file.id, token)
-      anchor.download = file.filename
-      anchor.click()
-    },
+    mutationFn: (file: TaskAttachment) => downloadTaskFile(file, token),
   })
   return <>
     {files.map(file => <div key={file.id} className="task-file">

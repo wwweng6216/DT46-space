@@ -11,17 +11,20 @@ from tempfile import TemporaryDirectory
 from uuid import UUID
 
 
-def copy_files(db, source, target):
+def attachment_names(db):
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     ids = []
     if "task_files" in tables:
         ids.extend(db.execute("SELECT id FROM task_files WHERE length(content)=0"))
     if "disk_id" in {col[1] for col in db.execute("PRAGMA table_info(task_entries)")}:
         ids.extend(db.execute("SELECT disk_id FROM task_entries WHERE disk_id IS NOT NULL"))
+    return {UUID(identifier).hex for (identifier,) in ids}
+
+
+def copy_files(db, source, target):
     target.mkdir(mode=0o700)
     previous = max(target.parent.parent.glob("team_space-*.db.files"), default=None)
-    for (identifier,) in ids:
-        name = UUID(identifier).hex
+    for name in attachment_names(db):
         original = source / name
         output = target / name
         size = original.stat().st_size
@@ -37,10 +40,8 @@ def copy_files(db, source, target):
                 raise RuntimeError(f"Incomplete attachment: {name}")
 
 
-def snapshot(source: Path, directory: Path) -> None:
-    now = datetime.now(timezone.utc)
-    destination = directory / now.strftime("team_space-%Y%m%dT%H%M%S%fZ.db")
-    with TemporaryDirectory(dir=directory) as tmp:
+def write_snapshot(source: Path, destination: Path) -> None:
+    with TemporaryDirectory(dir=destination.parent) as tmp:
         staging = Path(tmp) / "snapshot.db"
         with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src:
             with closing(sqlite3.connect(staging)) as copy:
@@ -57,6 +58,25 @@ def snapshot(source: Path, directory: Path) -> None:
         staging.chmod(0o600)
         files.replace(destination.with_suffix(".db.files"))
         staging.replace(destination)
+
+
+def snapshot(source: Path, directory: Path) -> None:
+    now = datetime.now(timezone.utc)
+    destination = directory / now.strftime("team_space-%Y%m%dT%H%M%S%fZ.db")
+    originals = source.with_name(source.name + ".files")
+    for attempt in range(3):
+        try:
+            write_snapshot(source, destination)
+            break
+        except FileNotFoundError as exc:
+            # A purge can commit between SQLite backup and file copy. Start over
+            # only if the live database no longer references the missing file.
+            if attempt == 2 or not exc.filename or Path(exc.filename).parent != originals:
+                raise
+            with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as live:
+                live.execute("BEGIN")
+                if Path(exc.filename).name in attachment_names(live):
+                    raise
 
     print(f"Verified {destination}", flush=True)
     cutoff = (now - timedelta(days=30)).timestamp()

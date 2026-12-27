@@ -273,8 +273,8 @@ export function ResearchEditor({ editor, user, roster, close, onSeason }: Props)
       if (editor.kind === 'remove') onSeason(editor.project.season_id)
       if (editor.kind === 'restore') onSeason(editor.item.season_id)
       if (editor.kind === 'edit') void client.invalidateQueries({ queryKey: ['requests', user.id] })
-      if (editor.kind === 'unlink' || editor.kind === 'link' || editor.kind === 'member' || editor.kind === 'edit' || editor.kind === 'purge') {
-        for (const key of ['tasks', 'board', 'feed']) void client.invalidateQueries({ queryKey: [key, user.id] })
+      if (['unlink', 'link', 'member', 'edit', 'remove', 'restore', 'purge'].includes(editor.kind)) {
+        for (const key of ['tasks', 'board', 'feed', 'portfolio']) void client.invalidateQueries({ queryKey: [key, user.id] })
       }
       close()
     },

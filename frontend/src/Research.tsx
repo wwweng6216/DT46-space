@@ -48,7 +48,7 @@ export default function Research({ user, roster, openTask }: Props) {
   const [params, setParams] = useSearchParams()
   const [editor, edit] = useState<Editor>()
   const overview = useResearch(user.id)
-  if (overview.isError) return <p role="alert">{errorMessage(overview.error)} <button className="text-brand"
+  if (overview.isError && !overview.data) return <p role="alert">{errorMessage(overview.error)} <button className="text-brand"
     onClick={() => overview.refetch()}>重试</button></p>
   if (!overview.data) return <p role="status" className="first-task">正在加载研发项目…</p>
   const { seasons, projects } = overview.data
@@ -65,6 +65,9 @@ export default function Research({ user, roster, openTask }: Props) {
   }
   return (
     <div className="research">
+      {overview.isError && <p role="alert">刷新失败，当前显示上次加载的研发项目。
+        <button className="text-brand" disabled={overview.isFetching} onClick={() => overview.refetch()}>重试</button>
+      </p>}
       {season && <div className="board-toolbar">
         <select aria-label="赛季" value={season.id} onChange={event => showSeason(Number(event.target.value), recycling)}>
           {seasons.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
@@ -125,7 +128,7 @@ function ProjectTaskDialog({ dialog, user, roster, projectOnly, close }: {
     return <Modal title={deleting ? '删除任务？' : '归档任务？'} close={() => !busy && close()}>
       <strong className="block break-all">{task.title}</strong>
       <p className="my-4 text-sm">{deleting
-        ? '将从全队删除原任务、评论和附件，无法恢复。若只想移出当前兵种项目，请使用「解除关联」。'
+        ? '将从全队永久删除原任务、评论和全部附件（含回收站中的文件），无法恢复。若只想移出当前兵种项目，请使用「解除关联」。'
         : '归档后仍可从项目查看成果和附件。可以在任务看板的「已归档」中恢复或永久删除。'}</p>
       {error && <p role="alert">{errorMessage(error)}</p>}
       <div className="flex justify-end gap-2">

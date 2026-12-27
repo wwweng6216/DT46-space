@@ -3,7 +3,7 @@ import { Archive, CalendarDays, Flag, GripVertical } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useTaskArchive } from './tasks'
-import { api, errorMessage, useAuth } from './auth'
+import { api, errorMessage, fetchVisible, useAuth } from './auth'
 import { Modal } from './components/ui/dialog'
 import { Button } from './components/ui/button'
 import type { BoardIntent } from './TaskDetail'
@@ -89,9 +89,7 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
     queryKey: ['board', userId, taskScope],
     staleTime: 10000,
     refetchInterval: 15000,
-    queryFn: async ({ signal }) => (await api.get<Board>('/tasks/board', {
-      headers: { Authorization: 'Bearer ' + token }, signal, params: { scope: taskScope },
-    })).data,
+    queryFn: context => fetchVisible<Board>('/tasks/board', token, context, { scope: taskScope }),
   })
   const client = useQueryClient()
   const [params] = useSearchParams()
@@ -99,7 +97,7 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
   archiveParams.set('archive', '1')
   archiveParams.delete('view')
   const archive = useTaskArchive(userId)
-  const [menu, setMenu] = useState<Card>()
+  const [selection, setSelection] = useState<{ key: string; stage: Stage; version: number }>()
   const move = useMutation({
     async mutationFn(operation: Operation) {
       const { card, action } = operation
@@ -114,7 +112,7 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
       }
       if (action !== 'start') {
         const { data: task } = await api.get<Task>(path, { headers })
-        if (taskStage(task) !== card.stage || !workflowActions(task, userId).includes(action)) {
+        if (task.version !== card.version || taskStage(task) !== card.stage || !workflowActions(task, userId).includes(action)) {
           return '任务已变更，请重新确认。'
         }
         return { task, action }
@@ -136,11 +134,11 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
     },
   })
   function advance(card: Card, action: keyof typeof cues) {
-    setMenu(undefined)
+    setSelection(undefined)
     move.mutate({ card, action })
   }
   function sort(card: Card, anchor: Card, side: 'before' | 'after') {
-    setMenu(undefined)
+    setSelection(undefined)
     move.mutate({ card, action: 'sort', anchor, side })
   }
   const scope = taskGroupScope(groups, group)
@@ -160,8 +158,10 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
     const destination = anchor + Number(position.side === 'after') - Number(index < anchor)
     if (index !== destination) sort(card, items[anchor], position.side)
   })
-  const siblings = menu ? cards.filter(item => item.stage === menu.stage) : []
-  const current = menu ? siblings.findIndex(item => cardKey(item) === cardKey(menu)) : -1
+  const siblings = selection ? cards.filter(item => item.stage === selection.stage) : []
+  const current = selection ? siblings.findIndex(item =>
+    cardKey(item) === selection.key && item.version === selection.version) : -1
+  const menu = siblings[current]
   return (
     <section className="board">
       <div className="board-toolbar board-filters">
@@ -183,7 +183,10 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
         </div>
       )}
       <div ref={ghost} className="board-ghost" aria-hidden hidden={!drag}>{drag?.card.title}</div>
-      {menu && <Modal title="移动任务" close={() => setMenu(undefined)}>
+      {selection && !menu && <Modal title="移动任务" close={() => setSelection(undefined)}>
+        <p role="alert">任务已变更或已移出当前看板，请重新选择。</p>
+      </Modal>}
+      {menu && <Modal title="移动任务" close={() => setSelection(undefined)}>
         <strong className="block break-all">{menu.title}</strong>
         <div className="mt-4 grid gap-3">
           <p className="text-sm">列内顺序仅对自己生效</p>
@@ -249,7 +252,7 @@ export function TaskBoard({ scopePicker, userId, taskScope, groups, group, selec
                           }
                         }}>
                         <button className="board-grip" title="拖动排序，或点击移动任务" aria-label={'移动任务 ' + card.title}
-                          disabled={move.isPending} onClick={() => setMenu(card)}>
+                          disabled={move.isPending} onClick={() => setSelection({ key, stage: card.stage, version: card.version })}>
                           <GripVertical size={17} />
                         </button>
                         <button className="board-open" disabled={busy} onClick={() => open(card.owner_id, card.id)}>

@@ -14,7 +14,7 @@ from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 from pypdf import PdfReader
 from pypdf.errors import DependencyError, PyPdfError
-from sqlalchemy import ForeignKey, delete, select, update
+from sqlalchemy import ForeignKey, delete, func, literal_column, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
@@ -76,13 +76,40 @@ def timestamp(value):
         return datetime.fromtimestamp(value, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def visible(user):
+def expense_query(user, *, write: bool):
     query = select(Expense, Expense.invoice.is_not(None), Expense.payment.is_not(None), Expense.purchase.is_not(None)).where(
         Expense.tenant_key == user.tenant_key,
     )
-    if not grants(user).finance:
+    # 管理员有全队只读权限。修改他人的单据、识别和补填发票仍需财务授权。
+    if not grants(user).finance and (write or user.role != "captain"):
         query = query.where(Expense.applicant_id == user.id)
     return query.order_by(Expense.created_at.desc())
+
+
+def expense_member(db, user):
+    return user.active and db.get(DirectoryMember, user.id) is not None
+
+
+def evidence_metadata(db, user):
+    if not expense_member(db, user):
+        return
+    query = expense_query(user, write=False).with_only_columns(
+        Expense.id, Expense.title, Expense.group, Expense.status, Expense.applicant_id, User.name,
+        Expense.version, Expense.created_at,
+        literal_column("expenses.rowid").label("row_id"), func.length(Expense.invoice).label("invoice"),
+        func.length(Expense.payment).label("payment"), func.length(Expense.purchase).label("purchase"),
+    ).join(User, User.id == Expense.applicant_id).order_by(None)
+    connection = db.connection().connection.driver_connection
+    for row in db.execute(query):
+        if row.invoice:
+            # SQLite 的 substr(BLOB) 会加载整份发票。只读取文件头以兼容旧版 JPEG。
+            with connection.blobopen("expenses", "invoice", row.row_id, readonly=True) as blob:
+                ext = "pdf" if blob.read(5) == b"%PDF-" else "jpg"
+            yield row, "invoice", "发票", ext, row.invoice
+        if row.payment:
+            yield row, "payment", "付款截图", "jpg", row.payment
+        if row.purchase:
+            yield row, "purchase", "订单截图", "jpg", row.purchase
 
 
 def describe(item, invoice, payment, purchase, fields=None):
@@ -99,7 +126,8 @@ def describe(item, invoice, payment, purchase, fields=None):
 
 def reports(db, user, ids=None):
     # 一次查询读取同一版本的单据和发票字段，不加载附件原件。
-    query = visible(user).add_columns(InvoiceRecord).outerjoin(InvoiceRecord, InvoiceRecord.expense_id == Expense.id)
+    query = expense_query(user, write=False).add_columns(InvoiceRecord).outerjoin(
+        InvoiceRecord, InvoiceRecord.expense_id == Expense.id)
     if ids is not None:
         query = query.where(Expense.id.in_(ids))
     for item, invoice, payment, purchase, record in db.execute(query):
@@ -313,7 +341,7 @@ def expense_router(session, current_user, notifications_enabled):
     router = APIRouter(prefix="/api/expenses")
 
     def member(user: User = Depends(current_user), db: Session = Depends(session)):
-        if not user.active or not db.get(DirectoryMember, user.id):
+        if not expense_member(db, user):
             raise HTTPException(403, "请联系管理员同步战队成员")
         return user
 
@@ -368,7 +396,7 @@ def expense_router(session, current_user, notifications_enabled):
     def evidence(expense_id: UUID, kind: Literal["invoice", "payment", "purchase"],
                  version: int | None = None,
                  user: User = Depends(member), db: Session = Depends(session)):
-        query = visible(user).with_only_columns(Expense.version, getattr(Expense, kind))
+        query = expense_query(user, write=False).with_only_columns(Expense.version, getattr(Expense, kind))
         row = db.execute(query.where(Expense.id == expense_id)).one_or_none()
         if not row or not row[1]:
             raise HTTPException(404, "凭证不存在或无权查看")
@@ -430,7 +458,7 @@ def expense_router(session, current_user, notifications_enabled):
         title = title.strip()
         if not title or any(ord(char) < 32 for char in title):
             raise HTTPException(422, "请填写报销用途")
-        row = db.execute(visible(user).where(Expense.id == expense_id)).one_or_none()
+        row = db.execute(expense_query(user, write=True).where(Expense.id == expense_id)).one_or_none()
         if not row or (resubmit and row[0].applicant_id != user.id):
             raise HTTPException(404, "报销单不存在")
         item, has_invoice, has_payment, has_purchase = row
@@ -474,7 +502,7 @@ def expense_router(session, current_user, notifications_enabled):
     @router.delete("/{expense_id}", status_code=204)
     def remove(expense_id: UUID, version: Annotated[int, Query(ge=1)],
                user: User = Depends(member), db: Session = Depends(session)):
-        item = db.scalar(visible(user).where(Expense.id == expense_id, Expense.applicant_id == user.id))
+        item = db.scalar(expense_query(user, write=True).where(Expense.id == expense_id, Expense.applicant_id == user.id))
         if not item:
             raise HTTPException(404, "报销单不存在")
         check_version(item.version, version)
@@ -495,7 +523,7 @@ def expense_router(session, current_user, notifications_enabled):
     @router.post("/{expense_id}/recognize")
     def recognize(expense_id: UUID, version: Annotated[int, Query(ge=1)],
                   user: User = Depends(member), db: Session = Depends(session)):
-        row = db.execute(visible(user).where(Expense.id == expense_id)).one_or_none()
+        row = db.execute(expense_query(user, write=True).where(Expense.id == expense_id)).one_or_none()
         if not row:
             raise HTTPException(404, "报销单不存在")
         item, invoice, payment, purchase = row
@@ -516,7 +544,7 @@ def expense_router(session, current_user, notifications_enabled):
 
     @router.post("/{expense_id}")
     def decide(expense_id: UUID, body: Decision, user: User = Depends(finance), db: Session = Depends(session)):
-        row = db.execute(visible(user).where(Expense.id == expense_id)).one_or_none()
+        row = db.execute(expense_query(user, write=True).where(Expense.id == expense_id)).one_or_none()
         if not row:
             raise HTTPException(404, "报销单不存在")
         item, invoice, payment, purchase = row
@@ -557,7 +585,7 @@ def expense_router(session, current_user, notifications_enabled):
     @router.put("/{expense_id}/invoice")
     def invoice_fields(expense_id: UUID, body: InvoiceEdit, user: User = Depends(member),
                        db: Session = Depends(session)):
-        row = db.execute(visible(user).where(Expense.id == expense_id)).one_or_none()
+        row = db.execute(expense_query(user, write=True).where(Expense.id == expense_id)).one_or_none()
         if not row:
             raise HTTPException(404, "报销单不存在")
         item, invoice, payment, purchase = row

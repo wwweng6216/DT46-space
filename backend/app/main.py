@@ -18,7 +18,8 @@ from app.modules.collaboration import collaboration_router, link_previous_entrie
 from app.modules.daily import daily_router
 from app.modules.expenses import expense_router
 from app.modules.field import field_router
-from app.modules.inbox import ActivityDetail, inbox_router, record_task_changes
+from app.modules.file_library import file_library_router
+from app.modules.inbox import ActivityDetail, feed_indexes, inbox_router, record_task_changes
 from app.modules.planning import planning_router
 from app.modules.portfolio import portfolio_router
 from app.modules.reports import report_router
@@ -102,6 +103,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 needs_links = not inspect(connection).has_table(ActivityDetail.__tablename__)
                 needs_scopes = not inspect(connection).has_table(TaskScope.__tablename__)
                 Base.metadata.create_all(connection)
+                # create_all 只给新表建索引，已有库也需要补齐动态和未读索引。
+                for index in feed_indexes:
+                    index.create(connection, checkfirst=True)
                 if "disk_id" not in {col["name"] for col in inspect(connection).get_columns("task_entries")}:
                     connection.exec_driver_sql("ALTER TABLE task_entries ADD COLUMN disk_id CHAR(32)")
                 if "revision" not in {col["name"] for col in inspect(connection).get_columns("task_entries")}:
@@ -261,6 +265,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(report_router(session, current_user))
     app.include_router(request_router(session, current_user))
     app.include_router(expense_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED))
+    app.include_router(file_library_router(session, current_user))
     app.include_router(research_router(session, current_user, settings.FEISHU_NOTIFICATIONS_ENABLED))
     app.include_router(field_router(session, current_user))
     app.include_router(planning_router(session, current_user))

@@ -87,6 +87,32 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(self.client.put(path, headers=self.headers[5], json=move).status_code, 409)
         self.assertEqual(cards(5), [second, first])
 
+    def test_board_revalidation_checks_access_scope_and_personal_order(self):
+        for actor in (1, 4):
+            self.client.post("/api/tasks", headers=self.headers[actor], json=self.task).raise_for_status()
+        path = "/api/tasks/board"
+        team = path + "?scope=team"
+        first = self.client.get(team, headers=self.headers[5]).raise_for_status()
+        self.assertEqual(first.headers["vary"], "Authorization")
+        self.assertEqual(first.headers["cache-control"], "private, no-cache")
+        tag = first.headers["etag"]
+        check = {"If-None-Match": tag}
+        headers = {**self.headers[5], **check}
+        unchanged = self.client.get(team, headers=headers)
+        self.assertEqual((unchanged.status_code, unchanged.content), (304, b""))
+        self.assertEqual(unchanged.headers["etag"], tag)
+        self.assertEqual(self.client.get(team, headers=check).status_code, 401)
+        self.assertEqual(self.client.get(team, headers={**self.headers[1], **check}).status_code, 200)
+        self.assertEqual(self.client.get(path + "?scope=initiated", headers=headers).json()["cards"], [])
+
+        anchor, moved = first.json()["cards"]
+        order = dict(owner_id=moved["owner_id"], id=moved["id"], anchor_owner_id=anchor["owner_id"],
+                     anchor_id=anchor["id"], stage="todo", side="before")
+        self.client.put(path + "/order", headers=self.headers[5], json=order).raise_for_status()
+        changed = self.client.get(team, headers=headers)
+        self.assertNotEqual(changed.headers["etag"], tag)
+        self.assertEqual(changed.json()["cards"], [moved, anchor])
+
     def test_daily_pin_handoff_and_quick_delivery(self):
         def today(actor):
             response = self.client.get("/api/tasks/today", headers=self.headers[actor])
@@ -112,14 +138,59 @@ class RequestTests(unittest.TestCase):
             self.client.post(path + "/entries", data=submit, headers=self.headers[4]).raise_for_status()
         self.assertEqual(today(4)["items"], [])
         self.assertEqual(today(4)["waiting"], 1)
-        self.assertEqual(today(0)["review"], 1)
+        reviewer = today(0)
+        self.assertEqual(reviewer["review"], 1)
+        self.assertEqual([item["id"] for item in reviewer["review_items"]], [task["id"]])
+        self.assertEqual(today(6)["review_items"], [])
         self.client.post(path + "/entries", headers=self.headers[0], data=dict(
             kind="return", version=2, request_id=str(uuid4()), text="补测")).raise_for_status()
-        self.assertEqual(today(4)["items"][0]["return_reason"], "补测")
+        self.client.post(path + "/entries", headers=self.headers[4], data=dict(
+            kind="comment", version=3, request_id=str(uuid4()), text="收到")).raise_for_status()
+        summary = today(4)
+        self.assertEqual(summary["items"][0]["return_reason"], "补测")
+        self.assertEqual(summary["returned"], 1)
+        self.assertEqual(today(0)["returned"], 0)
+        self.assertEqual(self.client.get("/api/tasks/page", headers=self.headers[4]).json()["items"],
+                         summary["items"])
+        returned = "/api/tasks/page?status=returned"
+        page = self.client.get(returned + "&group=电控&q=联调", headers=self.headers[4]).raise_for_status().json()
+        self.assertEqual(page["items"], summary["items"])
+        for actor, query in ((0, "&scope=team"), (4, "&q=未匹配"), (4, "&group=机械")):
+            self.assertEqual(self.client.get(returned + query, headers=self.headers[actor]).json()["items"], [])
         self.client.post(path + "/entries", headers=self.headers[4], data=dict(
             kind="submit", version=3, request_id=str(uuid4())), files={"file": ("result.txt", b"ok")}).raise_for_status()
         self.assertEqual(today(4)["waiting"], 1)
+        self.assertEqual(today(4)["returned"], 0)
+        self.assertEqual(self.client.get(returned, headers=self.headers[4]).json()["items"], [])
         self.assertEqual(today(6)["items"], [])
+
+    def test_daily_review_and_rework_counts_include_tasks_beyond_first_page(self):
+        task_ids = []
+        for i in range(6):
+            task = dict(self.task, id=str(uuid4()), title=f"联调 {i}", due=f"2027-01-0{i + 1}")
+            self.client.post("/api/tasks", headers=self.headers[1], json=task).raise_for_status()
+            self.entry(4, dict(task_id=task["id"], task_version=1), "submit")
+            task_ids.append(task["id"])
+
+        def today(actor):
+            return self.client.get("/api/tasks/today?limit=1", headers=self.headers[actor]).raise_for_status().json()
+
+        self.assertEqual(today(1)["review"], 6)
+        self.assertEqual([item["id"] for item in today(1)["review_items"]], task_ids[:5])
+        for task_id in task_ids[:2]:
+            self.entry(1, dict(task_id=task_id, task_version=2), "return")
+        self.client.put(f"/api/tasks/{self.ids[1]}/{task_ids[1]}/pin", headers=self.headers[4],
+                        json={"pinned": True}).raise_for_status()
+        summary = today(4)
+        self.assertEqual(summary["returned"], 2)
+        self.assertTrue(summary["more"])
+        self.assertEqual([item["id"] for item in summary["items"]], [task_ids[1]])
+        self.assertEqual(today(5)["returned"], 0)
+        page = "/api/tasks/page?status=returned&limit=1"
+        first = self.client.get(page, headers=self.headers[4]).json()
+        second = self.client.get(page + f"&before={first['next']}", headers=self.headers[4]).json()
+        self.assertEqual([item["id"] for item in first["items"] + second["items"]], task_ids[1::-1])
+        self.assertIsNone(second["next"])
 
     def test_daily_priority_history_and_search(self):
         headers = self.headers[4]

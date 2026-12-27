@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { api, useAuth } from './auth'
+import { fetchVisible, useAuth } from './auth'
 import type { Project } from './Research'
 
 export type TrashedProject = Pick<Project, 'id' | 'name' | 'season_id' | 'version'> & { deleted_at: number }
@@ -12,8 +12,6 @@ export function useResearch(userId: number, refresh = true) {
     gcTime: 60000,
     staleTime: 15000,
     refetchInterval: refresh ? 60000 : false,
-    queryFn: async ({ signal }) => (await api.get<Overview>('/research', {
-      signal, headers: { Authorization: 'Bearer ' + token },
-    })).data,
+    queryFn: context => fetchVisible<Overview>('/research', token, context),
   })
 }

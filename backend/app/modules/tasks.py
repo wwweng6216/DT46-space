@@ -10,7 +10,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, Session, aliased, mapped_column
 
 from app.core.database import Base
-from app.modules.task_files import FileView, TaskFile, attach_files
+from app.modules.task_files import FileView, TaskFile, active_file, attach_files, commit_files, source_disk_ids
 from app.modules.users.access import department_map, group_leaders, member_in_group, scope_ids
 from app.modules.users.models import Department, DepartmentMember, DirectoryMember, User, group_names
 
@@ -256,6 +256,10 @@ def can_manage(db, user, task, *, project_access=True):
         Assignment.task_sequence == task.sequence)) is not None
 
 
+def schedule_only(dispatched, managed, reviewer, assignee_id, user_id):
+    return bool(dispatched and managed and not reviewer and assignee_id != user_id)
+
+
 def is_executor(db, user, sequence):
     return db.get(Executor, (sequence, user.id)) is not None
 
@@ -326,7 +330,7 @@ def task_views(db, user, sequence=None, *, sequences=None, include_managed=False
         view.can_review = reviewer
         view.can_manage = reviewer or target_id == user.id or managed
         view.project_dispatched = dispatched or None
-        view.schedule_only = bool(dispatched and managed and not reviewer and target_id != user.id) or None
+        view.schedule_only = schedule_only(dispatched, managed, reviewer, target_id, user.id) or None
         view.stage = task_stage(task, progress)
         view.request_id = request_id
         view.assignee_id = target_id or task.owner_id
@@ -343,7 +347,7 @@ def task_views(db, user, sequence=None, *, sequences=None, include_managed=False
     for sub in db.scalars(select(Subtask).where(Subtask.task_sequence.in_(views)).order_by(Subtask.position)):
         views[sub.task_sequence].subtasks.append(SubtaskFields.model_validate(sub))
     files = select(TaskFile.task_sequence, TaskFile.id, TaskFile.filename).where(
-        TaskFile.task_sequence.in_(views), TaskFile.entry_id.is_(None)).order_by(TaskFile.position)
+        active_file(), TaskFile.task_sequence.in_(views), TaskFile.entry_id.is_(None)).order_by(TaskFile.position)
     for seq, file_id, name in db.execute(files):
         views[seq].attachments.append(FileView(id=file_id, filename=name))
         views[seq].attachment_ids.append(file_id)
@@ -513,7 +517,7 @@ def dispatch_project_task(db, user, project_id, body: NewTask, notifications_ena
 
 def task_router(session, current_user, notifications_enabled, record_changes):
     router = APIRouter(prefix="/api/tasks")
-    conflict = "任务已在其他页面修改，请刷新任务列表后重试。"
+    conflict = "任务已在其他页面修改，请更新任务后重试。"
 
     def finish(db, user, sequence, before=None, previous=None, changed=None):
         view, = visible_tasks(db, user, sequence)
@@ -687,7 +691,8 @@ def task_router(session, current_user, notifications_enabled, record_changes):
         if before.done and previous.archived_at is None:
             raise HTTPException(409, "已完成任务请先归档，再从归档区永久删除。")
         record_changes(db, user, before, None)
+        removed = source_disk_ids(db, before.sequence)
         db.execute(delete(Task).where(Task.sequence == before.sequence))
-        db.commit()
+        commit_files(db, removed=removed)
 
     return router

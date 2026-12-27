@@ -1,9 +1,10 @@
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Path, Query, UploadFile
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Form, HTTPException, Path, Query, Request, Response, UploadFile
+from pydantic import BaseModel, Field, TypeAdapter
 from sqlalchemy import ForeignKey, case, func, insert, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Mapped, Session, aliased, mapped_column
@@ -13,7 +14,7 @@ from app.core.database import Base
 from app.modules.inbox import Activity, ActivityDetail, ActivityTrash, record_task_changes, remove_comment_activity
 from app.modules.task_files import (
     FileView, TaskFile, attach_files, download_response, files_for, task_file_router,
-    attachment_name, disk_response, same_attachment, save_file,
+    active_file, attachment_name, commit_files, disk_response, same_attachment, source_disk_ids, trash_entry_file,
 )
 from app.modules.tasks import (
     Executor, MemberId, Subtask, TaskFilter, review_condition, all_complete, can_review, is_executor,
@@ -99,41 +100,47 @@ def reorder_board(db, user, move):
     db.commit()
 
 
+board_json = TypeAdapter(dict[str, list[dict]])
+
+
 def board_data(db, user, scope):
     from app.modules.tasks import Subtask
 
     target = aliased(User)
-    counts = (select(Subtask.task_sequence, func.count().label("total"),
-                     func.count().filter(Subtask.done).label("completed"))
-              .group_by(Subtask.task_sequence).subquery())
+    subtasks = (select(Subtask.task_sequence, func.count().label("total"),
+                       func.count().filter(Subtask.done).label("completed"))
+                .group_by(Subtask.task_sequence).subquery())
     query = (ordered_tasks(db, user, Task.id, Task.owner_id, Task.title, Task.group, Task.priority, Task.due,
                             Task.done, Task.version, target.id.label("assignee_id"),
                             func.coalesce(func.nullif(target.name, ""), User.name).label("responsible"),
                             Task.sequence.in_(managed_sequences(db, user)).label("managed"),
-                            counts.c.total, counts.c.completed, review_condition(db, user).label("reviewer"),
+                            subtasks.c.total, subtasks.c.completed, review_condition(db, user).label("reviewer"),
                             Task.sequence.in_(select(Executor.task_sequence).filter_by(user_id=user.id)).label("executor"),
                             scope=scope)
              .outerjoin(target, target.id == Assignment.assignee_id)
-             .outerjoin(counts, counts.c.task_sequence == Task.sequence))
+             .outerjoin(subtasks, subtasks.c.task_sequence == Task.sequence))
     today = datetime.now(timezone(timedelta(hours=8))).date()
     summary = {}
     cards = []
-    for task in db.execute(query):
-        overdue = not task.done and task.due < today
-        if task.managed:
-            group = summary.setdefault(task.group, dict(group=task.group, total=0, done=0, review=0, overdue=0))
-            group["total"] += 1
-            group["done"] += task.done
-            group["review"] += task.stage == "review"
-            group["overdue"] += overdue
+    user_id = user.id
+    for row in db.connection().execute(query):
+        (task_id, owner_id, title, group, priority, due, done, version, assignee_id,
+         responsible, managed, total, completed, reviewer, executor, stage) = row
+        overdue = not done and due < today
+        if managed:
+            counts = summary.setdefault(group, dict(group=group, total=0, done=0, review=0, overdue=0))
+            counts["total"] += 1
+            counts["done"] += done
+            counts["review"] += stage == "review"
+            counts["overdue"] += overdue
         cards.append(dict(
-            id=task.id, owner_id=task.owner_id, assignee_id=task.assignee_id, managed=task.managed,
-            participant=user.id in (task.owner_id, task.assignee_id) or task.executor, shared=True,
-            version=task.version, can_review=task.reviewer, can_manage=task.reviewer or task.assignee_id == user.id,
-            can_start=task.executor or task.assignee_id == user.id,
-            title=task.title, group=task.group, priority=task.priority, due=task.due,
-            stage=task.stage, overdue=overdue, responsible=task.responsible,
-            assigned=True, total=task.total or 0, completed=task.completed or 0,
+            id=task_id, owner_id=owner_id, assignee_id=assignee_id, managed=managed,
+            participant=user_id in (owner_id, assignee_id) or executor, shared=True,
+            version=version, can_review=reviewer, can_manage=reviewer or assignee_id == user_id,
+            can_start=executor or assignee_id == user_id,
+            title=title, group=group, priority=priority, due=due,
+            stage=stage, overdue=overdue, responsible=responsible,
+            assigned=True, total=total or 0, completed=completed or 0,
         ))
     result = {"cards": cards}
     if user.role in ("captain", "leader"):
@@ -233,7 +240,7 @@ def post_entry(db: Session, user: User, owner_id: int, task_id: UUID, *, kind: A
         return visible_tasks(db, user, before.sequence)[0]
     task = db.get(Task, before.sequence)
     if version != task.version:
-        raise HTTPException(409, "任务已变更，请重新打开后再提交。")
+        raise HTTPException(409, "任务已变更，请核对最新内容后再提交。")
     if db.scalar(select(TaskArchive.id).filter_by(task_sequence=before.sequence)):
         raise HTTPException(409, "任务已归档，请先恢复。")
     progress = db.get(TaskProgress, task.sequence)
@@ -249,8 +256,6 @@ def post_entry(db: Session, user: User, owner_id: int, task_id: UUID, *, kind: A
         if stage in ("review", "done"):
             cancel_notices(db, task.sequence)
     disk_id = uuid4() if file else None
-    if file:
-        save_file(db, file, disk_id)
     db.add(TaskEntry(id=request_id, task_sequence=task.sequence, author_id=user.id,
                      assignee_id=before.assignee_id, kind=kind, text=text, filename=filename, disk_id=disk_id))
     if attachment_ids:
@@ -260,7 +265,7 @@ def post_entry(db: Session, user: User, owner_id: int, task_id: UUID, *, kind: A
     record_task_changes(db, user, before, after, action=action, entry_id=request_id,
                         mention_ids=mention_ids if kind == "comment" else None)
     result = visible_tasks(db, user, task.sequence)[0]
-    db.commit()
+    commit_files(db, upload=(file, disk_id) if file else None)
     return result
 
 
@@ -290,10 +295,17 @@ def collaboration_router(session, current_user):
 
     router.include_router(task_file_router(session, current_user, entries_for))
 
-    @router.get("/board")
-    def board(scope: TaskFilter = "related", user: User = Depends(current_user),
-              db: Session = Depends(session)) -> dict[str, list[dict]]:
-        return board_data(db, user, scope)
+    @router.get("/board", response_model=dict[str, list[dict]])
+    def board(request: Request, scope: TaskFilter = "related", user: User = Depends(current_user),
+              db: Session = Depends(session)):
+        # 以当前账号实际可见的内容校验，顺序、权限、成员改名和跨日逾期都会改变结果。
+        body = board_json.dump_json(board_data(db, user, scope))
+        tag = '"' + sha256(body).hexdigest() + '"'
+        headers = {"Cache-Control": "private, no-cache", "Vary": "Authorization", "ETag": "W/" + tag}
+        validators = request.headers.get("if-none-match", "").split(",")
+        if any(value.strip().removeprefix("W/") in (tag, "*") for value in validators):
+            return Response(status_code=304, headers=headers)
+        return Response(body, media_type="application/json", headers=headers)
 
     @router.put("/board/order", status_code=204)
     def reorder(move: BoardMove, user: User = Depends(current_user), db: Session = Depends(session)):
@@ -304,7 +316,7 @@ def collaboration_router(session, current_user):
         entries = {}
         query = (entries_for(db, user, owner_id, task_id)
                  .add_columns(TaskFile.id, TaskFile.filename)
-                 .outerjoin(TaskFile, TaskFile.entry_id == TaskEntry.id)
+                 .outerjoin(TaskFile, (TaskFile.entry_id == TaskEntry.id) & active_file())
                  .order_by(TaskEntry.created_at, TaskEntry.id, TaskFile.position))
         for item, name, file_id, filename in db.execute(query):
             if item.id not in entries:
@@ -319,8 +331,8 @@ def collaboration_router(session, current_user):
     def edit_comment(owner_id: OwnerId, task_id: UUID, entry_id: UUID, body: CommentEdit,
                      user: User = Depends(current_user), db: Session = Depends(session)):
         entry = own_comment(db, user, owner_id, task_id, entry_id, body.revision)
-        if body.remove_file:
-            entry.filename = entry.content = entry.disk_id = None
+        if body.remove_file and entry.filename:
+            trash_entry_file(db, user, entry)
         entry.text = body.text.strip()
         if not (entry.text or entry.filename or body.attachment_ids):
             raise HTTPException(422, "请填写评论或添加附件。")
@@ -332,9 +344,10 @@ def collaboration_router(session, current_user):
     def delete_comment(owner_id: OwnerId, task_id: UUID, entry_id: UUID, revision: Annotated[int, Query(ge=1)],
                        user: User = Depends(current_user), db: Session = Depends(session)):
         entry = own_comment(db, user, owner_id, task_id, entry_id, revision)
+        removed = source_disk_ids(db, entry.task_sequence, entry.id)
         remove_comment_activity(db, entry.id)
         db.delete(entry)
-        db.commit()
+        commit_files(db, removed=removed)
 
     @router.get("/{owner_id}/{task_id}/entries/{entry_id}/file")
     def download(owner_id: OwnerId, task_id: UUID, entry_id: UUID,

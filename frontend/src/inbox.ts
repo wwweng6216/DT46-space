@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { infiniteQueryOptions, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef } from 'react'
 import { api, useAuth } from './auth'
 import type { Activity, Task } from './workspace'
@@ -8,12 +8,12 @@ type ReadRequest = { id: string } | { through: string }
 
 export type ActivityAction = 'thread' | 'remove' | 'restore' | 'purge'
 
-export function useActivityPages(userId: number, preview: boolean, source: string, enabled = true) {
-  const token = useAuth((state) => state.token)
+export const homeFeed = '/activity?limit=5'
+
+export function activityOptions(userId: number, token: string | null, source: string) {
   const headers = { Authorization: 'Bearer ' + token }
-  return useInfiniteQuery({
+  return infiniteQueryOptions({
     queryKey: ['feed', userId, source],
-    enabled: enabled && !preview && !!token,
     initialPageParam: undefined as string | undefined,
     staleTime: 10000,
     refetchInterval: 15000,
@@ -23,12 +23,21 @@ export function useActivityPages(userId: number, preview: boolean, source: strin
   })
 }
 
-export function useInbox(userId: number, preview: boolean, inbox: boolean, trash: boolean, showFeed: boolean) {
+export function useActivityPages(userId: number, preview: boolean, source: string, enabled = true) {
+  const token = useAuth((state) => state.token)
+  return useInfiniteQuery({ ...activityOptions(userId, token, source), enabled: enabled && !preview && !!token })
+}
+
+type FeedView = 'inbox' | 'trash' | 'home' | 'activity' | 'summary'
+
+export function useInbox(userId: number, preview: boolean, view: FeedView) {
   const token = useAuth((state) => state.token)
   const client = useQueryClient()
   const headers = { Authorization: 'Bearer ' + token }
   const key = ['feed', userId]
-  const source = inbox ? '/inbox' : trash ? '/activity/trash' : '/activity'
+  const showFeed = view !== 'summary'
+  const trash = view === 'trash'
+  const source = view === 'inbox' ? '/inbox' : trash ? '/activity/trash' : view === 'home' ? homeFeed : '/activity'
   const feed = useActivityPages(userId, preview, source, showFeed)
   const summary = useQuery({
     queryKey: [...key, 'summary'],

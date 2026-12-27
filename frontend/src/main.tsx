@@ -9,6 +9,8 @@ import './style.css'
 import { appId, cardTarget, errorMessage, exchangeCode, getProfile, pendingTask, previewAvailable, signIn, taskDestination, useAuth } from './auth'
 import { Button } from './components/ui/button'
 import { Workspace } from './Workspace'
+import { initialDailyLimit, todayOptions } from './tasks'
+import { activityOptions, homeFeed } from './inbox'
 import { ThemePicker } from './ThemePicker'
 
 const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 60000 } } })
@@ -126,6 +128,7 @@ function Home() {
     client.clear()
     navigate(login, { replace: true })
   }
+  if (preview && pathname === '/files') return <Navigate to="/" replace />
   if (preview)
     return (
       <Workspace
@@ -164,7 +167,13 @@ function accessKey(user: Awaited<ReturnType<typeof getProfile>>) {
 
 const session = useAuth.getState().token
 if (session && !location.pathname.startsWith('/login')) {
-  void client.prefetchQuery(profileOptions(session))
+  void client.fetchQuery(profileOptions(session)).then(user => {
+    if (location.pathname !== '/' || useAuth.getState().token !== session) return
+    void client.prefetchQuery(todayOptions(user.id, session, initialDailyLimit))
+    void client.prefetchInfiniteQuery(activityOptions(user.id, session, homeFeed))
+  }, () => {
+    // Home 显示登录失效或网络错误，并提供重试入口。
+  })
 }
 
 createRoot(document.getElementById('root')!).render(

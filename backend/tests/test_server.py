@@ -473,6 +473,28 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(archived[0]["action"], "删除了任务")
             self.assertFalse(any(row["linked"] for row in archived))
 
+    def test_activity_pagination_with_long_threads_and_legacy_snapshots(self):
+        with self.client() as client, closing(sqlite3.connect(self.db)) as db:
+            user = self.auth(client)
+            client.post("/api/tasks", headers=user, json=self.task).raise_for_status()
+            # 已删除任务的两条旧记录，一条独立快照，再接同一任务的大量更新。
+            db.executemany("""INSERT INTO activity_logs
+                (id, tenant_key, actor_id, owner_id, task_sequence, action, title, "group",
+                 shared_completion, created_at) VALUES (?, 'school', 1, 1, ?, '更新', '联调', '算法组', 0, 1)""",
+                [(2, None), (3, None), (4, None)] + [(i, 1) for i in range(5, 605)])
+            db.execute("INSERT INTO activity_details (activity_id, archived_as) VALUES (2, 3), (3, 3)")
+            db.commit()
+            page = client.get("/api/activity?limit=1", headers=user).raise_for_status().json()
+            self.assertTrue(page["has_more"])
+            latest, = page["items"]
+            self.assertEqual((latest["id"], latest["thread_id"], latest["count"]), ("604", "1", 601))
+            older = client.get("/api/activity?before=604&limit=2", headers=user).raise_for_status().json()
+            self.assertFalse(older["has_more"])
+            self.assertEqual([(row["id"], row["count"]) for row in older["items"]], [("4", 1), ("3", 2)])
+            for key, expected in ((4, ["4"]), (2, ["3", "2"])):
+                history = client.get(f"/api/activity/{key}/history", headers=user).raise_for_status().json()
+                self.assertEqual([item["id"] for item in history["items"]], expected)
+
     def test_preexisting_activity_links_only_unambiguous_comments(self):
         with self.client() as client:
             user = self.auth(client)

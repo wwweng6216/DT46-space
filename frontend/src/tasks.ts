@@ -1,10 +1,46 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { queryOptions, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import axios from 'axios'
 import { useEffect, useState } from 'react'
-import { api, useAuth, type Profile } from './auth'
-import { day, type Task } from './workspace'
+import { api, fetchVisible, useAuth, type Profile } from './auth'
+import { day, type Action, type Task, type TaskAttachment } from './workspace'
 
 type TaskChange = { task: Task; remove: boolean }
+type TaskTarget = { ownerId: number | 'legacy'; id: string }
+
+export type Entry = {
+  attachments?: TaskAttachment[]
+  id: string
+  kind: Action
+  author: string
+  mine: boolean
+  revision: number
+  time: number
+  text: string
+  filename?: string
+}
+
+export function entryOptions(userId: number, token: string | null, path: string) {
+  return queryOptions({
+    queryKey: ['entries', userId, path],
+    gcTime: 0,
+    staleTime: 0,
+    queryFn: context => fetchVisible<Entry[]>(path, token, context),
+  })
+}
+
+export function useEntryPreload(userId: number, selected?: Task, pending?: TaskTarget) {
+  const token = useAuth(state => state.token)
+  const target = selected ? { ownerId: selected.sender_id ?? userId, id: selected.id } : pending
+  const path = target && target.ownerId !== 'legacy' ? '/tasks/' + target.ownerId + '/' + target.id + '/entries' : ''
+  // 打开弹窗时与任务、编辑器并行读取。关闭后撤销请求并释放记录，轮询由详情页负责。
+  useQuery({
+    ...entryOptions(userId, token, path),
+    enabled: !!token && !!path,
+    notifyOnChangeProps: [],
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  })
+}
 
 export function useMembers(user: Profile, enabled: boolean) {
   const { token, preview } = useAuth()
@@ -36,6 +72,8 @@ export type Today = {
   stats: { todo: number; done: number; today: number; overdue: number }
   waiting: number
   review: number
+  review_items: (Pick<Task, 'id' | 'title' | 'group' | 'due'> & { owner_id: number; assignee_name: string | null })[]
+  returned: number
   following: number
   recommended: boolean
   more: boolean
@@ -73,18 +111,25 @@ export function useTaskPages(userId: number, enabled: boolean, status: string, g
   })
 }
 
+export const initialDailyLimit = 8
+
+export function todayOptions(userId: number, token: string | null, limit: number) {
+  return queryOptions({
+    queryKey: ['tasks', userId, 'today', day(), limit],
+    refetchInterval: 60000,
+    staleTime: 10000,
+    queryFn: async ({ signal }) => (await api.get<Today>('/tasks/today', {
+      headers: { Authorization: 'Bearer ' + token }, signal, params: { limit },
+    })).data,
+  })
+}
+
 export function useTasks(userId: number, home: boolean, limit: number) {
   const token = useAuth((state) => state.token)
   const client = useQueryClient()
   const queryKey = ['tasks', userId]
   const headers = { Authorization: 'Bearer ' + token }
-  const today = useQuery({
-    queryKey: [...queryKey, 'today', day(), limit],
-    enabled: home && !!token,
-    refetchInterval: 60000,
-    staleTime: 10000,
-    queryFn: async ({ signal }) => (await api.get<Today>('/tasks/today', { headers, signal, params: { limit } })).data,
-  })
+  const today = useQuery({ ...todayOptions(userId, token, limit), enabled: home && !!token })
   const pin = useMutation({
     mutationFn: async (task: Task) => {
       const path = '/tasks/' + (task.sender_id ?? userId) + '/' + task.id + '/pin'
@@ -94,7 +139,7 @@ export function useTasks(userId: number, home: boolean, limit: number) {
   })
 
   const detail = useMutation({
-    mutationFn: async ({ ownerId, id }: { ownerId: number | 'legacy'; id: string }) =>
+    mutationFn: async ({ ownerId, id }: TaskTarget) =>
       (await api.get<Task>('/tasks/' + ownerId + '/' + encodeURIComponent(id), { headers })).data,
   })
   const change = useMutation({

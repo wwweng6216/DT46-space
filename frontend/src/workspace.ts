@@ -105,11 +105,16 @@ export function day(offset = 0) {
   return new Date(Date.now() + (8 + offset * 24) * 3600000).toISOString().slice(0, 10)
 }
 
+export const eventTime = new Intl.DateTimeFormat('zh-CN', {
+  month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+})
+const monthDay = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' })
+
 export function dueLabel(date: string) {
   if (date === day()) return '今天'
   if (date === day(1)) return '明天'
   const d = new Date(date + 'T12:00:00')
-  return d.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
+  return monthDay.format(d)
 }
 
 export function filterTasks(tasks: Task[], status: string, group: string | Set<string>, today = day()) {

@@ -7,10 +7,11 @@ import { Modal } from './components/ui/dialog'
 import { day, priorities, taskStage, type Subtask, type Task } from './workspace'
 import { TaskDetail } from './TaskDetail'
 import { TaskPeople } from './TaskPeople'
-import { TaskComposer, useTaskDraft } from './TaskComposer'
+import { RemovalNotice, TaskComposer, useTaskDraft } from './TaskComposer'
 
 type EditorProps = {
   task?: Task
+  locatedEntry?: string
   directEdit?: boolean
   projectName?: string
   projectOnly?: boolean
@@ -21,6 +22,7 @@ type EditorProps = {
   save: (task: Task, remove?: boolean) => void
   busy: boolean
   error?: string
+  onTransition?: (message: string) => void
   close: () => void
 }
 
@@ -29,7 +31,8 @@ export function TaskEditor(props: EditorProps) {
   const [editing, setEditing] = useState<Task>()
   const roster = [user, ...members.filter(person => person.id !== user.id)]
   if (task?.version && !editing && !props.directEdit) {
-    return <TaskDetail task={task} userId={user.id} members={roster} close={close} edit={setEditing} />
+    return <TaskDetail task={task} userId={user.id} members={roster} close={close} edit={setEditing}
+      locatedEntry={props.locatedEntry} onTransition={props.onTransition} />
   }
   return <TaskForm {...props} task={editing ?? task} members={roster} />
 }
@@ -103,6 +106,7 @@ function TaskForm({ task, projectName, projectOnly, user, members = [], groups, 
           <section>
             <h3 className="mb-2 text-sm font-medium">任务描述</h3>
             <TaskComposer label="任务描述" placeholder="填写任务要求，可直接粘贴截图" draft={draft} disabled={busy || confirmDelete} />
+            <RemovalNotice original={task?.attachments} draft={draft} />
             {draft.text.length > 100000 && <p role="alert">描述过长，请缩短内容。</p>}
           </section>
           <section>
@@ -131,7 +135,7 @@ function TaskForm({ task, projectName, projectOnly, user, members = [], groups, 
       </fieldset>
       {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
       {task && confirmDelete ? <div className="grid gap-3 rounded-xl bg-red-50 p-3">
-        <p className="break-all text-sm text-red-900">确认删除「{task.title}」？删除后无法恢复。</p>
+        <p className="break-all text-sm text-red-900">确认删除「{task.title}」？任务、评论和全部附件（含回收站中的文件）将永久删除，无法恢复。</p>
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" disabled={busy} onClick={() => setConfirmDelete(false)}>取消</Button>
           <Button type="button" className="bg-red-600 hover:bg-red-700" disabled={busy}

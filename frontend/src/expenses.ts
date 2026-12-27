@@ -1,7 +1,8 @@
 import { useQuery } from '@tanstack/react-query'
-import { api, useAuth, type Profile } from './auth'
+import { api, fetchVisible, useAuth, type Profile } from './auth'
 
 export const statuses = { pending: '待审核', approved: '已通过', rejected: '已驳回', paid: '已打款' }
+export const evidence = { invoice: '发票', payment: '付款截图', purchase: '订单截图' }
 export type InvoiceItem = {
   name: string | null
   quantity: string | null
@@ -92,17 +93,27 @@ export function invoiceEdit(data: FormData) {
   return { ...fields, items }
 }
 
+export function expenseListKey(user: Profile) {
+  return ['expenses', user.id, user.role, !!user.finance, user.access_version] as const
+}
+
+export function applyClaimResult(rows: Claim[], item: Claim, action: 'create' | 'update' | 'delete') {
+  const current = rows.find(row => row.id === item.id)
+  if (!current) return action === 'create' ? [item, ...rows] : rows
+  if (current.version > item.version) return rows
+  if (action === 'delete') return rows.filter(row => row.id !== item.id)
+  return rows.map(row => row.id === item.id ? item : row)
+}
+
 export function useExpenses(user: Profile, enabled: boolean) {
   const token = useAuth(state => state.token)
   return useQuery({
-    queryKey: ['expenses', user.id, !!user.finance, user.access_version],
+    queryKey: expenseListKey(user),
     enabled: !!token && enabled,
     gcTime: 0,
     staleTime: 0,
     refetchInterval: 30000,
-    queryFn: async ({ signal }) => (await api.get<Claim[]>('/expenses', {
-      signal, headers: { Authorization: 'Bearer ' + token },
-    })).data,
+    queryFn: context => fetchVisible<Claim[]>('/expenses', token, context),
   })
 }
 

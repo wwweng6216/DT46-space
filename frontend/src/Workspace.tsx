@@ -14,7 +14,7 @@ import {
   CircleCheckBig,
   CircleDashed,
   ClipboardList,
-  Flag,
+  FolderOpen,
   History,
   Inbox,
   Kanban,
@@ -37,8 +37,9 @@ import {
 import { errorMessage, type Profile } from './auth'
 import { TaskBoard } from './TaskBoard'
 import type { BoardIntent } from './TaskDetail'
-import { useMembers, useTasks, useTaskPages, useTaskSearchTerm, type GroupTotal } from './tasks'
-import { PinButton, TodayPanel } from './Today'
+import { initialDailyLimit, useEntryPreload, useMembers, useTasks, useTaskPages, useTaskSearchTerm, type GroupTotal } from './tasks'
+import { followFilters, TodayPanel } from './Today'
+import { TaskRow } from './TaskRow'
 import { statuses, useExpenses } from './expenses'
 import { useActivityPages, useInbox, type ActivityAction } from './inbox'
 import { flattenGroups, taskGroupScope } from './groups'
@@ -48,13 +49,10 @@ import { Button } from './components/ui/button'
 import { Modal } from './components/ui/dialog'
 import {
   changeTask,
-  day,
-  dueLabel,
   elapsed,
+  eventTime,
   filterTasks,
   taskGroups,
-  stages,
-  taskStage,
   taskSummary,
   overview,
   previewData,
@@ -69,18 +67,20 @@ import {
 const Members = lazy(() => import('./Members'))
 const TaskArchive = lazy(() => import('./TaskArchive').then(module => ({ default: module.TaskArchive })))
 const loadEditor = () => import('./TaskEditor')
-const TaskEditor = lazy(() => loadEditor().then(module => ({ default: module.TaskEditor })))
+const LazyTaskEditor = lazy(() => loadEditor().then(module => ({ default: module.TaskEditor })))
 const TaskDetail = lazy(() => import('./TaskDetail').then(module => ({ default: module.TaskDetail })))
 const Research = lazy(() => import('./Research'))
 const Reports = lazy(() => import('./Reports'))
 const Portfolio = lazy(() => import('./Portfolio'))
 const Expenses = lazy(() => import('./Expenses'))
+const FileLibrary = lazy(() => import('./FileLibrary'))
 
 const links: [string, string, LucideIcon][] = [
   ['/', '工作台', LayoutDashboard],
   ['/tasks', '我的任务', SquareCheckBig],
   ['/board', '任务看板', Kanban],
   ['/research', '研发中心', Bot],
+  ['/files', '文件管理', FolderOpen],
   ['/expenses', '报销管理', ReceiptText],
   ['/activity', '团队动态', Activity],
   ['/inbox', '收件箱', Inbox],
@@ -92,11 +92,6 @@ const taskScopes = [
   ['related', '与我相关'], ['responsible', '我负责的'], ['executing', '我执行的'],
   ['initiated', '我发起的'], ['review', '待我验收'], ['team', '全队任务'],
 ] as const
-const followFilters = [
-  { value: 'review', label: '待我验收' },
-  { value: 'waiting', label: '等验收' },
-  { value: 'following', label: '我派出的' },
-]
 const empty: Data = { tasks: [], events: [], expenses: [] }
 const taskFilters = [
   { value: '', label: '待完成', Icon: ClipboardList, color: 'color-0' },
@@ -138,12 +133,9 @@ function EventAvatar({ event }: { event: Event }) {
 
 function EventTime({ time, compact }: { time: number; compact: boolean }) {
   const date = new Date(time)
-  const stamp = date.toLocaleString('zh-CN', {
-    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
-  })
   return (
     <time dateTime={date.toISOString()} title={date.toLocaleString('zh-CN')}>
-      {compact ? elapsed(time) : stamp}
+      {compact ? elapsed(time) : eventTime.format(date)}
     </time>
   )
 }
@@ -172,24 +164,37 @@ export function Workspace({ user, preview, logout }: Props) {
   const [clearRequest, setClearRequest] = useState<{ through: string; count: number } | null>(null)
   const [clearedCount, setClearedCount] = useState<number | null>(null)
   const [dialog, setDialog] = useState<Dialog>(null)
+  const [loadedEditor, setLoadedEditor] = useState<typeof import('./TaskEditor')>()
+  const TaskEditor = loadedEditor?.TaskEditor ?? LazyTaskEditor
+  const [locatedEntry, setLocatedEntry] = useState<string>()
   const [submission, setSubmission] = useState<{ task: Task; intent: BoardIntent }>()
+  const [notice, setNotice] = useState<string>()
+  useEffect(() => {
+    if (!notice) return
+    const timer = window.setTimeout(() => setNotice(undefined), 4000)
+    return () => window.clearTimeout(timer)
+  }, [notice])
   function submit(task: Task, intent: BoardIntent = 'submit') {
     setSubmission({ task, intent })
   }
   const [missingTask, setMissingTask] = useState(false)
   const [localData, setData] = useState(() => (preview ? loadPreview() : empty))
-  const [dailyLimit, setDailyLimit] = useState(8)
+  const [dailyLimit, setDailyLimit] = useState(initialDailyLimit)
   const legacyBoard = pathname === '/tasks' && params.get('view') === 'board'
   const board = !preview && (pathname === '/board' || legacyBoard)
   const archive = board && params.get('archive') === '1'
   const active = links.find(([path]) => path === (board ? '/board' : pathname)) ?? links[0]
   const home = active[0] === '/'
   const research = !preview && pathname === '/research'
+  const filePage = !preview && pathname === '/files'
   const researchView = params.get('view')
   const { today, pin, change, invalid, detail } = useTasks(user.id, home && !preview, dailyLimit)
   const captain = !preview && user.role === 'captain'
   const onRoster = pathname === '/members' && !preview
   const editing = dialog === 'create' || (typeof dialog === 'object' && dialog !== null && 'done' in dialog)
+  const selectedTask = editing && dialog !== 'create' && dialog.version ? dialog : undefined
+  const pending = detail.isPending ? detail.variables : undefined
+  useEntryPreload(user.id, selectedTask, pending)
   const { members, sync } = useMembers(user, onRoster || research || editing || !!submission || detail.isPending)
   const legacyRequest = pathname === '/tasks' ? params.get('request') : null
   const projectCreation = pathname === '/tasks' && params.get('create') === '1'
@@ -197,7 +202,8 @@ export function Workspace({ user, preview, logout }: Props) {
     : params.get('status') === 'review' ? 'review' : params.get('scope')
   const [taskScope] = taskScopes.find(([key]) => key === requestedScope) ?? taskScopes[0]
   function openTask(ownerId: number, id: string) {
-    void loadEditor().catch(() => {})
+    // 看板和来源链接已经并行下载编辑器，模块就绪时直接渲染，避免再次等待 Suspense。
+    if (!loadedEditor) void loadEditor().then(setLoadedEditor, () => {})
     detail.mutate({ ownerId, id }, { onSuccess: setDialog })
   }
   const expensePage = !preview && pathname === '/expenses'
@@ -210,15 +216,22 @@ export function Workspace({ user, preview, logout }: Props) {
   const requestedGroup = board || pathname === '/tasks' ? params.get('group') || '' : ''
   const selectedGroups = taskGroupScope(directory, requestedGroup)
   if (requestedGroup) selectedGroups.add(requestedGroup)
-  const filters = preview ? taskFilters : [...taskFilters, ...followFilters]
-  const filter = filters.find(item => item.value === params.get('status')) ?? taskFilters[0]
   const listing = pathname === '/tasks' && !board
-  const list = useTaskPages(user.id, listing && !preview, filter.value || 'todo', [...selectedGroups], '', taskScope)
-  const showFeed = home || inbox || pathname === '/activity' || dialog === 'search'
+  const review = taskScope === 'review' && !preview
+  const status = review ? null : params.get('status')
+  const follow = !preview && followFilters.find(item => item.value === status)
+  const filter = follow || taskFilters.find(item => item.value === status) || taskFilters[0]
+  const query = listing ? (params.get('q') ?? '').slice(0, 200) : ''
+  const settled = useTaskSearchTerm(query)
+  const searching = !preview && !!query.trim() && settled === undefined
+  const list = useTaskPages(user.id, listing && !preview && !searching, filter.value || 'todo',
+    [...selectedGroups], settled ?? '', taskScope)
+  const feedView = inbox ? 'inbox' : trash ? 'trash'
+    : pathname === '/activity' || dialog === 'search' ? 'activity' : home ? 'home' : 'summary'
   const { feed, events: remoteEvents, unread, mark, details, manage, complete, clear, completedCount } =
-    useInbox(user.id, preview, inbox, trash, showFeed)
+    useInbox(user.id, preview, feedView)
   const data = preview ? localData : {
-    tasks: listing ? list.data?.pages.flatMap(page => page.items) ?? [] : [], events: remoteEvents,
+    tasks: listing && !searching ? list.data?.pages.flatMap(page => page.items) ?? [] : [], events: remoteEvents,
     expenses: dialog !== 'search' || expenses.isError ? [] : (expenses.data ?? []).map(item => ({
       id: item.id, title: item.title, amount: item.cents / 100, status: statuses[item.status],
     })),
@@ -250,7 +263,8 @@ export function Workspace({ user, preview, logout }: Props) {
   const counts = overview(localData)
   const unreadCount = preview ? counts.unread : unread
   const scope = taskGroupScope(taskRows, group)
-  const tasks = preview ? filterTasks(data.tasks, filter.value, scope) : data.tasks
+  const tasks = preview ? filterTasks(data.tasks, filter.value, scope).filter(task =>
+    task.title.toLowerCase().includes(query.trim().toLowerCase())) : data.tasks
   let events = data.events
   if (preview) {
     if (inbox) events = data.events.filter(e => e.avatar !== 0 && !e.cleared)
@@ -305,8 +319,9 @@ export function Workspace({ user, preview, logout }: Props) {
         event.preventDefault()
         setCollapsed(value => !value)
       }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' && !event.defaultPrevented) {
         event.preventDefault()
+        if (event.repeat || document.querySelector('[role="dialog"]')) return
         setDialog((current) => current ?? 'search')
       }
     }
@@ -329,11 +344,11 @@ export function Workspace({ user, preview, logout }: Props) {
   const linkedTask = pathname === '/tasks' && params.get('task')
   const directSubmit = params.get('action') === 'submit'
   useEffect(() => {
-    if (linkedTask || !requestedGroup || group || (!preview && !list.isSuccess)) return
+    if (linkedTask || searching || !requestedGroup || group || (!preview && !list.isSuccess)) return
     const next = new URLSearchParams(params)
     next.delete('group')
     setParams(next, { replace: true })
-  }, [group, requestedGroup, linkedTask, list.isSuccess, preview, params, setParams])
+  }, [group, requestedGroup, linkedTask, list.isSuccess, searching, preview, params, setParams])
 
   const loadTask = detail.mutate
   useEffect(() => {
@@ -347,7 +362,10 @@ export function Workspace({ user, preview, logout }: Props) {
   useEffect(() => {
     if (!linkedTask || preview) return
     const [owner, id] = linkedTask.split('/')
-    navigate('/tasks', { replace: true })
+    const next = new URLSearchParams(params)
+    next.delete('task')
+    next.delete('action')
+    setParams(next, { replace: true })
     if (!/^(me|[1-9]\d*)$/.test(owner) || !/^[\da-f-]{36}$/.test(id)) {
       setMissingTask(true)
       return
@@ -359,10 +377,11 @@ export function Workspace({ user, preview, logout }: Props) {
       },
       onError: () => setMissingTask(true),
     })
-  }, [linkedTask, directSubmit, loadTask, navigate, preview, user.id])
+  }, [linkedTask, directSubmit, loadTask, params, setParams, preview, user.id])
 
   function close() {
     if (projectCreation) navigate('/tasks', { replace: true })
+    setLocatedEntry(undefined)
     change.reset()
     details.reset()
     setDialog(null)
@@ -470,12 +489,20 @@ export function Workspace({ user, preview, logout }: Props) {
     const next = new URLSearchParams(params)
     if (value) next.set(key, value)
     else next.delete(key)
+    setParams(next, { replace: key === 'q' })
+  }
+  function clearFilters() {
+    const next = new URLSearchParams(params)
+    next.delete('group')
+    next.delete('q')
+    next.delete('status')
+    if (review) next.set('scope', 'review')
     setParams(next)
   }
   function selectScope(key: string) {
     const next = new URLSearchParams(params)
     next.set('scope', key)
-    next.delete('status')
+    if (review || key === 'review' || follow) next.delete('status')
     setParams(next)
   }
   const scopePicker = preview ? null : mobile ? (
@@ -501,7 +528,7 @@ export function Workspace({ user, preview, logout }: Props) {
       </div>
       <div className="sidebar-links">
         <nav aria-label="主要导航">
-          {links.filter(([path]) => !preview || !['/members', '/research', '/board'].includes(path)).map(([path, name, Icon]) => (
+          {links.filter(([path]) => !preview || !['/members', '/research', '/board', '/files'].includes(path)).map(([path, name, Icon]) => (
             <Link
               key={path}
               to={path}
@@ -587,7 +614,7 @@ export function Workspace({ user, preview, logout }: Props) {
             <Bell size={20} />
             {unreadCount > 0 && <i />}
           </button>
-          {!research && <Button className="new-task" aria-label={newLabel} disabled={change.isPending}
+          {!research && !filePage && <Button className="new-task" aria-label={newLabel} disabled={change.isPending}
             onClick={() => expensePage ? setFilter('expense', 'new') : setDialog('create')}>
             <Plus size={18} />
             <span>{newLabel}</span>
@@ -596,8 +623,16 @@ export function Workspace({ user, preview, logout }: Props) {
         <main className="workspace">
           {storageError && <p role="alert">浏览器无法保存预览数据，刷新后更改可能丢失。</p>}
           {mark.isError && <p role="alert">标记已读失败，{errorMessage(mark.error)}</p>}
-          {detail.isError && (board || research) && <p role="alert">{errorMessage(detail.error)}</p>}
+          {detail.isError && (home || board || research || filePage) && <p role="alert">{errorMessage(detail.error)}</p>}
           {pin.isError && <p role="alert">{errorMessage(pin.error)}</p>}
+          {filePage && (
+            <Suspense fallback={<Empty text="正在加载文件…" />}>
+              <FileLibrary userId={user.id} openTask={(ownerId, id, entryId) => {
+                setLocatedEntry(entryId ?? undefined)
+                openTask(ownerId, id)
+              }} />
+            </Suspense>
+          )}
           {research && (
             <Suspense fallback={<Empty text="正在加载研发项目…" />}>
               <div className="research-nav">
@@ -659,7 +694,7 @@ export function Workspace({ user, preview, logout }: Props) {
                 {taskError && !dialog && <p role="alert">{taskError}</p>}
                 {today.isError ? <p role="alert">{errorMessage(today.error)}
                   <Button variant="ghost" onClick={() => today.refetch()}>重试</Button></p> :
-                  today.data ? <TodayPanel data={today.data} submit={submit} open={setDialog}
+                  today.data ? <TodayPanel data={today.data} submit={submit} open={setDialog} openReview={openTask}
                     toggle={pin.mutate} busy={pin.isPending || change.isPending}
                     userId={user.id}
                     expand={dailyLimit < 100 ? () => setDailyLimit(Math.min(100, dailyLimit + 20)) : undefined} /> :
@@ -687,17 +722,27 @@ export function Workspace({ user, preview, logout }: Props) {
                     </select>
                   )}
                 </div>
-                {taskScope !== 'review' && <div className="tabs">
-                  {filters.filter(item => item.value !== 'review' && (!item.value || item.value !== 'following' || filter.value === 'following')).map(({ value, label }) => (
-                    <button
-                      key={value}
-                      aria-pressed={filter.value === value}
-                      onClick={() => setFilter('status', value)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>}
+                <div className="task-tools">
+                  {!review && <div className="tabs" role="group" aria-label="任务筛选">
+                    {taskFilters.map(({ value, label }) => (
+                      <button key={value} aria-pressed={filter.value === value}
+                        onClick={() => setFilter('status', value)}>{label}</button>
+                    ))}
+                    {!preview && (taskScope === 'related' || follow) && (
+                      <select aria-label="跟进筛选" className="follow-filter" data-active={!!follow}
+                        value={follow ? follow.value : ''} onChange={event => setFilter('status', event.target.value)}>
+                        <option value="">跟进</option>
+                        {followFilters.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+                      </select>
+                    )}
+                  </div>}
+                  {listing && <div className="list-search" role="search" aria-label="搜索当前任务列表">
+                    <Search size={16} />
+                    <input type="search" aria-label="搜索任务标题" placeholder="搜索任务标题" maxLength={200}
+                      value={query} onChange={event => setFilter('q', event.target.value)} />
+                    {query && <button aria-label="清除搜索" onClick={() => setFilter('q', '')}><X size={16} /></button>}
+                  </div>}
+                </div>
                 {missingTask && <p role="alert" className="my-4 text-sm">该任务已撤回、已删除或当前账号无权查看。</p>}
                 {list.isError && (
                   <p role="alert" className="my-4 text-sm text-red-700">
@@ -706,57 +751,33 @@ export function Workspace({ user, preview, logout }: Props) {
                   </p>
                 )}
                 {!dialog && taskError && <p role="alert" className="my-4 text-sm text-red-700">{taskError}</p>}
-                {tasks.slice(0, home ? 5 : undefined).map((task) => (
-                  <div className="task" key={taskKey(task)}>
-                    {!preview && !task.done && (task.assignee_id === user.id || task.executor_ids?.includes(user.id)) && taskStage(task) !== 'review' &&
-                      <PinButton task={task} toggle={pin.mutate} busy={pin.isPending} />}
-                    {task.sender_id || task.assignee_id ? (
-                      <button className={'stage-label stage-' + taskStage(task)} onClick={() => setDialog(task)}>
-                        {stages[taskStage(task)]}
-                      </button>
-                    ) : <input
-                      aria-label={(task.done ? '重新打开任务 ' : '标记完成 ') + task.title}
-                      type="checkbox"
-                      disabled={change.isPending}
-                      checked={task.done}
-                      onChange={() => save({ ...task, done: !task.done })}
-                    />}
-                    <button className="task-main" disabled={change.isPending} onClick={() => setDialog(task)}>
-                      <span>
-                        <span className={task.done ? 'line-through text-slate-400' : ''}>{task.title}</span>
-                        {!!task.subtasks?.length && <small className="ml-2 text-brand">
-                          子任务 {task.subtasks.filter(sub => sub.done).length}/{task.subtasks.length}
-                        </small>}
-                        {task.assigned_by && <small className="block truncate text-slate-500">来自 {task.assigned_by}</small>}
-                        {task.assignee_name && <small className="block truncate text-slate-500">负责人 {task.assignee_name}</small>}
-                      </span>
-                      <span className={'tag color-' + (groups.indexOf(task.group) % 6)}>{task.group}</span>
-                      <Flag
-                        aria-label={task.priority + '优先级'}
-                        size={15}
-                        className={'flag priority-' + task.priority}
-                      />
-                      <time dateTime={task.due} title={task.due} className={!task.done && task.due < day() ? 'urgent' : ''}>
-                        <CalendarDays size={14} />
-                        {!task.done && task.due < day() && '逾期 · '}
-                        {dueLabel(task.due)}
-                      </time>
-                    </button>
-                  </div>
+                {tasks.slice(0, home ? 5 : undefined).map(task => (
+                  <TaskRow key={taskKey(task)} task={task} userId={user.id} busy={change.isPending}
+                    open={setDialog} save={save} toggle={preview ? undefined : pin.mutate} pinning={pin.isPending}
+                    submit={submit} />
                 ))}
-                {list.hasNextPage && !preview && <Button className="w-full" variant="ghost"
+                {list.hasNextPage && !preview && !searching && <Button className="w-full" variant="ghost"
                   disabled={list.isFetching} onClick={() => list.fetchNextPage()}>加载更多任务</Button>}
-                {!tasks.length && !list.isError && (
-                  !list.isLoading && !data.tasks.length && !filter.value && !group && taskScope === 'related' ? (
+                {!tasks.length && (searching || list.isLoading) && <p role="status" className="task-empty">正在加载任务…</p>}
+                {!tasks.length && !searching && !list.isLoading && !list.isError && (
+                  query.trim() || group || filter.value ? (
+                    <div className="task-empty" role="status">
+                      <p>{query.trim() || group ? '没有符合筛选条件的任务' :
+                        follow ? follow.empty : '暂无' + filter.label + '任务'}</p>
+                      {!query.trim() && !group && filter.value === 'returned' ?
+                        <button onClick={() => setFilter('status', 'waiting')}>查看等待验收的任务</button> :
+                        <button onClick={clearFilters}>清除筛选</button>}
+                    </div>
+                  ) : taskScope === 'related' ? (
                     <div className="first-task">
                       <ClipboardList size={30} />
-                      <p>还没有任务</p>
+                      <p>暂无待完成的任务</p>
                       <Button variant="outline" onClick={() => setDialog('create')}>
-                        <Plus size={16} /> 创建第一个任务
+                        <Plus size={16} /> 新建任务
                       </Button>
                     </div>
                   ) : (
-                    <Empty text={list.isLoading ? '正在加载任务…' : taskScope === 'review' ? '暂无待验收任务' : '暂无' + filter.label + '任务'} />
+                    <Empty text={review ? '暂无待验收任务' : '暂无待完成的任务'} />
                   )
                 )}
               </section>
@@ -979,9 +1000,13 @@ export function Workspace({ user, preview, logout }: Props) {
           </Button>
         </Modal>
       )}
+      <div role="status" className="task-notice">
+        {notice && <><CircleCheckBig size={17} /><span className="truncate">{notice}</span></>}
+      </div>
       {detail.isPending && <TaskLoading close={detail.reset} />}
       {submission && <Suspense fallback={<TaskLoading close={() => setSubmission(undefined)} />}>
-        <TaskDetail members={roster} task={submission.task} intent={submission.intent} userId={user.id} close={() => setSubmission(undefined)} />
+        <TaskDetail members={roster} task={submission.task} intent={submission.intent} userId={user.id}
+          onTransition={setNotice} close={() => setSubmission(undefined)} />
       </Suspense>}
       {dialog === 'scope' && <Modal title="切换视图" close={close}>
         <ScopeMenu {...scopeProps} close={close} />
@@ -992,6 +1017,8 @@ export function Workspace({ user, preview, logout }: Props) {
         <Suspense fallback={<TaskLoading close={close} />}>
           <TaskEditor
             user={user}
+            locatedEntry={locatedEntry}
+            onTransition={setNotice}
             task={dialog === 'create' ? undefined : dialog}
             members={preview ? undefined : roster}
             groups={available}

@@ -1,5 +1,31 @@
-import { expect, test } from 'vitest'
-import { authorizationUrl, callbackCode, cardTarget, taskDestination } from './auth'
+import { QueryClient } from '@tanstack/react-query'
+import { expect, test, vi } from 'vitest'
+import { api, authorizationUrl, callbackCode, cardTarget, fetchVisible, taskDestination } from './auth'
+
+test('刷新中断时保留上次结果，权限失效后再次断网也不能显示旧记录', async () => {
+  const client = new QueryClient()
+  const queryKey = ['expenses', 1]
+  const get = vi.spyOn(api, 'get')
+  async function failRefresh(status: number) {
+    const error = { isAxiosError: true, response: { status } }
+    get.mockRejectedValueOnce(error)
+    await expect(client.fetchQuery({
+      queryKey, queryFn: context => fetchVisible<string[]>('/expenses', 'test', context),
+    })).rejects.toBe(error)
+  }
+  try {
+    client.setQueryData(queryKey, ['采购记录'])
+    await failRefresh(503)
+    expect(client.getQueryData(queryKey)).toEqual(['采购记录'])
+    await failRefresh(403)
+    expect(client.getQueryData(queryKey)).toBeNull()
+    await failRefresh(503)
+    expect(client.getQueryData(queryKey)).toBeNull()
+  } finally {
+    get.mockRestore()
+    client.clear()
+  }
+})
 
 test('卡片跳转保留附件表单和周报日期，仅允许已知路径', () => {
   for (const path of ['/tasks?task=1/e68ef947-8c55-40f6-a4c7-4297cb4508ff&action=submit',

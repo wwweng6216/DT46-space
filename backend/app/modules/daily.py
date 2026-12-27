@@ -6,13 +6,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, StrictBool
 from sqlalchemy import ForeignKey, case, delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm import Mapped, Session, aliased, mapped_column
 
 from app.core.database import Base
 from app.modules.collaboration import OwnerId
 from app.modules.tasks import Assignment, Task, TaskArchive, TaskEntry, TaskProgress, TaskFilter, is_executor, scope_condition, task_snapshot, task_views
 from app.modules.users.models import User
-from app.modules.task_files import TaskFile
+from app.modules.task_files import TaskFile, active_file
 
 
 class DailyPin(Base):
@@ -35,7 +35,6 @@ def follow_up_filters(db, user):
     sent = (Task.owner_id == user.id) & (Assignment.assignee_id != user.id)
     actionable = scope_condition(db, user, "review")
     return {
-        "review": actionable,
         "waiting": review & (Assignment.assignee_id == user.id),
         "following": sent & ~func.coalesce(actionable, False),
     }
@@ -55,26 +54,36 @@ def involved_tasks(db, user, *columns, scope="related", archived=False):
     )
 
 
-def daily_rows(db, user, today, limit):
-    # 评论不改变退回状态。只取当前负责人本次进行中的最近一次流程记录。
+def current_return(user):
+    # 评论不改变流程状态。只有当前负责人的最后一次流程记录是退回时才需返工。
     last_action = (
-        select(TaskEntry.id).where(TaskEntry.task_sequence == Task.sequence,
-                                   TaskEntry.assignee_id == user.id, TaskEntry.kind != "comment")
+        select(TaskEntry.id).where(TaskEntry.task_sequence == Task.sequence, TaskEntry.kind != "comment")
         .order_by(TaskEntry.created_at.desc(), TaskEntry.id.desc()).limit(1).correlate(Task).scalar_subquery()
     )
-    attachment = (select(TaskFile.filename).where(TaskFile.entry_id == TaskEntry.id)
+    return (~Task.done & (TaskProgress.stage == "doing") & (Assignment.assignee_id == user.id)
+            & (TaskEntry.id == last_action) & (TaskEntry.assignee_id == user.id) & (TaskEntry.kind == "return"))
+
+
+def return_reason():
+    attachment = (select(TaskFile.filename).where(active_file(), TaskFile.entry_id == TaskEntry.id)
                   .order_by(TaskFile.position).limit(1).correlate(TaskEntry).scalar_subquery())
+    reason = func.coalesce(func.nullif(TaskEntry.text, ""), TaskEntry.filename, attachment, "请查看退回记录")
+    return case((TaskEntry.id.is_not(None), reason)).label("return_reason")
+
+
+def daily_rows(db, user, today, limit):
     pinned = DailyPin.day.is_not(None)
-    returned = TaskEntry.kind == "return"
+    returned = TaskEntry.id.is_not(None)
     rank = case((pinned, 0), (returned, 1), (Task.due < today, 2), (Task.due == today, 3),
                 (TaskProgress.stage == "doing", 4), else_=5)
     priority = case((Task.priority == "高", 0), (Task.priority == "中", 1), else_=2)
     query = (
+        # 在置顶排序和分页之前统计返工数，同一项即使置顶也只计一次。
         involved_tasks(db, user, Task.sequence, pinned.label("pinned"), rank.label("rank"),
-                       TaskEntry.text, func.coalesce(TaskEntry.filename, attachment).label("filename"))
+                       return_reason(), func.count(TaskEntry.id).over().label("returned"))
         .outerjoin(DailyPin, (DailyPin.task_sequence == Task.sequence) & (DailyPin.user_id == user.id)
                    & (DailyPin.day == today))
-        .outerjoin(TaskEntry, (TaskProgress.stage == "doing") & (TaskEntry.id == last_action) & returned)
+        .outerjoin(TaskEntry, current_return(user))
         .where(~Task.done, or_(Assignment.assignee_id == user.id, scope_condition(db, user, "executing")),
                TaskProgress.stage.is_distinct_from("review"))
         .order_by(rank, Task.due, priority, Task.sequence)
@@ -85,6 +94,23 @@ def daily_rows(db, user, today, limit):
         return rows[:1], True, False
     active = [row for row in rows if row.rank < 5]
     return active[:limit], False, len(active) > limit
+
+
+def review_summary(db, user, *, show_items):
+    if not show_items:
+        return db.scalar(involved_tasks(db, user, func.count(), scope="review")), []
+    # 只预览最早到期的五项，详情与附件仍按需加载。
+    assignee = aliased(User)
+    reviews = (
+        involved_tasks(db, user, Task.owner_id, Task.id, Task.title, Task.group, Task.due,
+                       assignee.name.label("assignee_name"), func.count().over().label("total"), scope="review")
+        .outerjoin(assignee, assignee.id == Assignment.assignee_id)
+        .order_by(Task.due, Task.sequence).limit(5)
+    )
+    rows = db.execute(reviews).mappings().all()
+    items = [dict(owner_id=row.owner_id, id=row.id, title=row.title, group=row.group, due=row.due,
+                  assignee_name=row.assignee_name) for row in rows]
+    return (rows[0].total if rows else 0), items
 
 
 def daily_router(session, current_user):
@@ -111,17 +137,18 @@ def daily_router(session, current_user):
             groups.append(dict(name=values["group"], total=values["todo"] + values["done"], done=values["done"]))
             for key in stats:
                 stats[key] += values[key]
-        stats["review"] = db.scalar(involved_tasks(db, user, func.count(), scope="review"))
         rows, recommended, more = daily_rows(db, user, today, limit)
+        review, review_items = review_summary(db, user, show_items=not rows or recommended)
         items = []
         if rows:
             tasks = dict(task_views(db, user, sequences=[r.sequence for r in rows]))
             for row in rows:
                 view = tasks[row.sequence]
                 items.append(dict(**view.model_dump(exclude_none=True), pinned=row.pinned,
-                                  return_reason=row.text or row.filename))
+                                  return_reason=row.return_reason))
         return dict(date=today, groups=groups, items=items, recommended=recommended, more=more,
-                    waiting=stats.pop("waiting"), review=stats.pop("review"), following=stats.pop("following"),
+                    returned=rows[0].returned if rows else 0, review_items=review_items,
+                    waiting=stats.pop("waiting"), review=review, following=stats.pop("following"),
                     stats=stats)
 
     @router.put("/{owner_id}/{task_id}/pin", status_code=204)
@@ -146,7 +173,7 @@ def daily_router(session, current_user):
 
     @router.get("/page")
     def page(scope: TaskFilter = "related",
-             status: Literal["all", "todo", "done", "archived", "today", "overdue", "review", "following", "waiting"] = "todo",
+             status: Literal["all", "todo", "done", "archived", "today", "overdue", "review", "following", "waiting", "returned"] = "todo",
              group: list[str] = Query(default=[]), q: str = Query(default="", max_length=200),
              before: int | None = Query(default=None, gt=0, le=2**63 - 1), limit: int = Query(default=30, ge=1, le=100),
              user: User = Depends(current_user), db: Session = Depends(session)):
@@ -163,8 +190,11 @@ def daily_router(session, current_user):
             query = query.where(Task.due == today)
         elif status == "overdue":
             query = query.where(Task.due < today)
-        elif status in ("waiting", "review", "following"):
+        elif status in ("waiting", "following"):
             query = query.where(follow_up_filters(db, user)[status])
+        include_returns = status in ("returned", "todo", "today", "overdue", "all")
+        if include_returns:
+            query = query.join(TaskEntry, current_return(user), isouter=status != "returned").add_columns(return_reason())
         if group:
             query = query.where(Task.group.in_(group))
         if q.strip():
@@ -178,7 +208,11 @@ def daily_router(session, current_user):
             pinned = set(db.scalars(select(DailyPin.task_sequence).where(
                 DailyPin.user_id == user.id, DailyPin.day == today, DailyPin.task_sequence.in_(ids))))
             views = dict(task_views(db, user, sequences=ids))
-            items = [dict(**views[seq].model_dump(exclude_none=True), pinned=seq in pinned) for seq in ids]
+            for row in rows[:limit]:
+                item = dict(**views[row.sequence].model_dump(exclude_none=True), pinned=row.sequence in pinned)
+                if include_returns and row.return_reason:
+                    item["return_reason"] = row.return_reason
+                items.append(item)
         groups = [] if before else db.scalars(involved_tasks(db, user, Task.group, scope=scope, archived=archived).distinct()).all()
         return {"items": items, "groups": groups, "next": rows[limit - 1].cursor if len(rows) > limit else None}
 

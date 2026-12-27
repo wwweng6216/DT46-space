@@ -23,3 +23,13 @@ export function TaskComposer(props: EditorProps) {
     <RichEditor {...props} />
   </Suspense>
 }
+
+export function RemovalNotice({ original = [], draft, removedSingle = false }: {
+  original?: TaskAttachment[]
+  draft: ReturnType<typeof useTaskDraft>
+  removedSingle?: boolean
+}) {
+  const removed = original.some(file => !draft.files.some(current => current.id === file.id))
+  if (!removed && !removedSingle) return null
+  return <p className="mt-2 text-sm text-slate-500">保存后，移除的文件会在「文件管理」的回收站保留 7 天。</p>
+}

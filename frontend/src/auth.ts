@@ -1,4 +1,5 @@
 import axios from 'axios'
+import type { QueryFunctionContext } from '@tanstack/react-query'
 import { create } from 'zustand'
 import type { Group } from './groups'
 
@@ -25,6 +26,21 @@ const tokenKey = 'dt46.session'
 const stateKey = 'dt46.oauth'
 const taskKey = 'dt46.oauth.task'
 export const api = axios.create({ baseURL: '/api', timeout: 20000 })
+
+export function accessLost(error: unknown) {
+  return axios.isAxiosError(error) && [401, 403, 404, 410].includes(error.response?.status ?? 0)
+}
+
+export async function fetchVisible<T>(path: string, token: string | null,
+  { signal, client, queryKey }: QueryFunctionContext, params?: Record<string, string>): Promise<T | null> {
+  try {
+    return (await api.get<T>(path, { signal, params, headers: { Authorization: 'Bearer ' + token } })).data
+  } catch (error) {
+    // 后台刷新失败时 React Query 会保留上次结果。失去访问权后必须清空，避免下次断网又显示旧数据。
+    if (!signal.aborted && accessLost(error)) client.setQueryData(queryKey, null)
+    throw error
+  }
+}
 
 export function authorizationUrl(id: string, origin: string, state: string) {
   const url = new URL('https://accounts.feishu.cn/open-apis/authen/v1/authorize')
